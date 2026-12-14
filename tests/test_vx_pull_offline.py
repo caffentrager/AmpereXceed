@@ -49,7 +49,18 @@ def main():
     # 1) CLI preset list works offline via both script and `vx pull --list`
     r = run_cmd([args.vx, "pull", "--list", "--tool", args.script, "--python", sys.executable])
     assert r.returncode == 0, f"vx pull --list failed: {r.stderr}"
-    assert "qwen4-4.5bpw" in r.stdout and "qwen4-dmtp-v4" in r.stdout and "flash-3.4bpw" in r.stdout, r.stdout
+    for key in (
+        "qwen4-4.5bpw",
+        "qwen4-dflash2-b16",
+        "qwen4-dmtp-b16",
+        "qwen4-dmtp-v4",
+        "flash-3.4bpw",
+        "flash-4.2bpw",
+        "flash-5.1bpw",
+        "flash-dflash2",
+        "flash-dmtp-b16",
+    ):
+        assert key in r.stdout, f"missing preset {key!r} in:\n{r.stdout}"
 
     model_blob = b"GGUF" + b"VoltaXceed-test-shard-" * 200
     cfg_blob = b'{"model_type":"qwen4_dmtp"}\n'

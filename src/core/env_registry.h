@@ -48,7 +48,14 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_ASSETS_DIR", "", "runtime", "Override path to relocated assets/ directory."},
     {"VX_DFLASH2_MODEL", "", "dmtp", "Auxiliary DFlash2/DMTP model directory or .safetensors path."},
     {"VX_DFLASH2_VOCAB", "", "dmtp", "64K-128K compact vocab token-ID list for auxiliary DFlash2/DMTP drafter."},
-    {"VX_DFLASH2_DEVICE", "", "dmtp", "Auxiliary GPU device index for multi-GPU or co-resident DFlash2/DMTP drafting."},
+    {"VX_DFLASH2_DEVICE", "", "dmtp", "GPU device index for auxiliary or same-GPU co-resident DFlash2/DMTP drafting."},
+    {"VX_DFLASH2_DEVICE2", "", "dmtp", "Optional second auxiliary GPU index for dual-device async DFlash2/DMTP drafting."},
+    {"VX_DFLASH2_Q4", "0", "dmtp", "Runtime Q4_0 compression for DFlash2/DMTP drafter (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)."},
+    {"VX_DFLASH2_Q8", "1", "dmtp", "Runtime Q8_0 quantization for DFlash2/DMTP drafter weights (1=on, 0=BF16/FP16)."},
+    {"VX_DFLASH2_BLOCK", "auto", "dmtp", "Override DFlash2/DMTP block horizon up to checkpoint block_size (e.g. 8 or 16)."},
+    {"VX_DFLASH2_HYBRID_MTP", "auto", "dmtp", "Hybrid Native-MTP + DFlash2 handoff override (auto|0|1)."},
+    {"VX_DFLASH2_WORKER", "1", "dmtp", "Dedicated async worker thread for auxiliary-GPU DFlash2/DMTP drafting (0 disables)."},
+    {"VX_DFLASH2_ASYNC", "1", "dmtp", "Overlap auxiliary-GPU DFlash2/DMTP context ingestion with target verify (0 disables)."},
     {"VX_DFLASH2_S4_PREFILL", "1", "dmtp", "Capture 5-layer DFlash2/DMTP hidden taps directly inside S4 chunked prefill."},
     {"VX_DFLASH2_TAP_MODE", "auto", "dmtp", "Override 5-layer tap extraction mode (attn_mix|mixed|1 vs hc4_mean|hc4|0)."},
     {"VX_DFLASH2_TAP_LAYERS", "auto", "dmtp", "Override 5 strictly ascending 0-based target body tap layer indices."},
@@ -85,6 +92,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_WIN_DIRECT_PIN", "1", "windows", "Windows direct <=256 MB cudaHostAllocMapped chunk pinning (1 avoids 2x RAM spike)."},
     {"VX_WDDM_S4_SUB", "0", "windows", "Opt-in max deferred S4 prefill sub-chunk rows on 8 GiB Windows WDDM cards (e.g. 1024; 0 disables)."},
     {"VX_WDDM_GROW_FLOOR_MB", "1050", "windows", "Minimum WDDM margin (MB) kept beside deferred S4 reserve during s3:grow on <=13.5 GB GPUs."},
+    {"VX_WDDM_POST_MARGIN_MB", "", "windows", "Override post-allocation Windows WDDM safety headroom floor in MB."},
     {"VX_HDD_SEQ_LOAD", "1", "runtime", "Sequential gate/up/down tensor-pass copy during single-threaded (--load-threads 1) HDD load (0 disables)."},
 });
 

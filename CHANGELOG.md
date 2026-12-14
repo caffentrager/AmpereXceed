@@ -4,6 +4,24 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.3.0] - 2026-12-14
+
+### Pure-PCIe Auto-TP + DFlash2/DMTP Auto-Unlock, Distilled `B=16` Drafters, Next-Gen AVX2 FITQ-128 & Release CI / `vx pull` Hardening (#12)
+- **Pure-PCIe Auto-TP & DFlash2 Co-Location Auto-Unlock (`src/multi/split_plan.cpp`, `src/multi/engine_track.cuh`, `src/spec/dmtp_policy.h`, `src/serve/gpu_backend.cpp`, #12)**:
+  - Ported VoltaXceed's **Pure-PCIe Auto-TP (`--stages auto`)** cost model and planner promotion: homogeneous multi-GPU PCIe rigs whose aggregate VRAM fits the model now automatically promote from `PP` to `TP+EP` (with Host-L3 AllReduce + multi-SM Zero-Bounce + S4 Skip-Own DMA) and automatically unlock co-resident **`DFlash2` / `DMTP`** speculative decoding (with symmetric VRAM budget reservation across ranks and per-rank safe fallback).
+  - Verified across 2× RTX 3080 Ti (PCIe), 1×/2× A100-SXM4-80GB (NVLink), and heterogeneous/multi-quant topology simulations (`vx-plan-fixture`, `vx-solo-fixture`).
+- **Next-Gen `B=16` DFlash2 / DMTP Engine & Distilled Hugging Face Drafters (`src/spec/{dflash2_cuda.cu,dflash2_engine.cuh,dmtp_policy.{h,cpp},spec_env_config.cuh,spec_step_runtime.cuh}`)**:
+  - Unified checkpoint shape & active-vocab resolution (`resolve_active_vocab`, UTF-8 BOM-safe strict JSON parser, deferred `DFlash2Engine::init()` auto-vocab matching 128K EN+KO / 64K KO compact heads across `share/amperexceed/assets/`), `Q4_0` runtime drafter quantization (`VX_DFLASH2_Q4`), Same-GPU Zero-Copy co-location on both **Linux & Windows**, and `B=16` horizon support.
+  - Published distilled **`B=16`** drafters on Hugging Face: [`karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16`](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16), [`karwin7664/Qwen4-35B-A3B-KO-DMTP-B16`](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16), and [`karwin7664/vx-p6-ko-dmtp-b16`](https://huggingface.co/karwin7664/vx-p6-ko-dmtp-b16) alongside [`karwin7664/vx-p6-ko-dflash2-gen3`](https://huggingface.co/karwin7664/vx-p6-ko-dflash2-gen3).
+- **8-Wide AVX2 Rotated-Activation `FITQ-128` CPU Lane & Windows WDDM Offload Hardening (`src/offload/`, #12)**:
+  - Added AVX2 FWHT + `FITQ_T2..T5` rotated-activation CPU expert kernels (`11.9×` faster than scalar FWHT on RTX 3060 12 GB offload) and hardened WDDM headroom / `VX_WDDM_POST_MARGIN_MB` guards.
+- **`vx pull` Preset Repair, `vx-vision-fixture` GPU-Less CI Fix & Docs/Env Sync**:
+  - Fixed 4 broken (`404`/`401`) `Qwen3.8-Flash-Next` presets in `scripts/vx_pull.py` (`flash-3.4bpw`, `flash-4.5bpw`, `flash-nl3`, `flash-dmtp`) and added `flash-4.2bpw`, `flash-5.1bpw`, `flash-dflash2`, `flash-dmtp-b16`, `qwen4-dflash2-b16`, and `qwen4-dmtp-b16`.
+  - Fixed `tests/vision_fixture.cpp` LRU cache test (`clear_cache()` before section `1b`) so GPU-less Linux CUDA Release CI containers (`build-ampere`) pass `13/13` CTest cleanly instead of failing when CUDA ViT falls back to CPU.
+  - Synced `src/core/env_registry.h` (`vx env`), `docs/CLI_AND_ENV.md`, `docs/MODELS.md`, `docs/ARCHITECTURE.md`, `README.md`, and `README.ko.md` (`13/13` CTest).
+
+---
+
 ## [0.2.0] - 2026-12-12
 
 ### Ampere `sm_86` Prefill Throughput (+13–24% on 4K–16K, 6.02× on 1M Tight VRAM), 334× Vision LRU Cache, 4.17× HDD Load, Opt-in Async `ws_lend` & Community PRs (#4–#11)

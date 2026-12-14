@@ -442,23 +442,29 @@ void test_vit_encoder_and_serving() {
   check(max_diff < 2e-2f, "CUDA ViT matches CPU FP32 reference");
 #endif
 
-  // 1b. SHA-256 embedding LRU cache checks (CPU deterministic device = -1)
+  // 1b. SHA-256 embedding LRU cache checks (CPU deterministic device = -1).
+  // Reset the cache first so a CUDA->CPU fallback in the preceding check on GPU-less CI runners
+  // cannot overwrite the earlier CPU entry before verifying shared-buffer cache hit semantics.
   {
+    enc->clear_cache();
+    const auto st_empty = enc->cache_stats();
+    check(st_empty.entries == 0 && st_empty.capacity > 0, "vision cache starts clean for LRU check");
+    const auto span_base = enc->encode_bytes(bmp1.data(), bmp1.size(), 65536, /*cuda_device=*/-1);
     const auto st0 = enc->cache_stats();
-    check(st0.misses >= 1 && st0.entries >= 1 && st0.capacity > 0, "vision cache recorded initial miss");
+    check(st0.misses == st_empty.misses + 1 && st0.entries == 1, "vision cache recorded initial miss");
     const auto span_hit = enc->encode_bytes(bmp1.data(), bmp1.size(), 65536, /*cuda_device=*/-1);
     const auto st1 = enc->cache_stats();
     check(st1.hits == st0.hits + 1 && st1.misses == st0.misses, "repeat encode_bytes hits vision cache");
-    check(span_hit.embeds.get() == span_cpu.embeds.get(), "vision cache hit shares immutable embedding buffer");
+    check(span_hit.embeds.get() == span_base.embeds.get(), "vision cache hit shares immutable embedding buffer");
 
     const auto span_diff_px = enc->encode_bytes(bmp1.data(), bmp1.size(), 131072, /*cuda_device=*/-1);
     const auto st2 = enc->cache_stats();
-    check(st2.misses == st1.misses + 1 && span_diff_px.embeds.get() != span_cpu.embeds.get(),
+    check(st2.misses == st1.misses + 1 && span_diff_px.embeds.get() != span_base.embeds.get(),
           "different max_pixels misses vision cache");
 
     const auto span_diff_img = enc->encode_bytes(bmp2.data(), bmp2.size(), 65536, /*cuda_device=*/-1);
     const auto st3 = enc->cache_stats();
-    check(st3.misses == st2.misses + 1 && span_diff_img.digest_hex != span_cpu.digest_hex,
+    check(st3.misses == st2.misses + 1 && span_diff_img.digest_hex != span_base.digest_hex,
           "different image bytes miss vision cache");
 
     // Reshaped raw RgbImages with identical pixel byte buffers (16x32 vs 32x16) must NOT collide on (grid_h, grid_w)

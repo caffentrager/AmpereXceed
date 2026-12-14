@@ -9,7 +9,9 @@
 
 **AmpereXceed**는 **CUDAXceed**에서 분기된 **NVIDIA Ampere (`sm_80` + `sm_86`) 전용** C++20/CUDA 추론 엔진입니다. **NVIDIA A100 (40/80 GB PCIe·SXM4 NVLink)**, **풀언락 NVIDIA CMP 170HX (64/80 GB HBM2e)**, 그리고 **소비자/워크스테이션 RTX 30시리즈 · A40 · A6000**에서 **`qwen4exp` 계열 MoE 모델**(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**)을 **자체 양자화 `FITQ-128` (`FITQ_T2..T5`)**, **Native MTP · DFlash2 · DMTP** 투기 디코딩, 오프로드용 **AVX2 회전 활성화 CPU 전문가 레인**, 프롬프트 인지형 `--lang-guard`, OpenAI/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-> **실기 검증 완료**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)** 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, 호스트 CTest `9/9 PASS`, 전수 `158/158` JSON `invariance_mismatches = 0`.
+> **실기 검증 완료 (`v0.3.0`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), 전수 `158/158` JSON `invariance_mismatches = 0`.
+>
+> **v0.3.0 주요 신기능**: **Pure-PCIe Auto-TP (`--stages auto`) + DFlash2/DMTP 자동 언락**(NVLink 없는 멀티 GPU PCIe 환경에서 총 VRAM 적합 시 `TP+EP` 및 코로케이션 DFlash2 자동 활성화), **자체 증류 `B=16` DFlash2 · DMTP** **Linux & Windows** 기본 지원(단일 GPU Zero-Copy, 128K EN+KO / 64K KO 어휘 자동 탐색, `VX_DFLASH2_Q4=2` 옵션), **8-wide AVX2 FITQ-128**(`11.9×` CPU 오프로드 가속), **네이티브 Qwen4 비전(`mmproj`) + 334× LRU 캐시**.
 
 ---
 
@@ -87,10 +89,18 @@ cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
 cmake --build build-sm80 -j
 
-# 3. 호스트 단위 테스트 (9/9 CTest) 및 합성 커널 검증
+# 3. 호스트 단위 테스트 (13/13 CTest) 및 합성 커널 검증
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 ./build-ampere/vx gpu-kcheck --synthetic
+
+# 4. 모델 + 자체 증류 B=16 DFlash2/DMTP 드래프터 다운로드 및 실행
+./build-ampere/vx pull --list
+./build-ampere/vx pull qwen4-4.2bpw --dir ./models/qwen4-4.2bpw
+./build-ampere/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16
+VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
+  ./build-ampere/vx serve ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 
 ### Windows (`x86_64`, Visual Studio 2022 Build Tools + Ninja + CUDA 12.9 / 13.x)
@@ -99,6 +109,12 @@ cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_CUDA_ARCH="80-real;86-real"
 cmake --build build-cuda --parallel 8
 .\build-cuda\vx.exe gpu-kcheck --synthetic
+
+# 모델 + B=16 DFlash2 드래프터 다운로드 후 서빙 (Same-GPU Zero-Copy / Pure-PCIe Auto-TP)
+.\build-cuda\vx.exe pull qwen4-4.2bpw --dir .\models\qwen4-4.2bpw
+.\build-cuda\vx.exe pull qwen4-dflash2-b16 --dir .\models\qwen4-dflash2-b16
+$env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
+.\build-cuda\vx.exe serve .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf --stages auto --lang-guard auto
 ```
 
 ## 라이선스

@@ -9,7 +9,9 @@
 
 **AmpereXceed** is a standalone C++20/CUDA inference engine forked from **CUDAXceed** and specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **NVIDIA A100 (40/80 GB PCIe & SXM4 NVLink)**, **Fully-Unlocked NVIDIA CMP 170HX (64/80 GB HBM2e)**, and **Consumer/Workstation RTX 30-Series / A40 / A6000** — running **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next 125.7B** and **Qwen4-35B-A3B**) with first-class **FITQ-128** (`FITQ_T2..T5`) quantization, **Native MTP / DFlash2 / DMTP** speculative decoding, **AVX2 rotated-activation CPU expert lane** for offload cards, prompt-aware `--lang-guard`, and an OpenAI/Ollama-compatible HTTP server.
 
-> **Verified Status**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)** and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, host CTest `9/9 PASS`, `158/158` benchmark JSONs `invariance_mismatches = 0`.
+> **Verified Status (`v0.3.0`)**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `158/158` benchmark JSONs `invariance_mismatches = 0`.
+>
+> **v0.3.0 Highlights**: **Pure-PCIe Auto-TP (`--stages auto`) + DFlash2/DMTP Auto-Unlock** (automatically promotes multi-GPU PCIe rigs to `TP+EP` + co-resident DFlash2 when aggregate VRAM fits), **Distilled `B=16` DFlash2 & DMTP** on both **Linux & Windows** (Same-GPU Zero-Copy, automatic 128K EN+KO / 64K KO vocab, optional `VX_DFLASH2_Q4=2`), **8-wide AVX2 FITQ-128** (`11.9×` faster CPU offload), and **Native Qwen4 Vision (`mmproj`)** with 334× LRU caching.
 
 ---
 
@@ -95,7 +97,7 @@ cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
 cmake --build build-sm80 -j
 
-# Host-only build (CTest 9/9, vx sim, vx inspect, vx plan --cards; no GPU required)
+# Host-only build (CTest 13/13, vx sim, vx inspect, vx plan --cards; no GPU required)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 ```
@@ -106,13 +108,23 @@ cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_CUDA_ARCH="80-real;86-real"
 cmake --build build-cuda --parallel 8
 
-# Host-only unit test suite (9/9 CTest)
+# Host-only unit test suite (13/13 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
 ```
 
-### 2. Kernel & Correctness Verification
+### 2. Pull Quantized Models & `B=16` Speculative Drafters
+```bash
+# List curated Hugging Face presets (FITQ-128 models + B=16 DFlash2 & DMTP drafters)
+./build-ampere/vx pull --list
+
+# Pull Qwen4-35B-A3B FITQ 4.2bpw + distilled B=16 DFlash2 (or qwen4-dmtp-b16 for best T=0.7)
+./build-ampere/vx pull qwen4-4.2bpw --dir ./models/qwen4-4.2bpw
+./build-ampere/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16
+```
+
+### 3. Kernel & Correctness Verification
 ```bash
 # Synthetic GPU kernel self-check (0 failures expected on sm_80 & sm_86)
 ./build-ampere/vx gpu-kcheck --synthetic
@@ -121,12 +133,16 @@ ctest --test-dir build-host --output-on-failure
 (cd benchmarks/prompts && sha256sum -c SHA256SUMS.txt)
 ```
 
-### 3. Inspect, Plan, Chat, Bench, or Serve
+### 4. Inspect, Plan, Chat, Bench, or Serve (with Optional `B=16` DFlash2 / DMTP)
 ```bash
 ./build-ampere/vx probe
 ./build-ampere/vx plan /path/to/model-00001.gguf --notice
 ./build-ampere/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
-./build-ampere/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+
+# Serve with Pure-PCIe / NVLink Auto-TP + Same-GPU Zero-Copy DFlash2/DMTP (Linux & Windows)
+VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
+  ./build-ampere/vx serve ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 
 # Pure prefill benchmark (f16 KV, standard vs long-context opt-in full-accel)
 ./build-ampere/vx-prefill prefill /path/to/model-00001.gguf --prompts benchmarks/prompts/qwen38_flash_next/en_16k.tok --kv f16 --context 16384 --opt-in pf_hi,pf_far --bench 4

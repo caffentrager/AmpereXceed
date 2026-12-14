@@ -28,47 +28,71 @@ DEFAULT_REV = "main"
 PRESETS: Dict[str, Tuple[str, str]] = {
     "qwen4-4.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 8-24GB Ampere / multi-GPU)",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 12-40GB Ampere / multi-GPU)",
     ),
     "qwen4-4.5bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (balanced multi-GPU)",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (balanced 24-40GB / multi-GPU)",
     ),
     "qwen4-5.1bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision)",
+        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision 40-80GB A100 / multi-GPU)",
     ),
     "qwen4-3.4bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 1x24G / 4x16G)",
+        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 1x24GB / 2x12-16GB)",
     ),
     "qwen4-2.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB V100)",
+        "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB GPU or 8-12GB offload)",
     ),
     "qwen4-q8": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0",
         "Qwen4-35B-A3B KO-tuned Q8_0 (reference precision)",
     ),
+    "qwen4-dflash2-b16": (
+        "karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16",
+        "Qwen4-35B-A3B distilled Block-16 DFlash2 drafter (790 MB, KO+EN, recommended)",
+    ),
+    "qwen4-dmtp-b16": (
+        "karwin7664/Qwen4-35B-A3B-KO-DMTP-B16",
+        "Qwen4-35B-A3B distilled Block-16 T1-conditioned DMTP drafter (807 MB, best T=0.7)",
+    ),
     "qwen4-dmtp-v4": (
         "karwin7664/Qwen4-35B-A3B-KO-DMTP-v4",
-        "Qwen4-35B-A3B KO-tuned DMTP-v4 speculative drafter",
+        "Qwen4-35B-A3B KO-tuned Block-8 DMTP-v4 speculative drafter (807 MB)",
     ),
     "flash-3.4bpw": (
-        "karwin7664/Qwen3.8-Flash-Next-FITQ-3.4bpw",
-        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 4x16G V100)",
+        "karwin7664/VX-P6-Uncensored-FITQ-3.4bpw",
+        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 64GB CMP 170HX / 3x24GB)",
+    ),
+    "flash-4.2bpw": (
+        "karwin7664/VX-P6-Uncensored-FITQ-4.2bpw",
+        "Qwen3.8-Flash-Next FITQ 4.2bpw (80GB A100 / CMP 170HX flagship)",
     ),
     "flash-4.5bpw": (
-        "karwin7664/Qwen3.8-Flash-Next-FITQ-4.5bpw",
-        "Qwen3.8-Flash-Next FITQ 4.5bpw (high precision)",
+        "karwin7664/VX-P6-Uncensored-FITQ-4.5bpw",
+        "Qwen3.8-Flash-Next FITQ 4.5bpw (high precision 80-96GB)",
+    ),
+    "flash-5.1bpw": (
+        "karwin7664/VX-P6-Uncensored-FITQ-5.1bpw",
+        "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 2x80GB / 2x64GB)",
     ),
     "flash-nl3": (
-        "karwin7664/Qwen3.8-Flash-Next-NL3-CNY256",
-        "Qwen3.8-Flash-Next NL3-CNY256 compact quant",
+        "karwin7664/VX-P6-Uncensored-NL3-CNY256",
+        "Qwen3.8-Flash-Next NL3-CNY256 compact non-linear quant",
+    ),
+    "flash-dflash2": (
+        "karwin7664/vx-p6-ko-dflash2-gen3",
+        "Qwen3.8-Flash-Next Block-16 KO+EN DFlash2 drafter (1.20 GB, recommended)",
+    ),
+    "flash-dmtp-b16": (
+        "karwin7664/vx-p6-ko-dmtp-b16",
+        "Qwen3.8-Flash-Next distilled Block-16 T1-conditioned DMTP drafter (1.23 GB)",
     ),
     "flash-dmtp": (
-        "karwin7664/Qwen3.8-Flash-Next-DMTP-v2",
-        "Qwen3.8-Flash-Next DMTP-v2 speculative drafter",
+        "karwin7664/vx-p6-ko-dmtp",
+        "Qwen3.8-Flash-Next Block-8 T1-conditioned DMTP drafter (1.23 GB)",
     ),
 }
 
