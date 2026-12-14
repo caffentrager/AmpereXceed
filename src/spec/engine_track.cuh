@@ -362,12 +362,40 @@ using namespace vx::kern;
     }
   }
 
-  void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false) {
+  mutable bool tp_commit_inflight = false;
+  void sync_inflight_tp_commit() const {
+    if (!tp_commit_inflight) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dg{prepared_device};
+    for (auto* stage : controller_stages) {
+      if (stage && stage->prepared_device >= 0) {
+        VX_CK(cudaSetDevice(stage->prepared_device));
+        VX_CK(cudaStreamSynchronize(stage->st));
+      }
+    }
+    tp_commit_inflight = false;
+  }
+  void sync_inflight_tp_commit_nothrow() noexcept {
+    if (!tp_commit_inflight) return;
+    for (auto* stage : controller_stages) {
+      if (stage && stage->prepared_device >= 0) {
+        (void)cudaSetDevice(stage->prepared_device);
+        (void)cudaStreamSynchronize(stage->st);
+      }
+    }
+    if (prepared_device >= 0) (void)cudaSetDevice(prepared_device);
+    tp_commit_inflight = false;
+  }
+
+  void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false, bool sync_tp = true) {
     struct DevGuard {
       int dev;
       ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
     } dev_guard{prepared_device};
     try {
+      sync_inflight_tp_commit();
       // Patch 12: when side drafter is active, defer TP+EP-4 MTP true steps across consecutive hits by appending into
       // the expanded d_pend ring (pend_stride()=256), and only flush with PrefixCacheOnly when full or on a miss
       // whose backlog + new rows exceeds Rmtp!
@@ -449,13 +477,18 @@ using namespace vx::kern;
             for (size_t gi = 0; gi < ng; ++gi) {
               const auto& grp = pipeline->group(gi);
               const bool is_term = (gi + 1 == ng);
+              const bool term_needs_p0 = is_term && eff_pass0 && is_mtp_controller() && mtp && sc.commit_pass0;
               if (grp.is_tp_ep()) {
-                pipeline->group_run(gi, [&](size_t k) {
-                  Impl* stg = controller_stages[k];
-                  VX_CK(cudaSetDevice(stg->prepared_device));
-                  VX_CK(cudaStreamSynchronize(stg->st));
-                });
-                VX_CK(cudaSetDevice(prepared_device));
+                if (sync_tp || term_needs_p0 || !is_term) {
+                  pipeline->group_run(gi, [&](size_t k) {
+                    Impl* stg = controller_stages[k];
+                    VX_CK(cudaSetDevice(stg->prepared_device));
+                    VX_CK(cudaStreamSynchronize(stg->st));
+                  });
+                  VX_CK(cudaSetDevice(prepared_device));
+                } else {
+                  tp_commit_inflight = true;
+                }
                 for (size_t k = grp.stage_begin; k < grp.stage_end; ++k)
                   controller_stages[k]->end_commit_attached(paths, is_term ? eff_pass0 : false, /*sync_stream=*/false);
               } else {
@@ -2703,6 +2736,7 @@ using namespace vx::kern;
       const auto start = std::chrono::steady_clock::now();
       gpu::StepOut result;
       pipeline->run_window(controller_window, result, false);
+      tp_commit_inflight = false;
       VX_CK(cudaSetDevice(prepared_device));
       main_last_R = R;
       main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&

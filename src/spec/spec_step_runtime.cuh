@@ -1433,6 +1433,9 @@
                               sizeof(float) * D.vocab, cudaMemcpyDeviceToDevice, st));
       }
       r.ok = true;
+      if (!(vx_commit_fuse_on() && h_p0_creq && d_p0_creq && h_p0_cent && d_p0_cent)) {
+        sync_inflight_tp_commit();
+      }
       sd::CommitReq* hc_r = (vx_commit_fuse_on() && h_p0_creq) ? h_p0_creq : h_creq;
       sd::CommitEntry* hc_e = (vx_commit_fuse_on() && h_p0_cent) ? h_p0_cent : h_cent;
       hc_r[nq] = {rs[i], 1, nq, 0};
@@ -3732,6 +3735,127 @@
       if (!l3_eligible(*items[it].cfg)) return false;
     const auto t0 = std::chrono::steady_clock::now();
     const bool use_graph = l3_graph_ready && l3_pre_pair_of.size() == dev.size();
+    const bool relax_g_fast = resolve_l1_relax_g();
+    const bool active_wave_fast = relax_g_fast && l3_mode() != 3 && dev.size() == 1 &&
+                                  pw_x >= 0 && pw_y >= 0 && items[dev[0]].req == pw_win[pw_x].req;
+    if (!use_graph && main_logits_deferred && l3_mode() != 3 && !active_wave_fast) {
+      const bool mtp3_ru_fast = resolve_mtp3_runner_up();
+      const int32_t special_start = special_token_floor;
+      const auto live_fast = [&](size_t it, int32_t c) {
+        if (c < 0 || static_cast<size_t>(c) >= last_row_of[it].size()) return false;
+        const int row = last_row_of[it][static_cast<size_t>(c)];
+        return !items[it].tree->nodes[static_cast<size_t>(c)].pruned && row >= 0 && !h_pruned[row];
+      };
+      bool fits_per_node = true;
+      for (size_t di = 0; di < dev.size() && fits_per_node; ++di) {
+        const size_t it = dev[di];
+        const VerifyItem& vi = items[it];
+        const double r_di = static_cast<double>(vi.relax_r >= 0.f ? vi.relax_r : vi.cfg->relax_r);
+        if (!(r_di > 0.0)) continue;
+        (void)resolve_l1_relax_wave(false);
+        const DraftTree& t = *vi.tree;
+        for (size_t vn = 0; vn < t.nodes.size(); ++vn) {
+          if (static_cast<int>(t.nodes[vn].order.size()) > l3::kMaxTests) {
+            int live_cnt = 0;
+            for (int32_t ch : t.nodes[vn].order) {
+              if (live_fast(it, ch) && t.nodes[static_cast<size_t>(ch)].token < special_start) ++live_cnt;
+            }
+            if (live_cnt > l3::kMaxTests) {
+              fits_per_node = false;
+              break;
+            }
+          }
+        }
+      }
+      if (fits_per_node) {
+        int32_t tot_pairs = 0;
+        unsigned long long tot_ranked = 0;
+        for (size_t di = 0; di < dev.size(); ++di) {
+          const size_t it = dev[di];
+          const VerifyItem& vi = items[it];
+          const DraftTree& t = *vi.tree;
+          const double r_di = static_cast<double>(vi.relax_r >= 0.f ? vi.relax_r : vi.cfg->relax_r);
+          const double node_scale = mtp3_ru_fast ? 0.65 : 1.0;
+          const double r_min = node_scale * r_di;
+          const double lnr_lo = (r_di > 0.0) ? (std::log(r_min) - 1e-9) : 0.0;
+          WalkResult& w = vo.walk[it];
+          w = WalkResult{};
+          bool masked_all = false;
+          int32_t v = 0;
+          for (;;) {
+            const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
+                                ? last_row_of[it][static_cast<size_t>(v)]
+                                : -1;
+            if (row < 0) fail("spec: L3 walk reached node {} of request {} without a window row", v, vi.req);
+            const int32_t am = h_out[row];
+            if (am < 0 || am >= D.vocab) {
+              w.done = false;
+              w.flags = exec::kVerifyGrammarEnd;
+              masked_all = true;
+              break;
+            }
+            int32_t acc = -1;
+            for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+              if (live_fast(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { acc = ch; break; }
+            }
+            if (acc < 0 && r_di > 0.0 && am < special_start && !t.nodes[static_cast<size_t>(v)].order.empty()) {
+              l3::Tests step_a{};
+              step_a.vocab = D.vocab;
+              int32_t step_ch[l3::kMaxTests];
+              for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+                if (!live_fast(it, ch)) continue;
+                const int32_t ch_tok = t.nodes[static_cast<size_t>(ch)].token;
+                if (ch_tok >= special_start) continue;
+                bool dup = false;
+                for (int d_i = 0; d_i < step_a.n; ++d_i) {
+                  if (step_ch[d_i] == ch) { dup = true; break; }
+                }
+                if (dup) continue;
+                step_ch[step_a.n] = ch;
+                step_a.t[step_a.n++] = l3::Test{row, ch_tok, am, 0, lnr_lo};
+              }
+              if (step_a.n > 0) {
+                run_tp_relax_tests(step_a);
+                tot_pairs += step_a.n;
+                for (int k = 0; k < step_a.n; ++k) {
+                  if (l3_hout[k].above >= 0) ++tot_ranked;
+                }
+                for (int k = 0; k < step_a.n; ++k) {
+                  const l3::Out& o = l3_hout[k];
+                  if (!std::isfinite(o.zm)) fail("spec: L3 row {} has a non-finite argmax logit", row);
+                  if (!std::isfinite(o.zt)) continue;
+                  const double rel = std::exp(static_cast<double>(o.zt) - static_cast<double>(o.zm));
+                  if (!(rel >= r_min)) continue;
+                  if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+                  if ((rel >= r_di && o.above < 20) || (mtp3_ru_fast && o.above == 1 && rel >= r_min)) {
+                    acc = step_ch[k];
+                    ++w.relaxed;
+                    break;
+                  }
+                }
+              }
+            }
+            if (acc < 0) {
+              w.bonus = am;
+              break;
+            }
+            w.path.push_back(acc);
+            v = acc;
+          }
+          if (!masked_all) w.done = true;
+          l3_stats().relaxed += static_cast<unsigned long long>(w.relaxed);
+        }
+        {
+          L3Stats& s = l3_stats();
+          ++s.walks;
+          s.pairs += static_cast<unsigned long long>(tot_pairs);
+          s.ranked += tot_ranked;
+        }
+        vo.d2h_bytes += sizeof(l3::Out) * static_cast<size_t>(tot_pairs);
+        vo.sampler_gpu_ms = (tot_pairs > 0) ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() : 0.0;
+        return true;
+      }
+    }
     l3::Tests a{};
     a.vocab = D.vocab;
     std::vector<std::vector<int32_t>> pair_of(dev.size());  // [device item][child node] -> pair index, -1 = none
@@ -4101,7 +4225,7 @@
         sq.side_ready_pos = sq.pos + static_cast<int>(accepted[0].rows.size());
         sq.side_ready_tree = std::move(side_matched);
       }
-      commit_pipeline(accepted, true, side_hit);
+      commit_pipeline(accepted, true, side_hit, sc.commit_sync || !more);
       if (side_d2h_guard.active) {
         side_d2h_guard.active = false;
         side_wait_d2h();
@@ -5104,6 +5228,7 @@ void SpecEngine::close() {
       }
     }
   }
+  impl_->sync_inflight_tp_commit_nothrow();
   impl_->side_stop_pool();
   if (pipeline_) pipeline_->close(); else impl_->close_engine();
   impl_->dflash2_release();
@@ -5176,6 +5301,7 @@ std::string SpecEngine::report() const { impl_->require_open();
 }
 int SpecEngine::open_request() {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   const int s = impl_->open_request();
   if (s >= 0 && !impl_->h_lang_ban_bits.empty()) set_slot_lang_guard(s, false);
@@ -5308,6 +5434,7 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
   }
   if (req >= 0 && req < static_cast<int>(impl_->reqs.size())) impl_->reqs[static_cast<size_t>(req)] = {};
   if (pipeline_) {
+    impl_->sync_inflight_tp_commit_nothrow();
     pipeline_->close_request(req);
     for (auto* stage : impl_->controller_stages) {
       if (!stage) continue;
@@ -5328,10 +5455,12 @@ const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_
 std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
                                        const std::vector<vision::VisionSpan>& vision_spans) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   return impl_->prefill(req, tokens, nullptr, route, vision_spans);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   std::vector<std::vector<float>> all;
   impl_->prefill(req, tokens, &all, route);
@@ -5358,6 +5487,7 @@ bool SpecEngine::pp_lanes_available() const {
 }
 void SpecEngine::pp_verify_launch(int lane, const std::vector<VerifyItem>& items) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   impl_->pp_verify_launch(lane, items);
 }
@@ -5375,11 +5505,12 @@ void SpecEngine::pp_commit_lane(int lane, const std::vector<VerifyItem>& items, 
 void SpecEngine::pp_abort_lanes() {
   if (impl_) impl_->pp_abort_lanes();
 }
-std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
-SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
-void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
+std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
+SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
+void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
 void SpecEngine::continue_slot(int req, int32_t first_token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->continue_slot(req, first_token); }
 std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   struct DumpDevGuard {
     int dev;
@@ -5395,12 +5526,14 @@ std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open
   return result;
 }
 std::vector<uint8_t> SpecEngine::dump_mtp_state(int req) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   if (!I.mtp) return {};
   return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
                      (I.m_tp_active ? I.D : I.D_full).kv_heads);
 }
 std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   struct DumpDevGuard {
     int dev;
@@ -5416,6 +5549,7 @@ std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const 
   return result;
 }
 std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   struct PartsDevGuard {
     int dev;
     ~PartsDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
@@ -5627,6 +5761,7 @@ int SpecEngine::kv_pages_needed(int req, size_t cur_len, size_t add_len) const {
 
 SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
   struct DevRestore {
@@ -5749,6 +5884,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
 
 void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
   struct DevRestore {
@@ -5916,12 +6052,14 @@ void SpecEngine::set_kv_evict_callback(std::function<int(int)> cb) {
 
 uint64_t SpecEngine::release_prefill_workspace() {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   if (pipeline_) return pipeline_->release_prefill_workspace();
   return impl_->eng ? impl_->eng->release_prefill_workspace() : 0;
 }
 
 void SpecEngine::acquire_prefill_workspace() {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   if (pipeline_) {
     pipeline_->acquire_prefill_workspace();
     return;

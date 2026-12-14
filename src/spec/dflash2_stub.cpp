@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "spec/dflash2_bridge.h"
+#include "spec/dflash2_pin.h"
 
 namespace vx::spec::dflash2 {
 
@@ -73,5 +74,10 @@ void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
 void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
 void set_slot_lang_guard(Session*, int, bool) {}
+
+int acquire_replica_draft_device() { return -1; }
+void release_replica_draft_device(int) {}
+ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int) {}
+ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() = default;
 
 }  // namespace vx::spec::dflash2

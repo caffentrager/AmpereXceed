@@ -181,9 +181,17 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
-uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false) {
+bool dflash2_primary_on_card(const PlanIn& in, int card_dev, int target_dev) {
+  if (!in.dflash2_devices.empty()) {
+    return std::find(in.dflash2_devices.begin(), in.dflash2_devices.end(), card_dev) != in.dflash2_devices.end();
+  }
+  const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  return card_dev == d2_dev;
+}
+
+uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false, int primary_card_dev = -1) {
   if (!in.prefer_tp_for_dflash2) return 0ull;
-  const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  const int d1_dev = (primary_card_dev >= 0) ? primary_card_dev : ((in.dflash2_device >= 0) ? in.dflash2_device : target_dev);
   const int exec_dev = (for_engine2 && in.dflash2_device2 >= 0) ? in.dflash2_device2 : d1_dev;
   uint64_t d1_phys_vram = 0ull;
   int exec_cc_major = 0;
@@ -256,8 +264,9 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     if (mtp > 0) dense_ms += static_cast<double>(mtp) * 0.15 / (in.dense_gbs * eff_speed * 1e6);
   }
   if (in.prefer_tp_for_dflash2 && a == 0 && last) {
-    const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
-    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in, cd.device, /*for_engine2=*/false);
+    if (dflash2_primary_on_card(in, cd.device, cd.device)) {
+      mtp += resolve_dflash2_plan_bytes(in, cd.device, /*for_engine2=*/false, cd.device);
+    }
   }
   if (a <= in.ple_layer && in.ple_layer < b) state += in.ple_history_bytes;
   const uint64_t base_fixed = (!in.spec_stage_bytes.empty())
@@ -1404,9 +1413,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     }
     if (in.prefer_tp_for_dflash2 && is_first && is_last) {
       const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
+      const bool on_prim = dflash2_primary_on_card(in, cd.device, target_dev);
+      if (on_prim) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false, cd.device);
       const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
-      if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false);
-      if (in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
+      if (!on_prim && in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
           in.dflash2_device2 != target_dev && cd.device == in.dflash2_device2) {
         st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
@@ -2773,6 +2783,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       if (d2_eligible) {
         const auto da = spec::dflash2::resolve_env_device_assignment();
         in.dflash2_device = da.dev1;
+        in.dflash2_devices = da.dev1_list;
         in.dflash2_device2 = da.dev2;
         const auto d2_shape = spec::dflash2::read_checkpoint_shape(*d2m_opt, mb.hp.n_embd, mb.hp.n_vocab);
         const std::filesystem::path gguf_dir =

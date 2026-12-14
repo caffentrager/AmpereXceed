@@ -101,7 +101,9 @@ struct HttpServer::Impl {
   std::mutex log_mu;
   std::ofstream log;
 
-  Impl(Api& a, const HttpConfig& cfg) : api(a), c(cfg) {}
+  Impl(Api& a, const HttpConfig& cfg) : api(a), c(cfg) {
+    svr.set_tcp_nodelay(true);
+  }
 
   static std::string sanitize_log_field(std::string_view s) {
     std::string out;
@@ -141,15 +143,29 @@ struct HttpServer::Impl {
           std::string ev;
           bool timed_out = false;
           if (q->pop(ev, 1000, timed_out)) {
-            const std::string line = "data: " + ev + "\n\n";
-            if (!sink.write(line.data(), line.size())) {
+            std::string batch;
+            batch.reserve(std::max<size_t>(256u, ev.size() + 8u));
+            bool done = false;
+            for (;;) {
+              batch.append("data: ");
+              batch.append(ev);
+              batch.append("\n\n");
+              if (ev == "[DONE]") {
+                done = true;
+                break;
+              }
+              if (batch.size() >= 65536u) break;
+              bool nb_to = false;
+              if (!q->pop(ev, 0, nb_to)) {
+                if (!nb_to) done = true;  // closed without [DONE] (cancelled)
+                break;
+              }
+            }
+            if (!sink.write(batch.data(), batch.size())) {
               q->client_gone();
               return false;
             }
-            if (ev == "[DONE]") {
-              sink.done();
-              return true;
-            }
+            if (done) sink.done();
             return true;
           }
           if (!timed_out) {  // closed without [DONE] (cancelled)

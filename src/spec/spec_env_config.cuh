@@ -1373,7 +1373,7 @@ struct SpecEngine::Impl {
               }
               return out_v;
             };
-            const int d1_dev = da.resolved_dev1(cfg.device);
+            const int d1_dev = on_primary ? cfg.device : da.resolved_dev1(cfg.device);
             const uint64_t d1_phys = query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL);
             int cc_maj = cfg.card.cc_major > 0 ? cfg.card.cc_major : 8;
             int cc_attr = 0;
