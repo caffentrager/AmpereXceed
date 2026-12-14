@@ -297,7 +297,8 @@ inline DeviceAssignment parse_device_assignment_strs(const char* dev1_str, const
   }
   if (allow_dev2 && dev2_str && *dev2_str) {
     std::vector<int> list2;
-    if (parse_device_id_list(dev2_str, list2) && list2.size() == 1) {
+    if (parse_device_id_list(dev2_str, list2) && list2.size() == 1 &&
+        std::find(out.pool_devices.begin(), out.pool_devices.end(), list2[0]) == out.pool_devices.end()) {
       out.dev2 = list2[0];
     }
   }

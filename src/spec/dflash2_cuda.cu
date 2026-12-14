@@ -4032,6 +4032,10 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
   }
 
   std::lock_guard<std::mutex> lk(s->mu);
+  if (s->worker_on) {
+    if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
+    s->wait_worker_idle();
+  }
   if (!s->tap_dir.empty() && req >= 0 && req < static_cast<int>(s->req_taps.size())) {
     s->req_taps[static_cast<size_t>(req)].bonus.emplace_back(pos, token);
   }
@@ -5170,7 +5174,6 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
   if (s->engine->kv_slots <= 1 && s->active_live_req != req.req) return false;
   if (s->engine->kv_slots > 1 && req.req != 0) return false;
-  if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
   if (req.root_pos < 0 || req.root_pos + 1 >= s->max_ctx) return false;
   const int cap = std::min(15, std::max(req.max_draft, req.burst_max_draft));
   if (cap <= 0) return false;
@@ -5180,8 +5183,8 @@ bool propose_chain(Session* s, const DraftReq& req,
   const int B = std::min(s->block_size, cap + 1);
   int M = B - 1;
   if (s->trace_on) {
-    std::fprintf(stderr, "d2trace: propose_chain req=%d root=%d pos=%d cap=%d B=%d ctx=%d\n",
-                 req.req, req.root_token, req.root_pos, cap, B, s->engine->ctx_len);
+    std::fprintf(stderr, "d2trace: propose_chain req=%d root=%d pos=%d cap=%d B=%d\n",
+                 req.req, req.root_token, req.root_pos, cap, B);
     std::fflush(stderr);
   }
   int32_t raw_toks[16] = {};
@@ -5212,6 +5215,7 @@ bool propose_chain(Session* s, const DraftReq& req,
       ++s->total_a1_spec_used; ++s->req_used;
     } else {
       s->wait_worker_idle();
+      if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
       if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
       s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard,
                              raw_alt_toks, raw_alt_probs);
@@ -5233,12 +5237,15 @@ bool propose_chain(Session* s, const DraftReq& req,
       ++s->total_worker_jobs;
       s->total_worker_ms += res.worker_ms;
     } else {
+      s->wait_worker_idle();
+      if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
       if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
       s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard,
                              raw_alt_toks, raw_alt_probs);
     }
   } else if (s->draft_inflight && s->pending_req == req.req && s->pending_root == req.root_token &&
       s->pending_pos == req.root_pos && s->pending_B >= B && s->pending_guard_on == cur_guard) {
+    if (s->worker_on) s->wait_worker_idle();
     if (cudaSetDevice(s->draft_device) != cudaSuccess ||
         (s->draft_done_ev ? cudaEventSynchronize(s->draft_done_ev) : cudaStreamSynchronize(s->engine->st)) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -5264,6 +5271,7 @@ bool propose_chain(Session* s, const DraftReq& req,
         return false;
       }
     }
+    if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
     if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
     s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard,
                            raw_alt_toks, raw_alt_probs);

@@ -4286,15 +4286,31 @@ int main(int argc, char** argv) {
               "PASS 38.12b: comma-separated VX_DFLASH2_DEVICE='4, 5' must populate dev1=4 and dev1_list={4,5}");
         check(!da_rr.primary_on(0, 0) && !da_rr.primary_on(1, 1) && da_rr.primary_on(4, 0) && da_rr.primary_on(5, 0),
               "PASS 38.12b: comma-separated VX_DFLASH2_DEVICE='4, 5' must report primary on both 4 & 5 and off-rank on 0..3");
-        check(da_rr.resolved_dev2(0) == -1 && !da_rr.secondary_on(5, 0),
-              "PASS 38.12b: VX_DFLASH2_DEVICE2 colliding with any entry in dev1_list must resolve to -1");
+        check(da_rr.dev2 == -1 && da_rr.resolved_dev2(0) == -1 && !da_rr.secondary_on(5, 0),
+              "PASS 38.12b: VX_DFLASH2_DEVICE2 colliding with any entry in pool_devices/dev1_list must resolve to -1");
+        auto da_pin_pool = vx::spec::dflash2::parse_device_assignment_strs("2, 0", "0", true);
+        da_pin_pool.dev1 = 2;
+        da_pin_pool.dev1_list = {2};
+        check(da_pin_pool.dev2 == -1 && da_pin_pool.resolved_dev2(-1) == -1 && da_pin_pool.resolved_dev2(1) == -1 &&
+                  !da_pin_pool.secondary_on(0, 1),
+              "PASS 38.12b: replica-pinned GPU 2 from pool {2,0} with VX_DFLASH2_DEVICE2=0 must keep secondary disabled");
         const auto da_bad = vx::spec::dflash2::parse_device_assignment_strs("4,,5", nullptr, true);
         check(da_bad.dev1 == -1 && da_bad.dev1_list.empty(),
               "PASS 38.12b: malformed comma-separated VX_DFLASH2_DEVICE='4,,5' must reject cleanly");
 
         auto in_rr = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_rr.dflash2_device = da_pin_pool.dev1;
+        in_rr.dflash2_devices = da_pin_pool.dev1_list;
+        in_rr.dflash2_device2 = da_pin_pool.resolved_dev2(-1);
+        in_rr.dflash2_bytes = 1'200'000'000ull;
+        in_rr.dflash2_bytes2 = (in_rr.dflash2_device2 >= 0) ? 1'200'000'000ull : 0ULL;
+        const auto tp_pin_pool = vx::multi::plan_tp_ep(in_rr, {0, 1});
+        check(tp_pin_pool.fits && tp_pin_pool.stages[0].resident >= 0.999 && tp_pin_pool.stages[1].resident >= 0.999,
+              "PASS 38.12b: pool {2,0} pinned to GPU 2 with DEVICE2=0 must not deduct inactive secondary VRAM from rank 0");
         in_rr.dflash2_device = 2;
         in_rr.dflash2_devices = {2, 3};
+        in_rr.dflash2_device2 = -1;
+        in_rr.dflash2_bytes2 = 0ULL;
         in_rr.dflash2_bytes = 1'200'000'000ull;
         const auto tp_rr_off = vx::multi::plan_tp_ep(in_rr, {0, 1});
         check(tp_rr_off.fits && tp_rr_off.stages[0].resident >= 0.999 && tp_rr_off.stages[1].resident >= 0.999,

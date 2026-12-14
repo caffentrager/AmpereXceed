@@ -2782,9 +2782,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       in.prefer_tp_for_dflash2 = d2_eligible;
       if (d2_eligible) {
         const auto da = spec::dflash2::resolve_env_device_assignment();
+        const int eff_dev2 = da.resolved_dev2(-1);
         in.dflash2_device = da.dev1;
         in.dflash2_devices = da.dev1_list;
-        in.dflash2_device2 = da.dev2;
+        in.dflash2_device2 = eff_dev2;
         const auto d2_shape = spec::dflash2::read_checkpoint_shape(*d2m_opt, mb.hp.n_embd, mb.hp.n_vocab);
         const std::filesystem::path gguf_dir =
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
@@ -2804,9 +2805,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             }
           }
         }
-        if (da.dev2 >= 0) {
+        if (eff_dev2 >= 0) {
           for (const auto& g : pr.gpus) {
-            if (g.index == da.dev2 && g.error.empty()) {
+            if (g.index == eff_dev2 && g.error.empty()) {
               in.dflash2_dev2_cc_major = g.cc_major;
               break;
             }
@@ -2840,7 +2841,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         const bool dflt_q4_1 = (dflt_cc1 <= 0 || dflt_cc1 >= 7);
         in.dflash2_bytes = dflt_q4_1 ? (dflt_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k)
                                      : (dflt_128k ? in.dflash2_bytes_128k_noq4 : in.dflash2_bytes_64k_noq4);
-        if (da.dev2 >= 0) {
+        if (eff_dev2 >= 0) {
           auto vp2_128k = vp1_128k;
           vp2_128k.max_req_slots = 1;
           auto vp2_64k = vp1_64k;

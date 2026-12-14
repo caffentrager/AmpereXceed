@@ -6280,17 +6280,6 @@ class DFlash2Engine {
     if (!is_dmtp && max_block >= 16 && max_batch_rows >= 64) {
       for (int nb = 2; nb <= 4; ++nb) {
         const int B = 16, M_per = 15, R_tot = nb * 16, M_tot = nb * 15;
-        h_bctrl->n_batch = nb;
-        h_bctrl->B = B;
-        for (int b = 0; b < nb; ++b) {
-          h_bctrl->slot[b] = 0;
-          h_bctrl->anchor[b] = 0;
-          h_bctrl->start_pos[b] = 0;
-          h_bctrl->ctx_len[b] = 0;
-          h_bctrl->t1_token[b] = -1;
-          h_bctrl->guard_on[b] = 0;
-        }
-        D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
         const int gkey = (1 << 20) | (nb << 10) | (B << 5) | M_per;
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
@@ -6302,7 +6291,6 @@ class DFlash2Engine {
         batch_graph_exec[gkey] = ge;
       }
       pos_ring_used = 0;
-      D2_CK(cudaStreamSynchronize(st));
     }
     } catch (...) {
       destroy();
