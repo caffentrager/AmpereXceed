@@ -87,10 +87,12 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
+| **`VX_TP_LL16`** / **`VX_TP_LL16_EAGER`** | `0` / `1` | Opt-in release/acquire NVLink `LL16` AllReduce (packs 3 FP32 values + 32-bit seq tag; `1` enables on verified NVLink cliques; `0` = disable) and concurrent peer prefetch on `WORLD=4` `SS4` (`0` = disable). |
 | **`VX_CUBLAS_LIB`** | *(auto-detect)* | Explicit path to `libcublas.so.12` / `libcublas.so.13` (Linux) or `cublas64_12.dll` / `cublas64_13.dll` (Windows). |
 | **`VX_DRAFTER`** / **`VX_POPULARITY`** / **`VX_ASSETS_DIR`** | *(auto-detect)* | Override paths to `.vxd` / `@embedded` MTP drafter, expert popularity profile, or relocated `assets/` directory. |
 | **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Optional DFlash2/DMTP model directory, 64K-128K vocab file, and GPU device index (supports auxiliary GPU or same-GPU co-location). |
 | **`VX_DFLASH2_S4_PREFILL`** / **`VX_DFLASH2_TAP_MODE`** / **`VX_DFLASH2_TAP_LAYERS`** / **`VX_DFLASH2_ZFULL`** | `1` / `auto` / `auto` / `0` | DFlash2/DMTP S4 tap capture (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4), tap mode/layer overrides, and opt-in full partition logsumexp normalization. |
+| **`VX_DFLASH2_TREE`** / **`VX_DFLASH2_SOLO_LOOKAHEAD`** / **`VX_DFLASH2_AUX_ALT`** | `0` / `0` / `0` | Opt-in standalone DFlash2 Free-Slot Top-2 sibling branching (`0=off, 1=all, 2=strict`), async solo lookahead drafting, and auxiliary top-2 alternate preservation. |
 | **`VX_DMTP_BATCH_MIN_CAP`** / **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `4` / `0.55` / `0.40` | Multi-slot DMTP budget floor and Native MTP `T1` confidence gates (`0.45` strict on Qwen4). |
 | **`VX_DMTP_TREE`** / **`VX_DMTP_EWMA`** / **`VX_DMTP_D2D`** | `1` / `1` / `1` | Free-slot sibling branching (`0=off, 1=all, 2=strict`), online verify-bucket EWMA latency tracker, and direct VRAM D2D tap staging. |
 | **`VX_PLE_VRAM`** | `auto` | Place per-layer token embedding (PLE) table in VRAM when headroom permits (`0\|1\|auto`). |
@@ -102,6 +104,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_P15_HC_Q8S`** / **`VX_P15_SS4`** | `1` *(on `sm_80+`)* | Native Ampere 16B-aligned Split-Q8_0 (`Q8S`) Fused Hyper-Connections (`R=1` coalesced zero-Split-K, `R=2..16` 1-pass `mma.m16n8k16` 2-limb FP16) + multi-GPU SS4 fusion. |
 | **`VX_TC2_16816_R16`** | `1` *(on `sm_80+`)* | Native Ampere 1-pass `R=9..16` (`NP=4`) `mma.m16n8k16` dense decode GEMV (`EpStore` + `EpInject`) across 11 quantized/FP16/BF16/FP4 formats (`0` = split into two `R=8` passes). |
 | **`VX_PF_AMPERE_T64`** | `1` *(on `sm_80+`)* | Zero-shuffle Ampere `mma.m16n8k16` T64/Dynamic-`NB` S4 Dense + MoE prefill for FITQ-128 & 19 GGML formats including `Q4_K`/`Q5_K`/`Q3_K`/`Q2_K` (`0` = fallback to generic `pf_gemm_kernel`). |
+| **`VX_GDN_STAGE4`** / **`VX_GDN_STEP_NORM_FUSE`** | `1` / `1` | 4-stage pipelined Tree-verify GDN step kernel for `m==1` chains and 1-warp `COL_W=8` fused GDN step+norm for low-`v_heads` TP-2/TP-4 decode (`0` = disable). |
 | **`VX_ALLOW_CROSS_ARCH_EXACT`** | `0` | **Unverified**: allows `--mode exact` on architectures without dedicated KL certification. |
 | **`VX_CPU_ISA`** | `auto` (`avx2`) | Host CPU expert kernel ISA (`avx2`, `scalar`, or opt-in `avxvnni`, `avx512vnni`, `avx512`). |
 | **`VX_S3`** / **`VX_S3_CROSS_NUMA`** | *(empty)* / `0` | Offloading track options and NUMA worker locality (`0` = primary local NUMA node). |

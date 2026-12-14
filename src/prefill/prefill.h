@@ -4,6 +4,7 @@
 // It works on the request slots of a loaded gpu::Engine (same weights, same KV / GDN / PLE state pools), so a request
 // read here continues with Engine::step() for decoding.
 // Host-only header (no CUDA types): the implementation is src/prefill/pf_engine.cuh, compiled in src/gpu/engine.cu.
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -69,6 +70,8 @@ struct PfHchConsumer {
   std::function<int(const PfHchView&)> consume;  // returns 1..view.count; throw to abort (no history-only rollback)
   const PfMtpBatch* mtp_batch = nullptr;  // VX_S4_MTP_BATCH: set = prefill runs the MTP rows (consume is not called)
   bool d2_taps_needed = false;            // DFlash2/DMTP S4 prefill: capture 5-layer HC-mean taps in lockstep across TP+EP
+  bool d2_tap_attn_mix = false;           // immutable per-engine tap mode (true = post-attn_hc mixed; false = hc4_mean)
+  std::array<int, 5> d2_tap_layers = {5, 15, 25, 35, 45};  // immutable per-engine 0-based target body layer indices
   std::function<void(const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream)> d2_tap_commit;
 };
 

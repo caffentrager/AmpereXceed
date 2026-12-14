@@ -663,6 +663,14 @@ fs::path cache_dir() {
   return fallback_dir;
 }
 
+fs::path executable_dir() {
+  char buf[4096];
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return {};
+  buf[n] = '\0';
+  return utf8_path(std::string_view(buf, static_cast<size_t>(n))).parent_path();
+}
+
 }  // namespace vx::platform
 
 #endif  // __linux__

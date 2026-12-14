@@ -95,10 +95,14 @@ struct SpecConfig {
   int batch_adapt = -1;         // MTP batch adaptation mode (-1 = read VX_MTP_BATCH_ADAPT, default 1)
   int fuse_chain = 0;           // Adjacent small kernel fusion mask (1=gdn_conv_hist, 2=qsa_prep_ring, 4=ple_conv_ring, 8=embed_pruned; 0 = use VX_FUSE_CHAIN env / default 15 in Default non-reproducible mode; 0x100 | mask = explicit override)
   int l1_pw = -1;               // L1: S7 window overlap mode override (-1 = auto from VX_L1_PW / pipeline topology)
-  bool l1_pw_auto = false;      // true when l1_pw was resolved automatically (gates L1_PW off on strict-greedy windows)
+  bool l1_pw_auto = false;      // true when l1_pw was resolved automatically
+  bool pp_lanes_budget = false; // pre-budget & allocate per-slot PP-lane rollback snapshots in pw_alloc()
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
   bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
+  std::string pp_fallback_drafter;   // auto-resolved MTP drafter to restore if final multi-GPU plan cannot attach standalone DFlash2
+  std::string pp_fallback_draft_vocab;
+  bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
   std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
 };
 
@@ -176,6 +180,11 @@ class SpecEngine {
 
   gpu::Engine& base();
   bool has_drafter() const;
+  bool has_dflash2() const;
+  bool has_dflash2_session() const;
+  int effective_max_rows() const;
+  std::string effective_drafter_path() const;
+  std::string effective_draft_vocab_path() const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

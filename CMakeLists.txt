@@ -668,6 +668,10 @@ target_include_directories(vx-serve-protocol-fixture PRIVATE src)
 target_link_libraries(vx-serve-protocol-fixture PRIVATE vxhost vxserve vxspec)
 add_test(NAME vx-serve-protocol-fixture COMMAND vx-serve-protocol-fixture)
 
+add_executable(vx-solo-fixture tests/solo_fixture.cpp)
+target_include_directories(vx-solo-fixture PRIVATE src)
+add_test(NAME vx-solo-fixture COMMAND vx-solo-fixture)
+
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -703,6 +707,7 @@ set_tests_properties(
   vx-quant-30fmt-fixture
   vx-vision-fixture
   vx-serve-protocol-fixture
+  vx-solo-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30

@@ -694,8 +694,12 @@
     return v & 0xff;
   }
 
+  // Late PLE defers direct-SSD PLE gather past cudaGraphLaunch so layers 0..ple_layer-1 overlap I/O.
+  // Disabled on Windows WDDM (cudaGraphLaunch may block synchronously inside WDDM under memory pressure,
+  // deadlocking s7_ple_wait_copy_kernel before the calling thread reaches ple_finish()) and when PLE is
+  // already RAM-resident (E->ple_reader == nullptr, <5 us memcpy).
   bool s7_late_ple_on() const {
-    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->d_ple_tab == nullptr && h_in_dev != nullptr;
+    return !wddm_driver && vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->ple_reader != nullptr && E->d_ple_tab == nullptr && h_in_dev != nullptr;
   }
 
   void main_input(int R) {
@@ -957,23 +961,35 @@
         VX_CK(cudaEventRecord(ev_sh1, sh_st));
       };
       if (sh_ovl && tp_sh_at == 0) fork_sh();
-      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+      const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
+      const int rp_gum =
+          (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+           hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
+           (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
+            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
+           E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
+           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row))
+              ? kern::hc3::fused_rp_gum(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)
+              : 0;
+      const bool will_fused_rp = rp_gum > 0;
+      const bool inline_shg =
+          will_fused_rp && w.shg.nrows == 1 && w.shg.ncols == D.H &&
+          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
+      if (inline_shg) {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
+      } else {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+      }
       l2s(9);
       if (sh_ovl && tp_sh_at == 1) fork_sh();
       bool fused_rp = false;
-      const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
-      if (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-          sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
-          hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
-          (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
-           E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
-          E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
-          dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
-          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
+      if (will_fused_rp) {
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
+            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -1134,10 +1150,13 @@
       sts(4 * layer);
       l2s(1);
       main_hc_attn(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage && dflash2::tap_uses_attn_mix()) {
-        dflash2::enqueue_tap_mixed(layer, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
-        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
-          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      if (dflash2_tap_buf && E->last_stage && dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_mixed(tap_slot, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
       }
       sts(4 * layer + 1);
       l2s(2);
@@ -1149,10 +1168,13 @@
       sts(4 * layer + 3);
       l2s(8);
       main_moe(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage && !dflash2::tap_uses_attn_mix()) {
-        dflash2::enqueue_tap_hc4_mean(layer, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
-          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      if (dflash2_tap_buf && E->last_stage && !dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_hc4_mean(tap_slot, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
       }
     }
     l2_layer = static_cast<int>(E->L.size()), l2s(0);
@@ -1204,8 +1226,8 @@
                               ? s3->static_vram_ptr_fast()
                               : nullptr;
     const int rp_gum = (svp != nullptr && E) ? E->fused_route_prep_gum(w, l, R, svp) : 0;
-    const bool fuse_shg = (rp_gum > 0) && w.shg.type == T_F32 && w.shg.ncols == D.H && w.shg.nrows == 1 &&
-                          (D.H % 4) == 0 && (reinterpret_cast<uintptr_t>(w.shg.d) & 15u) == 0u;
+    const bool fuse_shg = (rp_gum > 0) && w.shg.ncols == D.H && w.shg.nrows == 1 &&
+                          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
     if (fuse_shg) {
       gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
     } else {
@@ -1219,7 +1241,7 @@
           R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
           vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
-          fuse_shg ? reinterpret_cast<const float*>(w.shg.d) : nullptr);
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;
     }
@@ -1922,13 +1944,29 @@
       }
     };
     struct ResetCap { bool& s; bool& l; ~ResetCap() { s = false; l = false; } } reset_cap{cap_short, cap_long};
+    // In attached_steps mode, Engine::capture_graphs() runs AFTER spec::capture() for mandatory sv=0 Tree graphs;
+    // keep 512 MiB headroom so optional short/long variants never starve mandatory base graph instantiation.
+    const size_t kOptGraphMinFreeBytes = attached_steps ? (512ULL << 20) : (192ULL << 20);
+    auto opt_vram_ok = [&]() -> bool {
+      size_t fb = 0, tb = 0;
+      return cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb >= kOptGraphMinFreeBytes;
+    };
+    bool opt_graph_trimmed = false;
     for (int sv = 0; sv < 3; ++sv) {
       if ((sv == 1 && !short_graphs) || (sv == 2 && long_from.empty())) continue;
+      if (sv >= 1 && !opt_vram_ok()) {
+        opt_graph_trimmed = true;
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+        continue;
+      }
       cap_short = sv == 1;
       cap_long = sv == 2;
       const int key = sv == 1 ? kShortKey : sv == 2 ? kLongKey : 0;
+      bool sv_trimmed = false;
       if (!attached_steps) for (int R : buckets) {
         if (sv == 2 && !long_from.count(R)) continue;
+        if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
         FloorGraphUse floor_use;
         cudaGraphExec_t ge = capture_spec_graph([&] {
           struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
@@ -1940,6 +1978,7 @@
       } else if (vx_s7_opt_on() && (sv == 1 || (sv == 2 && n_qsa > 0)) && E) {
         for (int R : buckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (!opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           for (int timed = 0; timed < (E->cfg.timing ? 2 : 1); ++timed) {
             (timed ? E->tgraphs : E->graphs)[{static_cast<int>(gpu::WindowKind::Tree), R + key}] = E->capture_exec([&] {
               E->enqueue_window(gpu::WindowKind::Tree, R, timed != 0);
@@ -1950,6 +1989,7 @@
       if (mtp)
         for (int R : mbuckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           g_mtp[R + key] = capture_spec_graph([&] { enqueue_mtp(R); }, false);
           if (mtp_prefix_supported()) {
             // Keep every Full graph for continuation/root/draft and unsupported modes.
@@ -1960,6 +2000,14 @@
             g_mtp_nohead[R + key] = capture_spec_graph([&] { enqueue_mtp(R, MtpStepKind::NoHead); }, false);
           }
         }
+      if (sv_trimmed) {
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+      }
+    }
+    if (opt_graph_trimmed) {
+      std::fprintf(stderr, "spec: skipped optional short/long graph variants due to tight free VRAM (< %zu MiB); base graphs active\n",
+                   kOptGraphMinFreeBytes >> 20);
     }
   }
   void upload_graphs() {

@@ -2,14 +2,885 @@
 // Pure host-side DFlash2 / DMTP tap configuration and discrete bucket-aware cutoff policy.
 // Compiled into vxspec (host library) so both the CUDA runtime (`src/spec/dflash2_cuda.cu`)
 // and host-only CI / ASan unit tests exercise the exact same policy math.
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "platform/platform.h"
 
 namespace vx::spec::dflash2 {
 
 inline constexpr int kNumTapLayers = 5;
+inline constexpr int kMaxBatchReqs = 16;
+inline constexpr uint64_t kMaxKvCacheBudgetBytes = 4ULL << 30;  // 4 GiB KV budget cap matching dflash2_engine.cuh
+
+// Shared topology eligibility check for standalone DFlash2 / DMTP attachment
+// (all tap layers must reside on one rank: single-card or single-clique TP+EP).
+inline bool topology_allows_attach(bool has_multi_stages, size_t n_planned_stages, bool planned_tp_ep) {
+  return !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
+}
+
+// Host-side checkpoint geometry (CUDA-free, shared by planner, serving, and dflash2_engine.cuh).
+struct CheckpointShape {
+  int layers = 5;
+  int hidden_size = 2560;
+  int intermediate_size = 7680;
+  int q_heads = 32;
+  int kv_heads = 8;
+  int head_dim = 128;
+  int conv_group_size = 16;
+  int sel_rank = 256;
+  int vocab = 248320;
+  int block_size = 8;
+  bool has_block_size = false;
+  bool loaded_from_file = false;
+};
+
+// Exact per-slot fp16 KV cache footprint of a DFlash2 / DMTP draft engine.
+// Shared directly between split_plan.cpp and dflash2_engine.cuh so planner and allocator never drift.
+inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int max_ctx) {
+  const uint64_t l = static_cast<uint64_t>(std::max(1, layers));
+  const uint64_t kv_dim = static_cast<uint64_t>(std::max(1, kv_heads)) *
+                          static_cast<uint64_t>(std::max(1, head_dim));
+  const uint64_t ctx = static_cast<uint64_t>(std::max(1, max_ctx));
+  return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * max_ctx * kv_dim * sizeof(fp16)
+}
+
+// Shared effective KV slot count under the loader's 4 GiB KV cache cap (and optional runtime free VRAM).
+// Used by both dflash2_engine.cuh:init and estimate_engine_vram_bytes so long-context multi-slot plans match runtime.
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+  if (requested_slots <= 1) return 1;
+  uint64_t budget_b = kMaxKvCacheBudgetBytes;
+  if (free_vram_b > 0) {
+    const uint64_t safe_free = (free_vram_b > (1024ULL << 20))
+                                   ? (free_vram_b - (1024ULL << 20))
+                                   : ((free_vram_b > (768ULL << 20)) ? (free_vram_b / 3) : 0ULL);
+    const uint64_t third_free = (free_vram_b > (1ULL << 30)) ? (free_vram_b / 3) : 0ULL;
+    budget_b = std::min<uint64_t>(kMaxKvCacheBudgetBytes, std::max<uint64_t>(third_free, safe_free));
+  }
+  const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
+  return std::clamp(requested_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+}
+
+// Shared Q4 activation gate between host planner and CUDA loader (`dflash2_engine.cuh`):
+// Q4 requires Volta+ (`cc_major >= 7`); Pascal `sm_61` (`cc_major < 7`) falls back to Q8/FP16.
+inline int resolve_q4_mode(int req_q4_mode, int cc_major) {
+  return (cc_major > 0 && cc_major < 7) ? 0 : req_q4_mode;
+}
+
+inline int env_q4_mode(int cc_major = 8) {
+  int q4_mode = 0;
+  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) q4_mode = std::atoi(q4);
+  return resolve_q4_mode(q4_mode, cc_major);
+}
+
+struct EngineVramParams {
+  int max_req_slots = 1;
+  int max_ctx = 4096;
+  bool use_q8 = true;       // matches dflash2_cuda.cu:376 (default true; overridden by VX_DFLASH2_Q8)
+  int q4_mode = 0;          // VX_DFLASH2_Q4 (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
+  int emb_ggml_type = 8;    // 23=IQ4_XS (136 B / 256 elems), else Q8_0 (34 B / 32 elems) per dflash2_engine.cuh:5070
+  int out_ggml_type = -1;   // target output.weight ggml type (8=Q8_0, 14=Q6_K; <0 falls back to emb_ggml_type)
+  int target_vocab = 0;     // target GGUF tokenizer vocab (0 = shape.vocab)
+  uint64_t emb_rows = 0;    // target token_embd physical rows (0 = unspecified)
+  uint64_t out_rows = 0;    // target output physical rows (0 = unspecified)
+  int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
+  bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
+  int cc_major = 8;         // execution GPU compute capability major (< 7 disables Q4 matching CUDA loader)
+};
+
+// Single source of truth for effective active vocabulary shared by host planner and CUDA loader:
+// min(drafter_vocab, target_vocab, emb_rows, out_rows) over all positive bounds.
+inline int resolve_active_vocab(int ckpt_vocab, int target_vocab,
+                                uint64_t emb_rows = 0, uint64_t out_rows = 0) {
+  uint64_t eff = static_cast<uint64_t>(std::max(1, ckpt_vocab));
+  if (target_vocab > 0) eff = std::min<uint64_t>(eff, static_cast<uint64_t>(target_vocab));
+  if (emb_rows > 0) eff = std::min<uint64_t>(eff, emb_rows);
+  if (out_rows > 0) eff = std::min<uint64_t>(eff, out_rows);
+  const uint64_t imax = static_cast<uint64_t>(std::numeric_limits<int>::max());
+  return static_cast<int>(std::max<uint64_t>(1, std::min<uint64_t>(eff, imax)));
+}
+
+inline uint64_t mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool allow_q4) {
+  const uint64_t elems = static_cast<uint64_t>(std::max(0, N)) * static_cast<uint64_t>(std::max(0, K));
+  const bool aligned = (N > 0 && K > 0 && (N % 16) == 0 && (K % 128) == 0);
+  if (allow_q4 && aligned) {
+    return (elems / 2ull) + (elems / 32ull) * 4ull;  // d_q4 (4-bit) + d_q4sm (__half2 per 32)
+  }
+  if (allow_q8 && use_q8 && aligned) {
+    return elems + (elems / 32ull) * 2ull;  // d_q8 (int8) + d_q8s (__half per 32)
+  }
+  return elems * 2ull;  // d_f16
+}
+
+// Exact tensor-by-tensor resident & init-peak VRAM estimate matching dflash2_engine.cuh:init.
+// Returns max(steady_state_bytes, head_quantization_init_peak_bytes) so neither load-time head packing nor steady KV OOMs.
+inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const EngineVramParams& p,
+                                           uint64_t* out_kv_bytes = nullptr,
+                                           uint64_t* out_init_peak_bytes = nullptr,
+                                           uint64_t* out_steady_fixed_bytes = nullptr) {
+  const int H = std::max(16, shape.hidden_size);
+  const int I = std::max(16, shape.intermediate_size);
+  const int L = std::max(1, shape.layers);
+  const int hd = std::max(16, shape.head_dim);
+  const int Q = std::max(1, shape.q_heads) * hd;
+  const int KV = std::max(1, shape.kv_heads) * hd;
+  const int conv_proj = 4 * std::max(1, H / std::max(1, shape.conv_group_size));
+  const int sel_rank = std::max(16, shape.sel_rank);
+  const int ckpt_vocab = std::max(1, shape.vocab);
+  const int active_vocab = resolve_active_vocab(ckpt_vocab, p.target_vocab, p.emb_rows, p.out_rows);
+  const int head_vocab = (p.head_vocab_rows > 0) ? std::min(active_vocab, p.head_vocab_rows) : active_vocab;
+
+  const int eff_q4_mode = resolve_q4_mode(p.q4_mode, p.cc_major);
+  const bool q4_head = (eff_q4_mode == 1 || eff_q4_mode == 2 || eff_q4_mode == 3);
+  const bool q4_mlp  = (eff_q4_mode == 2 || eff_q4_mode == 3 || eff_q4_mode == 4 || eff_q4_mode == 5);
+  const bool q4_all  = (eff_q4_mode == 2 || eff_q4_mode == 5);
+
+  uint64_t weights_b = 0;
+  weights_b += mat_vram_bytes(H, 5 * H, p.use_q8, true, q4_all);  // fc.weight
+  if (p.is_dmtp) {
+    weights_b += mat_vram_bytes(H, 2 * H, p.use_q8, true, false);  // mtp_prefix_conditioner.linear_fc.weight
+  }
+  uint64_t per_layer_b = 0;
+  per_layer_b += mat_vram_bytes(conv_proj, H, p.use_q8, true, false);      // attn_kproj
+  per_layer_b += mat_vram_bytes(conv_proj, H, p.use_q8, true, false);      // mlp_kproj
+  per_layer_b += mat_vram_bytes(Q + 2 * KV, H, p.use_q8, true, q4_all);    // qkv_proj
+  per_layer_b += mat_vram_bytes(H, Q, p.use_q8, true, q4_all);             // o_proj
+  per_layer_b += mat_vram_bytes(2 * I, H, p.use_q8, true, q4_mlp);         // gate_up_proj
+  per_layer_b += mat_vram_bytes(H, I, p.use_q8, true, q4_mlp);             // down_proj
+  per_layer_b += static_cast<uint64_t>(10 * H + 2 * hd) * 4ull;            // fp32 norms + conv base kernels
+  weights_b += static_cast<uint64_t>(L) * per_layer_b;
+
+  // Candidate selector: hidden projection (FP16 when cuBLAS loaded) + pred/succ codebooks (2 * kVocab * sel_rank fp16).
+  weights_b += mat_vram_bytes(sel_rank, H, p.use_q8, false, false);
+  weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
+
+  // Target GGUF input embedding (`d_emb_raw`: IQ4_XS kept native, all other types stored as Q8_0).
+  const int emb_vocab = (p.emb_rows > 0) ? resolve_active_vocab(ckpt_vocab, 0, p.emb_rows, 0) : active_vocab;
+  const uint64_t emb_row_b = (p.emb_ggml_type == 23)
+                                 ? (static_cast<uint64_t>(H / 256) * 136ull)
+                                 : (static_cast<uint64_t>(H / 32) * 34ull);
+  weights_b += static_cast<uint64_t>(emb_vocab) * emb_row_b;
+
+  // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
+  const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
+  const bool quantizes_head = head_aligned && (q4_head || p.use_q8);
+  const uint64_t head_final_b = mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+  const uint64_t head_fp16_b = static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull;
+  const int eff_out_type = (p.out_ggml_type >= 0) ? p.out_ggml_type : p.emb_ggml_type;
+  uint64_t raw_q_b = 0ull;
+  if (eff_out_type == 8) {
+    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 32ull) * 34ull;
+  } else if (eff_out_type == 14) {
+    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 256ull) * 210ull;
+  }
+  const uint64_t pre_head_weights_b = weights_b;
+  weights_b += head_final_b;
+
+  // Peak VRAM during output head loading (`dflash2_engine.cuh:5203-5261`):
+  // Phase 1 (GPU dequant): `d_head_tmp` (FP16) + `d_tmp_q` (raw Q8_0 or Q6_K) live concurrently.
+  // Phase 2 (Q4/Q8 pack):  `d_head_tmp` (FP16) + `head_f16` (packed Q4/Q8) live concurrently.
+  const uint64_t dequant_peak_b = pre_head_weights_b + head_fp16_b + raw_q_b;
+  const uint64_t pack_peak_b = pre_head_weights_b + head_fp16_b + (quantizes_head ? head_final_b : 0ull);
+  const uint64_t init_peak_b = std::max(dequant_peak_b, pack_peak_b) + 64'000'000ull;
+
+  // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
+  const int eff_ctx = std::max(4096, p.max_ctx);
+  const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx);
+  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, 0);
+  const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
+
+  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh:5289-5339`).
+  const int max_blk = std::clamp(shape.block_size, 8, 16);
+  const int alloc_rows = (kv_slots > 1) ? std::max(max_blk, std::min(128, kv_slots * 8)) : max_blk;
+  const uint64_t logits_b = static_cast<uint64_t>(alloc_rows) * static_cast<uint64_t>(head_vocab) * 2ull;
+  uint64_t sk_need = 1'500'000ull;
+  const uint64_t sk_rows = static_cast<uint64_t>(std::min(max_blk, 16));
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(Q + 2 * KV) * 2ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(2 * KV) * 4ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(conv_proj) * 8ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(H) * 8ull);
+  const uint64_t splitk_b = std::min<uint64_t>(sk_need, 32ull << 20) * 4ull;
+  const uint64_t act_ws_b = 64'000'000ull + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
+  const uint64_t steady_fixed_b = weights_b + act_ws_b;
+  const uint64_t steady_b = steady_fixed_b + kv_b;
+
+  if (out_kv_bytes) *out_kv_bytes = kv_b;
+  if (out_init_peak_bytes) *out_init_peak_bytes = init_peak_b;
+  if (out_steady_fixed_bytes) *out_steady_fixed_bytes = steady_fixed_b;
+  return std::max(steady_b, init_peak_b);
+}
+
+inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, int max_req_slots,
+                                           int max_ctx, bool q4_on) {
+  EngineVramParams p;
+  p.max_req_slots = max_req_slots;
+  p.max_ctx = max_ctx;
+  p.q4_mode = q4_on ? 2 : 0;
+  return estimate_engine_vram_bytes(shape, p);
+}
+
+struct DeviceAssignment {
+  int dev1 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE, else -1 (= target_dev)
+  int dev2 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE2 when worker && async && !tap_dir, else -1
+
+  int resolved_dev1(int target_dev) const { return (dev1 >= 0) ? dev1 : target_dev; }
+  int resolved_dev2(int target_dev) const {
+    const int d1 = resolved_dev1(target_dev);
+    return (dev2 >= 0 && dev2 != d1 && dev2 != target_dev) ? dev2 : -1;
+  }
+  bool primary_on(int dev, int target_dev) const { return dev == resolved_dev1(target_dev); }
+  bool secondary_on(int dev, int target_dev) const {
+    const int d2 = resolved_dev2(target_dev);
+    return d2 >= 0 && dev == d2;
+  }
+};
+
+// Shared device placement resolver matching dflash2_cuda.cu:1946-1960,2124,2163.
+inline DeviceAssignment resolve_env_device_assignment() {
+  DeviceAssignment out;
+  auto parse_dev = [](const char* name) -> int {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return -1;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end != s && *end == '\0' && v >= 0 && v < 1024) return static_cast<int>(v);
+    return -1;
+  };
+  out.dev1 = parse_dev("VX_DFLASH2_DEVICE");
+  const auto tap_dir = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR");
+  const char* wk_env = std::getenv("VX_DFLASH2_WORKER");
+  const char* ap_env = std::getenv("VX_DFLASH2_ASYNC");
+  const bool worker_on = (!wk_env || !*wk_env) ? true : (std::atoi(wk_env) != 0);
+  const bool async_on = (!ap_env || !*ap_env) ? true : (std::atoi(ap_env) != 0);
+  const bool tap_off = (!tap_dir || tap_dir->empty());
+  if (worker_on && async_on && tap_off) {
+    out.dev2 = parse_dev("VX_DFLASH2_DEVICE2");
+  }
+  return out;
+}
+
+inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
+  std::error_code ec;
+  if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return 0;
+  const std::string u8 = vx::platform::path_to_utf8(p);
+  if (u8.size() >= 4 && u8.compare(u8.size() - 4, 4, ".bin") == 0) {
+    const uint64_t sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0 || (sz % 4ull) != 0) return 0;
+    const uint64_t cnt = sz / 4ull;
+    return static_cast<int>(std::min<uint64_t>(cnt, static_cast<uint64_t>(std::max(1, max_rows))));
+  }
+  std::ifstream vf(p, std::ios::binary);
+  if (!vf) return 0;
+  std::string text((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+  int count = 0;
+  bool in_tok = false;
+  for (char ch : text) {
+    const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f');
+    if (ws) {
+      in_tok = false;
+    } else if (!in_tok) {
+      in_tok = true;
+      ++count;
+      if (count >= max_rows) return max_rows;
+    }
+  }
+  return count;
+}
+
+// Single source of truth for compact output-vocab discovery shared by dflash2_cuda.cu, split_plan.cpp, and gpu_backend.cpp.
+// Returns UTF-8 path of the selected compact vocab file, or "" when full vocabulary is used.
+inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                                           int hidden_size, int active_vocab, bool prefer_128k,
+                                           const std::filesystem::path& exe_dir_in = {}) {
+  if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
+    const std::string_view sv(*vf);
+    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
+    return *vf;
+  }
+  if (active_vocab < 248320) return "";
+  std::error_code ec;
+  std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
+  std::vector<std::filesystem::path> dirs;
+  if (!mdir.empty()) dirs.push_back(mdir);
+  if (!gguf_dir.empty()) {
+    dirs.push_back(gguf_dir);
+    dirs.push_back(gguf_dir / "vx_assets");
+  }
+  if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
+    dirs.push_back(vx::platform::utf8_path(*ad));
+  }
+  if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
+    dirs.push_back(cdir);
+    dirs.push_back(cdir / "assets");
+  }
+  const std::filesystem::path edir = !exe_dir_in.empty() ? exe_dir_in : vx::platform::executable_dir();
+  if (!edir.empty()) {
+    dirs.push_back(edir / "assets");
+    if (edir.has_parent_path()) {
+      dirs.push_back(edir.parent_path() / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
+    }
+  }
+  dirs.push_back(std::filesystem::path("assets"));
+  const bool is_fn = (hidden_size == 2560);
+  std::vector<std::filesystem::path> cands;
+  if (prefer_128k) {
+    for (const auto& d : dirs) {
+      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
+      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
+    }
+  }
+  for (const auto& d : dirs) {
+    if (is_fn) {
+      cands.push_back(d / "vocab64k_ko_en.txt");
+      cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
+    }
+    cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
+    cands.push_back(d / "vocab64k_ids.txt");
+  }
+  for (const auto& vp : cands) {
+    if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
+      return vx::platform::path_to_utf8(vp);
+    }
+  }
+  return "";
+}
+
+// Resolves output head vocabulary row count using the exact same file selection as dflash2_cuda.cu.
+inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                                   int hidden_size, int active_vocab, bool prefer_128k,
+                                   const std::filesystem::path& exe_dir = {}) {
+  const int full_v = std::max(1, active_vocab);
+  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  if (vp.empty()) return full_v;
+  const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
+  return (n > 0) ? n : full_v;
+}
+
+// Fast CUDA-free safetensors header probe for DMTP prefix conditioner weights.
+inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
+  if (model_dir.empty()) return false;
+  std::error_code ec;
+  std::filesystem::path p = vx::platform::utf8_path(model_dir);
+  if (!std::filesystem::is_regular_file(p, ec)) {
+    const auto p1 = p / "model.safetensors";
+    const auto p2 = p / "model-00001-of-00001.safetensors";
+    if (std::filesystem::is_regular_file(p1, ec)) p = p1;
+    else if (std::filesystem::is_regular_file(p2, ec)) p = p2;
+    else return false;
+  }
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  uint64_t hdr_len = 0;
+  if (!f.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len))) return false;
+  if (hdr_len == 0 || hdr_len > (16ULL << 20)) return false;
+  std::string hdr(static_cast<size_t>(hdr_len), '\0');
+  if (!f.read(hdr.data(), static_cast<std::streamsize>(hdr_len))) return false;
+  return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
+}
+
+// Parses and validates a compact output-vocab file (.txt or .bin) against [0, active_vocab).
+// Shared by CUDA loader (`dflash2_engine.cuh`) and host regression tests.
+inline std::vector<int32_t> load_compact_vocab_ids(const std::string& vocab_file, int active_vocab,
+                                                   int max_topk_vocab) {
+  if (active_vocab <= 0 || max_topk_vocab <= 0) {
+    throw std::runtime_error("dflash2: invalid active_vocab/max_topk_vocab for VX_DFLASH2_VOCAB");
+  }
+  const auto vocab_path = vx::platform::utf8_path(vocab_file);
+  std::vector<int32_t> keep_ids;
+  std::vector<uint8_t> seen_id(static_cast<size_t>(active_vocab), 0u);
+  const bool is_bin = (vocab_file.size() >= 4 &&
+                       vocab_file.compare(vocab_file.size() - 4, 4, ".bin") == 0);
+  if (is_bin) {
+    std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
+    if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + vocab_file);
+    const std::streamoff sz = vf.tellg();
+    if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + vocab_file);
+    const uint64_t raw_cnt = static_cast<uint64_t>(sz) / 4ULL;
+    if (raw_cnt > static_cast<uint64_t>(max_topk_vocab)) {
+      throw std::runtime_error("dflash2: binary VX_DFLASH2_VOCAB entry count " + std::to_string(raw_cnt) +
+                               " exceeds top-k kernel limit " + std::to_string(max_topk_vocab));
+    }
+    vf.seekg(0, std::ios::beg);
+    std::vector<int32_t> raw_ids(static_cast<size_t>(raw_cnt));
+    vf.read(reinterpret_cast<char*>(raw_ids.data()), sz);
+    if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + vocab_file);
+    keep_ids.reserve(raw_ids.size());
+    for (int32_t id : raw_ids) {
+      if (id < 0 || id >= active_vocab) {
+        throw std::runtime_error("dflash2: token ID " + std::to_string(id) +
+                                 " outside active vocabulary [0, " + std::to_string(active_vocab) +
+                                 ") in binary VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (seen_id[static_cast<size_t>(id)]) {
+        throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                 " in binary VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      seen_id[static_cast<size_t>(id)] = 1u;
+      keep_ids.push_back(id);
+    }
+  } else {
+    std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
+    if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + vocab_file);
+    const std::streamoff sz = vf.tellg();
+    constexpr std::streamoff kMaxTextVocabBytes = static_cast<std::streamoff>(16LL << 20);  // 16 MiB cap
+    if (sz <= 0 || sz > kMaxTextVocabBytes) {
+      throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + vocab_file);
+    }
+    vf.seekg(0, std::ios::beg);
+    std::string text(static_cast<size_t>(sz), '\0');
+    vf.read(text.data(), sz);
+    if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + vocab_file);
+    const char* p = text.c_str();
+    const char* end_all = p + text.size();
+    auto is_ws = [](char ch) {
+      return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+    };
+    while (p < end_all) {
+      while (p < end_all && is_ws(*p)) ++p;
+      if (p >= end_all) break;
+      errno = 0;
+      char* end_tok = nullptr;
+      const long long raw_id = std::strtoll(p, &end_tok, 10);
+      if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
+        throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (raw_id < 0 || raw_id >= static_cast<long long>(active_vocab)) {
+        throw std::runtime_error("dflash2: token ID " + std::to_string(raw_id) +
+                                 " outside active vocabulary [0, " + std::to_string(active_vocab) +
+                                 ") in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      const int32_t id = static_cast<int32_t>(raw_id);
+      if (seen_id[static_cast<size_t>(id)]) {
+        throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                 " in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (keep_ids.size() >= static_cast<size_t>(max_topk_vocab)) {
+        throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
+                                 std::to_string(max_topk_vocab) + ": " + vocab_file);
+      }
+      seen_id[static_cast<size_t>(id)] = 1u;
+      keep_ids.push_back(id);
+      p = end_tok;
+    }
+  }
+  if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + vocab_file);
+  return keep_ids;
+}
+
+inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir,
+                                                    const CheckpointShape& shape,
+                                                    const std::filesystem::path& gguf_dir,
+                                                    int emb_ggml_type,
+                                                    int target_vocab,
+                                                    int max_req_slots,
+                                                    int max_ctx,
+                                                    uint64_t draft_vram_bytes = 0,
+                                                    const std::filesystem::path& exe_dir = {},
+                                                    int out_ggml_type = -1,
+                                                    int cc_major = 8,
+                                                    uint64_t emb_rows = 0,
+                                                    uint64_t out_rows = 0) {
+  EngineVramParams p;
+  p.max_req_slots = max_req_slots;
+  p.max_ctx = max_ctx;
+  p.use_q8 = true;
+  if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) p.use_q8 = (std::atoi(q8) != 0);
+  p.cc_major = cc_major > 0 ? cc_major : 8;
+  p.q4_mode = env_q4_mode(p.cc_major);
+  p.emb_ggml_type = emb_ggml_type;
+  p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
+  p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
+  p.emb_rows = emb_rows;
+  p.out_rows = out_rows;
+  const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
+  const bool prefer_128k = (draft_vram_bytes == 0 || draft_vram_bytes >= (10ULL << 30));
+  p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
+  p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
+  return p;
+}
+
+// Exact decimal-integer check on raw JSON number tokens (shared by host planner and CUDA loader).
+// Rejects float rounding like 10.0000000000000001 and underflow like 1e-400 while accepting 2.0, 2e0, 1.6e1.
+inline bool is_exact_decimal_int_token(std::string_view raw) {
+  size_t i = 0;
+  const size_t n = raw.size();
+  if (i < n && (raw[i] == '-' || raw[i] == '+')) ++i;
+  int64_t int_trail_zero = 0;
+  bool any_nonzero = false;
+  bool any_digit = false;
+  while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+    any_digit = true;
+    if (raw[i] != '0') {
+      any_nonzero = true;
+      int_trail_zero = 0;
+    } else if (any_nonzero) {
+      ++int_trail_zero;
+    }
+    ++i;
+  }
+  int64_t frac_nz_len = 0;
+  int64_t frac_cur = 0;
+  if (i < n && raw[i] == '.') {
+    ++i;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+      any_digit = true;
+      ++frac_cur;
+      if (raw[i] != '0') {
+        any_nonzero = true;
+        frac_nz_len = frac_cur;
+      }
+      ++i;
+    }
+  }
+  if (!any_digit) return false;
+  int64_t exp_val = 0;
+  if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+    ++i;
+    int sign = 1;
+    if (i < n && (raw[i] == '-' || raw[i] == '+')) {
+      if (raw[i] == '-') sign = -1;
+      ++i;
+    }
+    if (i >= n || raw[i] < '0' || raw[i] > '9') return false;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+      if (exp_val < 1'000'000) exp_val = exp_val * 10 + (raw[i] - '0');
+      ++i;
+    }
+    exp_val *= sign;
+  }
+  if (i != n) return false;
+  if (!any_nonzero) return true;
+  if (frac_nz_len > 0) return exp_val >= frac_nz_len;
+  return exp_val + int_trail_zero >= 0;
+}
+
+// Parses a strict RFC 8259 JSON number token that represents an exact integer in [lo, hi]
+// (accepts decimal/exponent forms like 2.0, 2e0, 1.6e1 without float rounding error).
+inline bool parse_exact_json_int(std::string_view tok, int lo, int hi, int& val) {
+  const size_t n = tok.size();
+  if (n == 0) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (tok[i] == '-') {
+    neg = true;
+    ++i;
+    if (i >= n) return false;
+  }
+  const size_t int_start = i;
+  if (tok[i] == '0') {
+    ++i;
+    if (i < n && tok[i] >= '0' && tok[i] <= '9') return false;  // RFC 8259 forbids leading zeros
+  } else if (tok[i] >= '1' && tok[i] <= '9') {
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') ++i;
+  } else {
+    return false;
+  }
+  const std::string_view int_part = tok.substr(int_start, i - int_start);
+  std::string_view frac_part;
+  if (i < n && tok[i] == '.') {
+    ++i;
+    const size_t frac_start = i;
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') ++i;
+    if (i == frac_start) return false;  // RFC 8259 requires >= 1 digit after '.'
+    frac_part = tok.substr(frac_start, i - frac_start);
+  }
+  int64_t exp_val = 0;
+  if (i < n && (tok[i] == 'e' || tok[i] == 'E')) {
+    ++i;
+    int esign = 1;
+    if (i < n && (tok[i] == '-' || tok[i] == '+')) {
+      if (tok[i] == '-') esign = -1;
+      ++i;
+    }
+    if (i >= n || tok[i] < '0' || tok[i] > '9') return false;
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') {
+      if (exp_val < 1'000'000) exp_val = exp_val * 10 + (tok[i] - '0');
+      ++i;
+    }
+    exp_val *= esign;
+  }
+  if (i != n) return false;
+  if (!is_exact_decimal_int_token(tok)) return false;
+
+  std::string digits;
+  digits.reserve(int_part.size() + frac_part.size());
+  digits.append(int_part);
+  digits.append(frac_part);
+  size_t first_nz = 0;
+  while (first_nz < digits.size() && digits[first_nz] == '0') ++first_nz;
+  if (first_nz == digits.size()) {
+    if (0 < lo || 0 > hi) return false;
+    val = 0;
+    return true;
+  }
+  digits.erase(0, first_nz);
+  int64_t shift = exp_val - static_cast<int64_t>(frac_part.size());
+  if (shift < 0) {
+    const size_t trim = static_cast<size_t>(-shift);
+    if (trim >= digits.size()) return false;
+    for (size_t k = digits.size() - trim; k < digits.size(); ++k) {
+      if (digits[k] != '0') return false;
+    }
+    digits.resize(digits.size() - trim);
+    shift = 0;
+  }
+  const uint64_t max_mag = neg ? (lo < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(lo)) : 0ull)
+                               : (hi > 0 ? static_cast<uint64_t>(hi) : 0ull);
+  uint64_t acc = 0;
+  for (char ch : digits) {
+    acc = acc * 10ull + static_cast<uint64_t>(ch - '0');
+    if (acc > max_mag) return false;
+  }
+  for (int64_t k = 0; k < shift; ++k) {
+    if (acc > max_mag / 10ull) return false;
+    acc *= 10ull;
+  }
+  const int64_t signed_v = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+  if (signed_v < static_cast<int64_t>(lo) || signed_v > static_cast<int64_t>(hi)) return false;
+  val = static_cast<int>(signed_v);
+  return true;
+}
+
+inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& out) {
+  if (text.size() >= 3 && text.substr(0, 3) == std::string_view("\xEF\xBB\xBF", 3)) {
+    text.remove_prefix(3);
+  }
+  const size_t n = text.size();
+  size_t i = 0;
+  auto skip_ws = [&]() {
+    while (i < n && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+  };
+  auto read_string = [&](std::string& dst) -> bool {
+    dst.clear();
+    if (i >= n || text[i] != '"') return false;
+    ++i;
+    while (i < n) {
+      const char ch = text[i++];
+      if (ch == '"') return true;
+      if (ch == '\\') {
+        if (i >= n) return false;
+        const char esc = text[i++];
+        if (esc == 'u') {
+          if (i + 4 > n) return false;
+          i += 4;
+          dst.push_back('?');
+        } else {
+          dst.push_back(esc);
+        }
+      } else {
+        dst.push_back(ch);
+      }
+    }
+    return false;
+  };
+  auto parse_pos_int = [](std::string_view tok, int lo, int hi, int& val) -> bool {
+    return parse_exact_json_int(tok, lo, hi, val);
+  };
+
+  skip_ws();
+  if (i >= n || text[i] != '{') return false;
+
+  CheckpointShape tmp = out;
+  int best_prio[10] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+  bool best_invalid[10] = {};
+  auto record_field = [&](std::string_view key, std::string_view tok, int prio, bool is_str = false) {
+    int idx = -1, lo = 1, hi = 1;
+    if (key == "num_hidden_layers") { idx = 0; lo = 1; hi = 64; }
+    else if (key == "hidden_size") { idx = 1; lo = 16; hi = 65536; }
+    else if (key == "intermediate_size") { idx = 2; lo = 16; hi = 262144; }
+    else if (key == "num_attention_heads") { idx = 3; lo = 1; hi = 512; }
+    else if (key == "num_key_value_heads") { idx = 4; lo = 1; hi = 512; }
+    else if (key == "head_dim") { idx = 5; lo = 16; hi = 1024; }
+    else if (key == "block_size") { idx = 6; lo = 2; hi = 16; }
+    else if (key == "conv_group_size") { idx = 7; lo = 1; hi = 256; }
+    else if (key == "selector_rank") { idx = 8; lo = 16; hi = 1024; }
+    else if (key == "vocab_size") { idx = 9; lo = 1; hi = 262144; }
+    else return;
+    if (!is_str && tok == "null") return;
+    if (prio >= best_prio[idx]) return;
+    best_prio[idx] = prio;
+    int v = 0;
+    if (is_str || !parse_pos_int(tok, lo, hi, v)) {
+      best_invalid[idx] = true;
+      return;
+    }
+    best_invalid[idx] = false;
+    switch (idx) {
+      case 0: tmp.layers = v; break;
+      case 1: tmp.hidden_size = v; break;
+      case 2: tmp.intermediate_size = v; break;
+      case 3: tmp.q_heads = v; break;
+      case 4: tmp.kv_heads = v; break;
+      case 5: tmp.head_dim = v; break;
+      case 6: tmp.block_size = v; tmp.has_block_size = true; break;
+      case 7: tmp.conv_group_size = v; break;
+      case 8: tmp.sel_rank = v; break;
+      case 9: tmp.vocab = v; break;
+      default: break;
+    }
+  };
+
+  struct Frame {
+    bool is_obj = true;
+    bool expect_key = true;
+    bool after_colon = false;
+  };
+  std::vector<Frame> stk;
+  int obj_depth = 0;
+  int arr_depth = 0;
+  int cfg_obj_depth = -1;
+  std::string cur_key;
+  std::string tmp_str;
+
+  auto finish_value = [&]() {
+    if (!stk.empty() && stk.back().is_obj) {
+      stk.back().after_colon = false;
+      stk.back().expect_key = true;
+    }
+    cur_key.clear();
+  };
+
+  while (i < n) {
+    skip_ws();
+    if (i >= n) break;
+    const char ch = text[i];
+    if (ch == '{') {
+      const bool enter_cfg = (obj_depth == 1 && arr_depth == 0 && !stk.empty() &&
+                              stk.back().is_obj && stk.back().after_colon &&
+                              (cur_key == "dflash_config" || cur_key == "draft_config"));
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, "", prio, true);
+      }
+      if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        stk.back().after_colon = false;
+        stk.back().expect_key = true;
+      }
+      cur_key.clear();
+      ++i;
+      ++obj_depth;
+      if (enter_cfg) cfg_obj_depth = obj_depth;
+      stk.push_back(Frame{true, true, false});
+    } else if (ch == '}') {
+      ++i;
+      if (stk.empty() || !stk.back().is_obj) return false;
+      if (obj_depth == cfg_obj_depth) cfg_obj_depth = -1;
+      --obj_depth;
+      stk.pop_back();
+      if (stk.empty()) break;
+    } else if (ch == '[') {
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, "", prio, true);
+      }
+      if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        stk.back().after_colon = false;
+        stk.back().expect_key = true;
+      }
+      cur_key.clear();
+      ++i;
+      ++arr_depth;
+      stk.push_back(Frame{false, false, false});
+    } else if (ch == ']') {
+      ++i;
+      if (stk.empty() || stk.back().is_obj) return false;
+      --arr_depth;
+      stk.pop_back();
+    } else if (ch == ',') {
+      ++i;
+      if (!stk.empty() && stk.back().is_obj) {
+        stk.back().expect_key = true;
+        stk.back().after_colon = false;
+      }
+      cur_key.clear();
+    } else if (ch == ':') {
+      ++i;
+      if (!stk.empty() && stk.back().is_obj) {
+        stk.back().expect_key = false;
+        stk.back().after_colon = true;
+      }
+    } else if (ch == '"') {
+      if (!stk.empty() && stk.back().is_obj && stk.back().expect_key) {
+        if (!read_string(cur_key)) return false;
+        stk.back().expect_key = false;
+      } else {
+        if (!read_string(tmp_str)) return false;
+        if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+          const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+          record_field(cur_key, tmp_str, prio, true);
+        }
+        finish_value();
+      }
+    } else {
+      const size_t start = i;
+      while (i < n && text[i] != ',' && text[i] != '}' && text[i] != ']' &&
+             text[i] != ' ' && text[i] != '\t' && text[i] != '\r' && text[i] != '\n') {
+        ++i;
+      }
+      const std::string_view tok = text.substr(start, i - start);
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, tok, prio, false);
+      }
+      finish_value();
+    }
+  }
+  skip_ws();
+  if (!stk.empty() || i != n) return false;
+  for (bool inv : best_invalid) {
+    if (inv) return false;
+  }
+  tmp.loaded_from_file = true;
+  out = tmp;
+  return true;
+}
+
+inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int fallback_hidden = 0,
+                                             int fallback_vocab = 0) {
+  CheckpointShape out;
+  if (fallback_hidden > 0) {
+    out.hidden_size = fallback_hidden;
+    if (fallback_hidden <= 2048) out.intermediate_size = 6144;
+  }
+  if (fallback_vocab > 0) out.vocab = fallback_vocab;
+  if (model_dir.empty()) return out;
+  std::error_code ec;
+  std::filesystem::path p = vx::platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(p, ec)) {
+    p = p.parent_path() / "config.json";
+  } else {
+    const auto sl = model_dir.size();
+    constexpr std::string_view kSuf = ".safetensors";
+    if (sl >= kSuf.size() && model_dir.compare(sl - kSuf.size(), kSuf.size(), kSuf) == 0) {
+      p = p.parent_path() / "config.json";
+    } else {
+      p = p / "config.json";
+    }
+  }
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return out;
+  std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (text.empty()) return out;
+  CheckpointShape parsed = out;
+  if (parse_checkpoint_shape_json(text, parsed)) return parsed;
+  return out;
+}
 
 struct TapConfig {
   std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};

@@ -27,27 +27,27 @@ DEFAULT_REV = "main"
 
 PRESETS: Dict[str, Tuple[str, str]] = {
     "qwen4-4.2bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-4.2bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 8-24GB Ampere / multi-GPU)",
     ),
     "qwen4-4.5bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-4.5bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (balanced multi-GPU)",
     ),
     "qwen4-5.1bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-5.1bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision)",
     ),
     "qwen4-3.4bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-3.4bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 1x24G / 4x16G)",
     ),
     "qwen4-2.2bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-2.2bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB V100)",
     ),
     "qwen4-q8": (
-        "karwin7664/Qwen4-35B-A3B-KO-Q8_0",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0",
         "Qwen4-35B-A3B KO-tuned Q8_0 (reference precision)",
     ),
     "qwen4-dmtp-v4": (

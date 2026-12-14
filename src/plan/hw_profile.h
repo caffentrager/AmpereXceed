@@ -313,6 +313,38 @@ struct ServeKvBudget {
   bool scaled_back = false;
 };
 
+// Optional co-resident drafter (e.g. DFlash2/DMTP) memory curve on the bottleneck rank:
+// evaluates per-candidate `(slots, ctx)` with its own minimum context floor (`min_ctx = 4096`),
+// 4 GiB KV budget cap (`cap_bytes`), load-time init peak (`min_total_b`), and hetero rank headroom (`surplus_b`).
+struct ExtraKvCurve {
+  uint64_t kv_per_tok = 0;
+  int min_ctx = 4096;
+  int max_slots = 16;
+  uint64_t cap_bytes = 4ULL << 30;
+  uint64_t fixed_b = 0;      // steady weights + activations/workspace
+  uint64_t min_total_b = 0;  // load-time init peak (e.g. FP16 head packing temp buffer)
+  uint64_t surplus_b = 0;    // extra VRAM on drafter rank above bottleneck rank
+  int fixed_slots = 0;       // > 0 overrides candidate slot count (e.g. engine2 always uses 1 slot)
+  bool requires_auto_mtp = false;  // true for DMTP paired with auto-discovered MTP (freed if auto_mtp disabled)
+
+  bool active() const { return kv_per_tok > 0 || fixed_b > 0 || min_total_b > 0; }
+
+  uint64_t bytes_for(int s, int c) const {
+    if (!active()) return 0ULL;
+    const uint64_t eff_c = static_cast<uint64_t>(std::max(min_ctx, std::max(512, c)));
+    const uint64_t per_sl = eff_c * kv_per_tok;
+    const int req_s = fixed_slots > 0 ? fixed_slots : std::max(1, s);
+    int eff_s = std::clamp(req_s, 1, std::max(1, max_slots));
+    if (eff_s > 1 && cap_bytes > 0 && per_sl > 0) {
+      const int by_cap = std::max(1, static_cast<int>(cap_bytes / per_sl));
+      eff_s = std::clamp(eff_s, 1, by_cap);
+    }
+    const uint64_t steady_tot = fixed_b + static_cast<uint64_t>(eff_s) * per_sl;
+    const uint64_t req_tot = std::max(steady_tot, min_total_b);
+    return (req_tot > surplus_b) ? (req_tot - surplus_b) : 0ULL;
+  }
+};
+
 // Evaluates the marginal window time cost of reserving `slots * (ctx * kv_b_per_tok + state_b_per_slot)` vs using
 // those bytes for expert VRAM cache (`fv`), including explicit context-length attention/indexer HBM read cost.
 // Respects user-pinned `pin_slots` / `pin_ctx`. `free_vram_b` is the usable allocation budget (e.g. post-WDDM cap),
@@ -322,7 +354,8 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
                                              double cpu_lane_gbs, int req_slots_hint, int ctx_hint,
                                              double hbm_gbs = 0.0, bool pin_slots = false, bool pin_ctx = false,
                                              uint64_t extra_fixed_b = 0, uint64_t phys_vram_b = 0,
-                                             bool full_residency_cliff = false) {
+                                             bool full_residency_cliff = false,
+                                             ExtraKvCurve extra_kv = {}) {
   ServeKvBudget out{};
   const uint64_t tier_vram_b = phys_vram_b > 0 ? phys_vram_b : free_vram_b;
   const int base_slots = req_slots_hint > 0 ? req_slots_hint : recommended_serve_slots(tier_vram_b);
@@ -335,8 +368,9 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
   const uint64_t eff_exp_b = routed_exp_b > 0 ? routed_exp_b : 50'292'326'400ULL;
 
   auto calc_kv_bytes = [&](int s, int c) -> uint64_t {
-    return static_cast<uint64_t>(std::max(1, s)) *
-           (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+    const uint64_t base_kv = static_cast<uint64_t>(std::max(1, s)) *
+                             (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+    return base_kv + extra_kv.bytes_for(s, c);
   };
 
   const uint64_t runtime_reserve_b =
@@ -345,16 +379,23 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
   const uint64_t post_dense_b = (free_vram_b > fixed_b) ? (free_vram_b - fixed_b) : 0ULL;
 
   out.kv_total_bytes = calc_kv_bytes(out.slots, out.ctx);
-  const uint64_t early_base_b = full_residency_cliff ? fixed_b : dense_b;
-  if (free_vram_b == 0 || free_vram_b >= early_base_b + eff_exp_b + out.kv_total_bytes || (pin_slots && pin_ctx)) {
-    out.fv_with_budget = 1.0;
-    return out;
-  }
-
   auto eval_fv = [&](uint64_t kv_b) -> double {
     if (post_dense_b <= kv_b) return 0.0;
     return std::clamp(static_cast<double>(post_dense_b - kv_b) / static_cast<double>(eff_exp_b), 0.0, 1.0);
   };
+  if (free_vram_b == 0) {
+    out.fv_with_budget = 1.0;
+    return out;
+  }
+  if (pin_slots && pin_ctx) {
+    out.fv_with_budget = eval_fv(out.kv_total_bytes);
+    return out;
+  }
+  const uint64_t early_base_b = full_residency_cliff ? fixed_b : dense_b;
+  if (free_vram_b >= early_base_b + eff_exp_b + out.kv_total_bytes) {
+    out.fv_with_budget = 1.0;
+    return out;
+  }
 
   const int min_ref_ctx = std::min(base_ctx, 512);
   const uint64_t min_kv_b = calc_kv_bytes(1, min_ref_ctx);
@@ -600,33 +641,38 @@ struct ServeSafetyFit {
 inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dense_b, uint64_t s4_min_ws_b,
                                         uint64_t runtime_fixed_b, uint64_t auto_mtp_b, uint64_t kv_b_per_tok,
                                         uint64_t state_b_per_slot, int slots_in, int ctx_in,
-                                        bool pin_slots = false, bool pin_ctx = false, bool pin_prefill = false) {
+                                        bool pin_slots = false, bool pin_ctx = false, bool pin_prefill = false,
+                                        ExtraKvCurve extra_kv = {}) {
   ServeSafetyFit out{};
   out.slots = std::max(1, slots_in);
   out.ctx = std::max(512, ctx_in);
   const uint64_t eff_kv_tok = kv_b_per_tok > 0 ? kv_b_per_tok : 26112ULL;
   const uint64_t eff_state_slot = state_b_per_slot > 0 ? state_b_per_slot : 118'100'000ULL;
-  auto calc_kv = [&](int s, int c) -> uint64_t {
-    return static_cast<uint64_t>(std::max(1, s)) *
-           (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+  auto calc_kv = [&](int s, int c, bool include_extra = true) -> uint64_t {
+    const uint64_t base = static_cast<uint64_t>(std::max(1, s)) *
+                          (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+    return include_extra ? (base + extra_kv.bytes_for(s, c)) : base;
   };
   if (eff_vram_b == 0) {
     out.fixed_no_kv_bytes = stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b;
-    out.kv_total_bytes = calc_kv(out.slots, out.ctx);
+    out.kv_total_bytes = calc_kv(out.slots, out.ctx, true);
     return out;
   }
   if (auto_mtp_b > 0) {
     const int min_mtp_slots = pin_slots ? out.slots : 1;
     const int min_mtp_ctx = pin_ctx ? out.ctx : std::min(out.ctx, 2048);
-    if (eff_vram_b < stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b + calc_kv(min_mtp_slots, min_mtp_ctx)) {
+    if (eff_vram_b < stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b +
+                         calc_kv(min_mtp_slots, min_mtp_ctx, true)) {
       out.disable_auto_mtp = true;
     }
   }
   const uint64_t cur_mtp_b = out.disable_auto_mtp ? 0ULL : auto_mtp_b;
+  const bool extra_active = !extra_kv.requires_auto_mtp || !out.disable_auto_mtp;
   if (!pin_prefill && s4_min_ws_b > 0) {
     const int min_s4_slots = pin_slots ? out.slots : 1;
     const int min_s4_ctx = pin_ctx ? out.ctx : std::min(out.ctx, 1024);
-    if (eff_vram_b < stage_dense_b + s4_min_ws_b + runtime_fixed_b + cur_mtp_b + calc_kv(min_s4_slots, min_s4_ctx)) {
+    if (eff_vram_b < stage_dense_b + s4_min_ws_b + runtime_fixed_b + cur_mtp_b +
+                         calc_kv(min_s4_slots, min_s4_ctx, extra_active)) {
       out.disable_s4_prefill = true;
     }
   }
@@ -636,18 +682,18 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
 
   if (!pin_slots) {
     constexpr uint64_t kMultiSlotVictimHeadroom = 340'000'000ULL;
-    while (out.slots > 1 && calc_kv(out.slots, out.ctx) + kMultiSlotVictimHeadroom > avail_for_kv) {
+    while (out.slots > 1 && calc_kv(out.slots, out.ctx, extra_active) + kMultiSlotVictimHeadroom > avail_for_kv) {
       out.slots = (out.slots > 4) ? 4 : (out.slots > 2 ? 2 : 1);
       out.clamped = true;
     }
   }
   if (!pin_ctx) {
-    while (calc_kv(out.slots, out.ctx) > avail_for_kv && out.ctx > 512) {
+    while (calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv && out.ctx > 512) {
       out.ctx = (out.ctx > 4096) ? 4096 : (out.ctx > 2048 ? 2048 : (out.ctx > 1024 ? 1024 : 512));
       out.clamped = true;
     }
   }
-  out.kv_total_bytes = calc_kv(out.slots, out.ctx);
+  out.kv_total_bytes = calc_kv(out.slots, out.ctx, extra_active);
   return out;
 }
 

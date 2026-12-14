@@ -2699,6 +2699,91 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     ck.line(worst_gdn_rel < 1e-6,
             std::format("r4-gdn-split-norm (vh=32,48 R=1,4,16) vs ref rel-L2 {:.2e}", worst_gdn_rel));
 
+    // Verify 1-warp COL_W=8 fused gdn_step_w8_norm_kernel (TP-2/TP-4 low-v_heads R=1,2) bit-exactness vs ref.
+    double worst_w8_rel = 0.0, worst_w8_st_rel = 0.0;
+    for (int vh : {8, 12}) {
+      constexpr int kh = 4, kd = 128, vd = 128, Rmax = 2;
+      Dims gd{};
+      gd.k_heads = kh; gd.v_heads = vh; gd.kd = kd; gd.vd = vd;
+      gd.conv_dim = 2 * kh * kd + vh * vd; gd.eps = 1e-6f;
+      std::vector<float> h_st(static_cast<size_t>(Rmax) * vh * kd * vd);
+      std::vector<float> h_conv(static_cast<size_t>(Rmax) * gd.conv_dim);
+      std::vector<float> h_a(static_cast<size_t>(Rmax) * vh), h_b(static_cast<size_t>(Rmax) * vh);
+      std::vector<float> h_A(vh), h_dt(vh), h_z(static_cast<size_t>(Rmax) * vh * vd), h_nw(vd);
+      for (float& x : h_st) x = r4nd(r4rng) * 0.25f;
+      for (float& x : h_conv) x = r4nd(r4rng) * 0.5f;
+      for (float& x : h_a) x = r4nd(r4rng);
+      for (float& x : h_b) x = r4nd(r4rng);
+      for (float& x : h_A) x = -std::fabs(r4nd(r4rng)) - 0.1f;
+      for (float& x : h_dt) x = r4nd(r4rng) * 0.2f;
+      for (float& x : h_z) x = r4nd(r4rng);
+      for (float& x : h_nw) x = 0.5f + std::fabs(r4nd(r4rng));
+      std::vector<exec::Row> h_rows(Rmax);
+      std::vector<exec::RequestSlot> h_slots(Rmax);
+      for (int r = 0; r < Rmax; ++r) { h_rows[r] = {r, 0, r}; h_slots[r].state = r; }
+      float *d_st_r = dev_copy(h_st.data(), h_st.size() * sizeof(float));
+      float *d_st_g = dev_copy(h_st.data(), h_st.size() * sizeof(float));
+      float *d_conv = dev_copy(h_conv.data(), h_conv.size() * sizeof(float));
+      float *d_a = dev_copy(h_a.data(), h_a.size() * sizeof(float));
+      float *d_b = dev_copy(h_b.data(), h_b.size() * sizeof(float));
+      float *d_A = dev_copy(h_A.data(), h_A.size() * sizeof(float));
+      float *d_dt = dev_copy(h_dt.data(), h_dt.size() * sizeof(float));
+      float *d_z = dev_copy(h_z.data(), h_z.size() * sizeof(float));
+      float *d_nw = dev_copy(h_nw.data(), h_nw.size() * sizeof(float));
+      exec::Row* d_rw = dev_copy(h_rows.data(), h_rows.size() * sizeof(exec::Row));
+      exec::RequestSlot* d_sl = dev_copy(h_slots.data(), h_slots.size() * sizeof(exec::RequestSlot));
+      float *d_ob = nullptr, *d_yr = nullptr, *d_yg = nullptr;
+      unsigned* d_cnt = nullptr;
+      const size_t y_elems = static_cast<size_t>(Rmax) * vh * vd;
+      VX_CK(cudaMalloc(&d_ob, y_elems * sizeof(float)));
+      VX_CK(cudaMalloc(&d_yr, y_elems * sizeof(float)));
+      VX_CK(cudaMalloc(&d_yg, y_elems * sizeof(float)));
+      VX_CK(cudaMalloc(&d_cnt, static_cast<size_t>(Rmax) * vh * sizeof(unsigned)));
+      VX_CK(cudaMemset(d_cnt, 0, static_cast<size_t>(Rmax) * vh * sizeof(unsigned)));
+      Pools pr{}, pg{};
+      pr.n_gdn = 1; pr.gdn_state = d_st_r;
+      pg.n_gdn = 1; pg.gdn_state = d_st_g;
+      for (int rc : {1, 2}) {
+        VX_CK(cudaMemcpy(d_st_r, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_st_g, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice));
+        exec::WindowHeader wh{rc, rc, static_cast<uint32_t>(rc), 0};
+        exec::WindowHeader* dwh = dev_copy(&wh, sizeof(wh));
+        gdn_step_kernel<<<dim3(vh, vd / 32, rc), dim3(32, 4)>>>(dwh, d_rw, d_sl, pr, 0, d_conv, d_a, d_b, d_A, d_dt, gd, d_ob);
+        gdn_out_norm_kernel<<<dim3(vh, rc), 128>>>(dwh, d_ob, d_z, d_nw, gd, d_yr);
+        VX_CK(cudaMemset(d_ob, 0, y_elems * sizeof(float)));
+        launch_gdn_step_norm(rc, dwh, d_rw, d_sl, pg, 0, d_conv, d_a, d_b, d_A, d_dt, d_z, d_nw, d_cnt, gd, d_ob, d_yg, nullptr);
+        VX_CK(cudaGetLastError());
+        const size_t n_cur = static_cast<size_t>(rc) * vh * vd;
+        std::vector<float> hyr(n_cur), hyg(n_cur);
+        VX_CK(cudaMemcpy(hyr.data(), d_yr, n_cur * sizeof(float), cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hyg.data(), d_yg, n_cur * sizeof(float), cudaMemcpyDeviceToHost));
+        double se = 0.0, sr = 0.0;
+        for (size_t i = 0; i < n_cur; ++i) {
+          const double diff = static_cast<double>(hyg[i]) - static_cast<double>(hyr[i]);
+          se += diff * diff;
+          sr += static_cast<double>(hyr[i]) * static_cast<double>(hyr[i]);
+        }
+        worst_w8_rel = std::max(worst_w8_rel, std::sqrt(se / std::max(sr, 1e-12)));
+        const size_t st_cur = static_cast<size_t>(rc) * vh * kd * vd;
+        std::vector<float> hsr(st_cur), hsg(st_cur);
+        VX_CK(cudaMemcpy(hsr.data(), d_st_r, st_cur * sizeof(float), cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hsg.data(), d_st_g, st_cur * sizeof(float), cudaMemcpyDeviceToHost));
+        double sse = 0.0, ssr = 0.0;
+        for (size_t i = 0; i < st_cur; ++i) {
+          const double diff = static_cast<double>(hsg[i]) - static_cast<double>(hsr[i]);
+          sse += diff * diff;
+          ssr += static_cast<double>(hsr[i]) * static_cast<double>(hsr[i]);
+        }
+        worst_w8_st_rel = std::max(worst_w8_st_rel, std::sqrt(sse / std::max(ssr, 1e-12)));
+        cudaFree(dwh);
+      }
+      cudaFree(d_st_r); cudaFree(d_st_g); cudaFree(d_conv); cudaFree(d_a); cudaFree(d_b);
+      cudaFree(d_A); cudaFree(d_dt); cudaFree(d_z); cudaFree(d_nw); cudaFree(d_rw); cudaFree(d_sl);
+      cudaFree(d_ob); cudaFree(d_yr); cudaFree(d_yg); cudaFree(d_cnt);
+    }
+    ck.line(worst_w8_rel < 1e-6 && worst_w8_st_rel < 1e-6,
+            std::format("gdn-w8-norm (vh=8,12 R=1,2) vs ref rel-L2 y={:.2e} state={:.2e}", worst_w8_rel, worst_w8_st_rel));
+
     double worst_sh_rel = 0.0;
     for (int K_sh : {2048, 2560}) {
       const int fs_sh = (K_sh == 2048) ? 512 : 640;

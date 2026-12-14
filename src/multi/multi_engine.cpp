@@ -574,12 +574,19 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               }
             }
         }
+        bool tp_nvlink = false;
+        if (!tp_host) {
+          std::vector<int> grp_devs;
+          grp_devs.reserve(grp.stage_end - grp.stage_begin);
+          for (size_t a = grp.stage_begin; a < grp.stage_end; ++a) grp_devs.push_back(cfg_.stages[a].device);
+          tp_nvlink = probe::all_pairs_nvlink(grp_devs);
+        }
         const bool pp_in = (gi > 0);
         const bool pp_out = (gi + 1 < groups_.size());
-        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}",
+        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}{}",
                                           static_cast<size_t>(k) - grp.stage_begin, grp.world(),
                                           pp_in ? ";pp_in=1" : "", pp_out ? ";pp_out=1" : "",
-                                          tp_host ? ";host=1" : "");
+                                          tp_host ? ";host=1" : "", tp_nvlink ? ";nvlink=1" : "");
       }
     } else {
       auto so = s3o;

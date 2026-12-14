@@ -446,6 +446,20 @@ fs::path cache_dir() {
   return fs::temp_directory_path() / "voltaxceed";
 }
 
+fs::path executable_dir() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0) return {};
+    if (n < buf.size() - 1) {
+      buf.resize(n);
+      return fs::path(buf).parent_path();
+    }
+    if (buf.size() >= 32768) return {};
+    buf.resize(buf.size() * 2);
+  }
+}
+
 }  // namespace vx::platform
 
 #endif  // _WIN32

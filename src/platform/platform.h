@@ -161,6 +161,7 @@ uint64_t now_ns();
 std::string os_name();      // "Linux 6.8.0-147-generic", "Windows 10.0.19045"
 std::string hostname();
 std::filesystem::path cache_dir();  // per-user cache folder for probe results
+std::filesystem::path executable_dir();  // directory containing the running executable (empty on failure)
 // When VX_CUDA_EAGER_LOAD=1 is set (and CUDA_MODULE_LOADING is unset), sets CUDA_MODULE_LOADING=EAGER before any CUDA
 // context is created (so lazy module loading cannot fail with OOM after the expert cache fills VRAM; adapted from Strata
 // generate.cpp, MIT); always warns if CUDA_LAUNCH_BLOCKING=1 is set.

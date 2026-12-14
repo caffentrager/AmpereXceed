@@ -945,10 +945,13 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     s.vram_reserve_gb = static_cast<double>(e.prefill_reserve_bytes) / 1e9;
     note += std::format("S4 caller workspace {} bytes reserved before S3 placement. ", e.prefill_reserve_bytes);
   }
+  s.dflash2_reserve_bytes = e.cfg.dflash2_reserve_bytes;
+  if (s.dflash2_reserve_bytes > 0)
+    note += std::format("DFlash2/DMTP co-resident reserve {:.0f} MB. ", static_cast<double>(s.dflash2_reserve_bytes) / 1e6);
   s.vram_reserve_extra_mb = s3_parse_d(get("reserve_extra_mb", "256"));
   if (!std::isfinite(s.vram_reserve_extra_mb) || s.vram_reserve_extra_mb < 0 || s.vram_reserve_extra_mb > 16384)
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);
-  if (s.vram_reserve_gb > 0 && s.vram_reserve_extra_mb > 0)
+  if ((s.vram_reserve_gb > 0 || s.dflash2_reserve_bytes > 0) && s.vram_reserve_extra_mb > 0)
     note += std::format("+ {:.0f} MB kept free for what is allocated after placement (s3:reserve_extra_mb). ", s.vram_reserve_extra_mb);
   s.grow_margin_mb = s3_parse_d(get("grow", "-1"));  // Post-capture VRAM pool expansion margin in MB (s3:grow): expands dynamic VRAM expert slots into remaining free HBM after CUDA Graph capture (-1 = off)
   if (!std::isfinite(s.grow_margin_mb) || (s.grow_margin_mb != -1 && (s.grow_margin_mb < 0 || s.grow_margin_mb > 4096)))
@@ -2032,7 +2035,9 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       s.cfg.ws_lend = true;
     }
     const double defer_b = (s.plan_deferred && !e.cfg.spec_stage) ? static_cast<double>(e.cfg.loss_mtp_bytes + e.cfg.loss_workspace_bytes) : 0.0;
-    const double res_b = s.cfg.vram_reserve_gb * 1e9 + (s.cfg.vram_reserve_gb > 0 ? s.cfg.vram_reserve_extra_mb * 1e6 : defer_b) + 256e6;
+    const double d2_res_b = static_cast<double>(s.cfg.dflash2_reserve_bytes);
+    const double res_b = s.cfg.vram_reserve_gb * 1e9 + d2_res_b +
+                         ((s.cfg.vram_reserve_gb > 0 || s.cfg.dflash2_reserve_bytes > 0) ? s.cfg.vram_reserve_extra_mb * 1e6 : defer_b) + 256e6;
     const double lend_b = (s.cfg.ws_lend && s.cfg.vram_reserve_gb > 0) ? 0.90 * s.cfg.vram_reserve_gb * 1e9 : 0.0;
     const double vram_exp_b = s.cfg.vram_budget_gb >= 0
         ? std::min(s.cfg.vram_budget_gb * 1e9, std::max(0.0, static_cast<double>(free_vram) - res_b + lend_b))
@@ -2659,11 +2664,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       std::printf("[PERF-REGRESSION-ALERT] dev=%d S3 R4 copy bloat active in auto_policy\n", e.cfg.device);
     }
     const double base_min_fv = (total_vram >= (15ULL << 30)) ? 0.18 : (total_vram >= (11ULL << 30) ? 0.12 : 0.05);
-    const double eff_vram_after_res = static_cast<double>(free_vram) - std::max(0.0, s.cfg.vram_reserve_gb) * 1e9;
+    const double eff_vram_after_res = static_cast<double>(free_vram) - std::max(0.0, s.cfg.vram_reserve_gb) * 1e9 -
+                                      static_cast<double>(s.cfg.dflash2_reserve_bytes);
     const double min_expected_fv = exp_total > 0
         ? std::min(base_min_fv, 0.55 * std::max(0.0, eff_vram_after_res) / static_cast<double>(exp_total))
         : base_min_fv;
-    const bool s4_starved_s3 = s.cfg.vram_reserve_gb > 0 && eff_vram_after_res < 512e6;
+    const bool s4_starved_s3 = (s.cfg.vram_reserve_gb > 0 || s.cfg.dflash2_reserve_bytes > 0) && eff_vram_after_res < 512e6;
     if (!s.cfg.uma_zerocopy && !s4_starved_s3 && total_vram <= (18ULL << 30) && fv < min_expected_fv && s.cfg.vram_budget_gb < 0 && exp_total > 0) {
       reg_alert = true;
       std::printf("[PERF-REGRESSION-ALERT] dev=%d S3 VRAM residency critically low (fv=%.2f < %.2f on %.1f GB card)\n",
@@ -3240,7 +3246,9 @@ void after_capture(Engine::Impl& e) {
   const std::string n = s->stage->grow_after_capture();
   e.expert_vram_bytes = s->stage->vram_bytes();
   if (n.empty()) return;
+  if (!e.place_note.empty() && e.place_note.back() != '\n') e.place_note += "\n  ";
   e.place_note += n;
+  std::fflush(stdout);
   std::fputs(n.c_str(), stderr);
 }
 
@@ -3507,18 +3515,18 @@ bool step(Step st, StepCtx& c) {
       VX_CK(cudaEventRecord(e.tp_ev1, e.tp_sh_st));
     });
   }
-  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32 shg dot product!)
+  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32/F16/BF16 shg dot product!)
   const uint64_t* svp = (!v.prune.n && !v.cell_ptr_pull) ? sg.static_vram_ptr_fast() : nullptr;
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
-  const bool fuse_shg = (rp_gum > 0) && w.shg.type == T_F32 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
-                        (e.D.H % 4) == 0 && (reinterpret_cast<uintptr_t>(w.shg.d) & 15u) == 0u;
+  const bool fuse_shg = (rp_gum > 0) && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+                        kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   if (fuse_shg) {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}}, e.mixed, e.D.H, R);
   } else {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
   }
   const bool fused_rp = (rp_gum > 0) && e.try_fused_route_prep(
-      w, l, R, svp, c.st, fuse_shg ? reinterpret_cast<const float*>(w.shg.d) : nullptr);
+      w, l, R, svp, c.st, fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
   // Fuse bit 1: the route and the plan in one launch (no tier: the stage refuses it when the SSD gate must run between)
   if (!fused_rp && !sg.route_plan(l, R, c.st, v, {e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D})) {
     moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);

@@ -103,6 +103,9 @@ struct Config {
   // High-bandwidth TP+EP expert-parallel slice (ep_world > 1 partitions [0, n_expert) disjointly across ranks).
   int ep_rank = 0;
   int ep_world = 1;
+  // Post-placement VRAM reservation for a co-resident DFlash2 / DMTP draft engine on this device
+  // (independent of S4 prefill workspace reserve; honored by S3 even when S4 or s3:reserve_gb is 0).
+  uint64_t dflash2_reserve_bytes = 0;
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {

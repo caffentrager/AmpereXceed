@@ -265,6 +265,7 @@ struct Engine::Impl {
   // activations (sized for the largest bucket)
   float *hyper = nullptr, *normed = nullptr, *t320 = nullptr, *inj = nullptr, *mw = nullptr, *mixed = nullptr, *ybuf = nullptr;
   float *qkvb = nullptr, *zb = nullptr, *ab_a = nullptr, *ab_b = nullptr, *conv_out = nullptr, *ob = nullptr, *ob2 = nullptr;
+  unsigned* gdn_norm_cnt = nullptr;
   float *qg = nullptr, *kb = nullptr, *vb = nullptr, *iqb = nullptr, *rkb = nullptr, *q_out = nullptr, *iq_out = nullptr;
   float *scores = nullptr, *att = nullptr;
   int32_t *sel = nullptr, *n_sel = nullptr;
@@ -2234,6 +2235,8 @@ struct Engine::Impl {
     conv_out = dalloc<float>(r * D.conv_dim, &buf_bytes);
     ob = dalloc<float>(r * D.v_heads * D.vd, &buf_bytes);
     ob2 = dalloc<float>(r * D.v_heads * D.vd, &buf_bytes);
+    gdn_norm_cnt = dalloc<unsigned>(r * static_cast<size_t>(std::max(1, D.v_heads)), &buf_bytes);
+    VX_CK(cudaMemset(gdn_norm_cnt, 0, r * static_cast<size_t>(std::max(1, D.v_heads)) * sizeof(unsigned)));
     qg = dalloc<float>(r * qq * 2, &buf_bytes);
     kb = dalloc<float>(r * D.kv_heads * D.hd, &buf_bytes);
     vb = dalloc<float>(r * D.kv_heads * D.hd, &buf_bytes);
@@ -2687,11 +2690,19 @@ struct Engine::Impl {
     const double graph_reserve = (total_b > 0 && total_b <= (18ULL << 30))
                                      ? 96e6
                                      : ((cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0 || cfg.spec_stage) ? 350e6 : 96e6);  // graph instantiation, lazily created module data
+    const uint64_t d2_reserve_b =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t total_reserve_b = prefill_reserve_bytes + d2_reserve_b;
     uint64_t budget = 0;
-    if (cfg.expert_vram_gb >= 0) budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
-    else {
+    if (cfg.expert_vram_gb >= 0) {
+      budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
+      if (d2_reserve_b > 0) {
+        const uint64_t max_bgt = (free_b > total_reserve_b + 256) ? (free_b - total_reserve_b - 256) : 0ULL;
+        if (budget > max_bgt) budget = max_bgt;
+      }
+    } else {
       const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
-                         static_cast<double>(prefill_reserve_bytes);
+                         static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }
     if (prefill_reserve_bytes > free_b || free_b - prefill_reserve_bytes < 256 ||
@@ -3806,7 +3817,7 @@ struct Engine::Impl {
     gdn_conv_kernel<<<dim3(D.conv_dim / 128, R), 128, 0, st>>>(d_hdr, d_rows, d_slots, P, w.gl, qkvb, w.conv_w, D, conv_out);
     ck();
     if (ab_async) VX_CK(cudaStreamWaitEvent(st, tp_ev_ab, 0));
-    if (!try_launch_gdn_step_norm(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, zb, w.ssm_norm, D, ob2, st, ob, cfg.sel.require_batch_invariance)) {
+    if (!try_launch_gdn_step_norm(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, zb, w.ssm_norm, D, ob2, st, ob, cfg.sel.require_batch_invariance, gdn_norm_cnt)) {
       launch_gdn_step(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, D, ob, st);
       ck();
       gdn_out_norm_kernel<<<dim3(D.v_heads, R), 128, 0, st>>>(d_hdr, ob, zb, w.ssm_norm, D, ob2);
@@ -4012,13 +4023,13 @@ struct Engine::Impl {
     return combined_done;
   }
   bool try_fused_route_prep(const LayerW& w, int l, int R, const uint64_t* vram_ptr, cudaStream_t s,
-                            const float* shg_w = nullptr) {
+                            const uint8_t* shg_w = nullptr, int shg_type = T_F32) {
     const int rp_gum = fused_route_prep_gum(w, l, R, vram_ptr);
     if (rp_gum <= 0) return false;
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w);
+        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w, shg_type);
     ck();
     return true;
   }
@@ -4104,8 +4115,8 @@ struct Engine::Impl {
     }
     const double link_Bpus = (link_gbs > 0 ? link_gbs : 6.4) * 1e3;
     const int rp_gum = fused_route_prep_gum(w, l, R, d_vram_ptr);
-    const bool fuse_shg = (rp_gum > 0) && w.shg.type == T_F32 && w.shg.ncols == D.H && w.shg.nrows == 1 &&
-                          (D.H % 4) == 0 && (reinterpret_cast<uintptr_t>(w.shg.d) & 15u) == 0u;
+    const bool fuse_shg = (rp_gum > 0) && w.shg.ncols == D.H && w.shg.nrows == 1 &&
+                          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
     if (fuse_shg) {
       gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R);
     } else {
@@ -4117,7 +4128,7 @@ struct Engine::Impl {
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
           vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
-          fuse_shg ? reinterpret_cast<const float*>(w.shg.d) : nullptr);
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;
     }
@@ -4544,6 +4555,9 @@ struct Engine::Impl {
     }
     for (int k = 0; k < kWindowKinds; ++k) {  // kind_buckets: set at load, before the buffers (rows_cap)
       if (external_spec && k == static_cast<int>(WindowKind::Tree)) continue;
+      // Attached S2 stages execute exclusively via WindowKind::Tree; skip eager Decode graph capture
+      // to save ~180-300 MB/GPU of CUDA Graph exec metadata (window_graph() still captures lazily on demand).
+      if (cfg.spec_stage && k == static_cast<int>(WindowKind::Decode)) continue;
       for (int R : kind_buckets[k]) {
         for (int timed = 0; timed < (cfg.timing ? 2 : 1); ++timed) {
           (timed ? tgraphs : graphs)[{k, R}] = capture_exec([&] {
@@ -5212,7 +5226,38 @@ struct Engine::Impl {
       }
     s += cfg.timing ? " (+ timing variants)\n" : "\n";
     s += "  tracks:" + (track_note.empty() ? std::string(" none") : track_note) + "\n";
-    s += "  families (non-S1 preference):" + (prefer_note.empty() ? std::string(" S1 everywhere") : prefer_note) + "\n";
+    if (prefer_note.empty()) {
+      s += "  families (non-S1 preference): S1 everywhere\n";
+    } else if (prefer_note.size() <= 256) {
+      s += "  families (non-S1 preference):" + prefer_note + "\n";
+    } else {
+      std::map<std::string, int> by_impl;
+      size_t total = 0;
+      size_t p = 0;
+      while (p < prefer_note.size()) {
+        while (p < prefer_note.size() && prefer_note[p] == ' ') ++p;
+        const size_t op_end = prefer_note.find(' ', p);
+        if (op_end == std::string::npos) break;
+        p = op_end + 1;
+        while (p < prefer_note.size() && prefer_note[p] == ' ') ++p;
+        const size_t tok_end = prefer_note.find(' ', p);
+        const std::string_view tok(prefer_note.data() + p, (tok_end == std::string::npos ? prefer_note.size() : tok_end) - p);
+        if (const size_t arr = tok.find("->"); arr != std::string_view::npos) {
+          ++by_impl[std::string(tok.substr(arr + 2))];
+          ++total;
+        }
+        if (tok_end == std::string::npos) break;
+        p = tok_end + 1;
+      }
+      s += std::format("  families (non-S1 preference): {} overrides (", total);
+      bool first = true;
+      for (const auto& [impl, cnt] : by_impl) {
+        if (!first) s += ", ";
+        first = false;
+        s += std::format("{}={}", impl, cnt);
+      }
+      s += ")\n";
+    }
     return s;
   }
 

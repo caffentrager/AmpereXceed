@@ -1768,9 +1768,10 @@ int main() {
     ck.check(max_rt < 1e-5 && std::fabs(d_orig - d_rot) < 1e-4,
              std::format("FITQ R_128 orthogonality roundtrip={:.2e} dot_err={:.2e}", max_rt, std::fabs(d_orig - d_rot)));
 
-    // Verify FITQ rotated-activation AVX2/AVX512 chunk_gate_up & chunk_down parity + T=1 vs T=3 bit invariance
+    // Verify all 6 FITQ rotated-activation 8-wide AVX2/AVX512 chunk_gate_up & chunk_down parity + T=1 vs T=5 bit invariance
+    // (using exact-sized row buffers with zero tail padding, odd nrows=17 tail, and R=5 (4+1 chunks) under ASan).
     {
-      const int f_ncols = 256, f_gu_nn = 8, f_dn_nrows = 16, f_dn_nn = 128, f_R = 3;
+      const int f_ncols = 256, f_gu_nn = 8, f_dn_nrows = 17, f_dn_nn = 128, f_R = 5;
       std::vector<float> fx(static_cast<size_t>(f_R) * f_ncols), fh(static_cast<size_t>(f_R) * f_dn_nn);
       for (size_t i = 0; i < fx.size(); ++i) fx[i] = std::sin(0.11f * static_cast<float>(i + 1));
       for (size_t i = 0; i < fh.size(); ++i) fh[i] = std::cos(0.19f * static_cast<float>(i + 2));
@@ -1781,6 +1782,10 @@ int main() {
         build_synthetic_matrix(ft, f_dn_nrows, f_dn_nn, rng, d_b);
         const size_t gu_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_ncols));
         const size_t dn_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_dn_nn));
+        // Trim to exact allocation sizes (0 extra padding) for strict ASan bounds testing.
+        g_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        u_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        d_b.resize(static_cast<size_t>(f_dn_nrows) * dn_rb);
         GuWeights gw{};
         gw.type = ft, gw.gate = g_b.data(), gw.up = u_b.data(), gw.rb = gu_rb;
         std::vector<float> gu_ref(static_cast<size_t>(f_R) * f_gu_nn);

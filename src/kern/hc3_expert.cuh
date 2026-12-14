@@ -1752,7 +1752,48 @@ __device__ __forceinline__ int rp_unpack_i(uint64_t k) {
   return static_cast<int>(0x7fffffffu - static_cast<uint32_t>(k & 0xffffffffull));
 }
 
-// Zero-spill R=1 dedicated fused router + top-K + Groups prep + x quantization (eliminates R>1 atomic/SMEM register bloat).
+// Inline 1xH shared-gate dot product (F32 / F16 / BF16), piggybacking on the single top-K CTA barrier.
+__device__ __forceinline__ void rp_inline_shg_dot(
+    const uint8_t* __restrict__ shg_w, int shg_type, const float* __restrict__ xr,
+    int64_t nx_per_row, int tid, int lane, int warp, float* sh_wred) {
+  const int n4 = static_cast<int>(nx_per_row >> 2);
+  const float4* xr4 = reinterpret_cast<const float4*>(xr);
+  float dot = 0.f;
+  if (shg_type == T_F32) {
+    const float4* wr4 = reinterpret_cast<const float4*>(shg_w);
+    for (int k4 = tid; k4 < n4; k4 += 128) {
+      const float4 w4 = __ldg(wr4 + k4);
+      const float4 xv = __ldg(xr4 + k4);
+      dot = fmaf(w4.x, xv.x, fmaf(w4.y, xv.y, fmaf(w4.z, xv.z, fmaf(w4.w, xv.w, dot))));
+    }
+  } else if (shg_type == T_F16) {
+    const uint2* wr2 = reinterpret_cast<const uint2*>(shg_w);
+    for (int k4 = tid; k4 < n4; k4 += 128) {
+      const uint2 wh = __ldg(wr2 + k4);
+      const float4 xv = __ldg(xr4 + k4);
+      dot = fmaf(f16f(wh.x & 0xffffu), xv.x, dot);
+      dot = fmaf(f16f(wh.x >> 16), xv.y, dot);
+      dot = fmaf(f16f(wh.y & 0xffffu), xv.z, dot);
+      dot = fmaf(f16f(wh.y >> 16), xv.w, dot);
+    }
+  } else {
+    // T_BF16
+    const uint2* wr2 = reinterpret_cast<const uint2*>(shg_w);
+    for (int k4 = tid; k4 < n4; k4 += 128) {
+      const uint2 wb = __ldg(wr2 + k4);
+      const float4 xv = __ldg(xr4 + k4);
+      dot = fmaf(__uint_as_float(wb.x << 16), xv.x, dot);
+      dot = fmaf(__uint_as_float(wb.x & 0xffff0000u), xv.y, dot);
+      dot = fmaf(__uint_as_float(wb.y << 16), xv.z, dot);
+      dot = fmaf(__uint_as_float(wb.y & 0xffff0000u), xv.w, dot);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+  if (lane == 0) sh_wred[warp] = dot;
+}
+
+// Zero-spill R=1 dedicated fused router + top-K + optional inline F32/F16/BF16 shared-gate dot + Groups prep + x quantization.
 // Uses single-word packed uint64_t (val, ~idx) warp reductions to halve shuffle depth & register pressure on A100.
 template <bool FITQ_X = false, int K = 10, bool E_256 = false>
 __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
@@ -1762,7 +1803,8 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
     int32_t* __restrict__ chosen, float* __restrict__ wts, float* __restrict__ sg,
     uint64_t* __restrict__ cell_ptr, MoeStats* __restrict__ tp_stats,
     Groups* __restrict__ G, const float* __restrict__ x, int64_t nx_per_row, block_q8_1* __restrict__ xq,
-    bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr, const float* __restrict__ shg_w = nullptr) {
+    bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr,
+    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32) {
   const int n_rows = hdr->n_rows;
   if (static_cast<int>(blockIdx.x) >= 1) {
     if (n_rows <= 0) return;
@@ -1797,18 +1839,7 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
   }
 
   __shared__ float sh_wred[4];
-  if (shg_w) {
-    float sh_acc = 0.f;
-    const int n4 = static_cast<int>(nx_per_row >> 2);
-    for (int i4 = tid; i4 < n4; i4 += 128) {
-      const float4 xv = __ldg(reinterpret_cast<const float4*>(x) + i4);
-      const float4 wv = __ldg(reinterpret_cast<const float4*>(shg_w) + i4);
-      sh_acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, sh_acc))));
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sh_acc += __shfl_xor_sync(0xffffffffu, sh_acc, o);
-    if (lane == 0) sh_wred[warp] = sh_acc;
-  }
+  if (shg_w) rp_inline_shg_dot(shg_w, shg_type, x, nx_per_row, tid, lane, warp, sh_wred);
 
   constexpr int ELEMS = E_256 ? 2 : 4;
   constexpr uint64_t kNegInfKey = 0ull;
@@ -1904,7 +1935,7 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
       cell_ptr[lane] = vp;
       le_id = e - ep_lo;
     }
-    const float sh_val = shg_w ? (sh_wred[0] + sh_wred[1] + sh_wred[2] + sh_wred[3]) : sh_logit[0];
+    const float sh_val = shg_w ? ((sh_wred[0] + sh_wred[1]) + (sh_wred[2] + sh_wred[3])) : sh_logit[0];
     const bool own = (lane < K) && (vp != 0ull) && (le_id >= 0) && (le_id < ep_n);
     const unsigned own_m = __ballot_sync(0xffffffffu, own);
     if (lane < K) {
@@ -1933,7 +1964,7 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
   }
 }
 
-// Fused 1-launch, 1-barrier top-K (K=10 or K=8) router + optional fused F32 shared-gate dot (shg_w)
+// Fused 1-launch, 1-barrier top-K (K=10 or K=8) router + optional fused F32/F16/BF16 shared-gate dot (shg_w)
 // + O(1) <=MAX_EP-bucket Groups prep + q8_1 / FitqAct128 x quantization.
 // Supports both multi-GPU EP-4 (MAX_EP=128) and single-GPU all-VRAM (MAX_EP=512, E=256/512) with an R=1 zero-fence warp fast path.
 template <bool FITQ_X = false, int K = 10, int MAX_EP = 128>
@@ -1944,7 +1975,8 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
     int32_t* __restrict__ chosen, float* __restrict__ wts, float* __restrict__ sg,
     uint64_t* __restrict__ cell_ptr, MoeStats* __restrict__ tp_stats,
     Groups* __restrict__ G, const float* __restrict__ x, int64_t nx_per_row, block_q8_1* __restrict__ xq,
-    bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr, const float* __restrict__ shg_w = nullptr) {
+    bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr,
+    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32) {
   const int n_rows = hdr->n_rows;
   if (static_cast<int>(blockIdx.x) >= R) {
     if constexpr (FITQ_X) {
@@ -1974,20 +2006,10 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
   __shared__ int is_last;
 
   if (r < n_rows) {
-    // Optional fused F32 shared-expert gate dot product: dot(shg_w, x[r]) piggybacks on the single top-K barrier.
+    // Optional fused F32/F16/BF16 shared-expert gate dot product: dot(shg_w, x[r]) piggybacks on the single top-K barrier.
     __shared__ float sh_wred[4];
     if (shg_w) {
-      float sh_acc = 0.f;
-      const float* xr = x + static_cast<int64_t>(r) * nx_per_row;
-      const int n4 = static_cast<int>(nx_per_row >> 2);
-      for (int i4 = tid; i4 < n4; i4 += 128) {
-        const float4 xv = __ldg(reinterpret_cast<const float4*>(xr) + i4);
-        const float4 wv = __ldg(reinterpret_cast<const float4*>(shg_w) + i4);
-        sh_acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, sh_acc))));
-      }
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) sh_acc += __shfl_xor_sync(0xffffffffu, sh_acc, o);
-      if (lane == 0) sh_wred[warp] = sh_acc;
+      rp_inline_shg_dot(shg_w, shg_type, x + static_cast<int64_t>(r) * nx_per_row, nx_per_row, tid, lane, warp, sh_wred);
     }
 
     const float* row = logits + static_cast<int64_t>(r) * n_expert;
@@ -2084,7 +2106,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
           }
         }
       }
-      const float sh_val = shg_w ? (sh_wred[0] + sh_wred[1] + sh_wred[2] + sh_wred[3]) : sh_logit[r];
+      const float sh_val = shg_w ? ((sh_wred[0] + sh_wred[1]) + (sh_wred[2] + sh_wred[3])) : sh_logit[r];
       if (R == 1) {
         const bool own = (lane < K) && (vp != 0ull) && (le_id >= 0) && (le_id < ep_n);
         const unsigned own_m = __ballot_sync(0xffffffffu, own);
@@ -2272,12 +2294,18 @@ inline bool can_fused_route_prep_ep4(int gu_type, int down_type, const Dims& d, 
   return fused_rp_gum(gu_type, down_type, d, cells, layer, all_vram) > 0;
 }
 
+inline bool can_inline_shg(const uint8_t* shg_w, int shg_type, int H) {
+  return shg_w != nullptr && (H > 0 && (H & 3) == 0) &&
+         (shg_type == T_F32 || shg_type == T_F16 || shg_type == T_BF16) &&
+         ((reinterpret_cast<uintptr_t>(shg_w) & 15u) == 0u);
+}
+
 inline void launch_fused_route_prep(
     int R, const exec::WindowHeader* hdr, const float* logits, const float* sh_logit,
     int tp_layer, const uint64_t* vram_ptr, int ep_lo, int ep_n,
     int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr, MoeStats* tp_stats,
     const Scratch& sc, const float* x, const Dims& d, cudaStream_t s, bool fitq_x = false, bool bump_windows = false,
-    bool two_limb = false, const float* shg_w = nullptr) {
+    bool two_limb = false, const uint8_t* shg_w = nullptr, int shg_type = T_F32) {
   const int cells = R * d.n_used;
   if (R <= 0 || R > 16 || cells > 160 || ep_n <= 0 || ep_n > 512 || (d.n_used != 10 && d.n_used != 8))
     vx::fail("hc3: launch_fused_route_prep out of range (R={}, cells={}, ep_n={}, K={})", R, cells, ep_n, d.n_used);
@@ -2292,7 +2320,7 @@ inline void launch_fused_route_prep(
 #define XFRP1(FX, KK, E256)                                                                                          \
   fused_rp_v2_r1_kernel<FX, KK, E256><<<grid, 128, 0, s>>>(                                                          \
       hdr, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,                                            \
-      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w)
+      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type)
     if (fitq_x) {
       if (d.n_used == 8) { if (e256) XFRP1(true, 8, true); else XFRP1(true, 8, false); }
       else               { if (e256) XFRP1(true, 10, true); else XFRP1(true, 10, false); }
@@ -2306,7 +2334,7 @@ inline void launch_fused_route_prep(
 #define XFRP(FX, KK, MEP)                                                                                            \
   fused_rp_v2_kernel<FX, KK, MEP><<<grid, 128, 0, s>>>(                                                              \
       hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,                                  \
-      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w)
+      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type)
   if (fitq_x) {
     if (d.n_used == 8) {
       if (ep_bucket == 128) XFRP(true, 8, 128);
@@ -2335,9 +2363,10 @@ inline void launch_fused_route_prep_ep4(
     int R, const exec::WindowHeader* hdr, const float* logits, const float* sh_logit,
     int tp_layer, const uint64_t* vram_ptr, int ep_lo, int ep_n,
     int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr, MoeStats* tp_stats,
-    const Scratch& sc, const float* x, const Dims& d, cudaStream_t s, bool fitq_x = false) {
+    const Scratch& sc, const float* x, const Dims& d, cudaStream_t s, bool fitq_x = false,
+    const uint8_t* shg_w = nullptr, int shg_type = T_F32, bool two_limb = false) {
   launch_fused_route_prep(R, hdr, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
-                          chosen, wts, sg, cell_ptr, tp_stats, sc, x, d, s, fitq_x, false);
+                          chosen, wts, sg, cell_ptr, tp_stats, sc, x, d, s, fitq_x, false, two_limb, shg_w, shg_type);
 }
 
 inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,

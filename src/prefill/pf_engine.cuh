@@ -412,6 +412,7 @@ struct Prefiller::Impl {
     alloc_workspace();
     size_t free_bytes = 0, total_bytes = 0;
     const cudaError_t info_status = pf_mem_get_info(I, &free_bytes, &total_bytes);
+    std::fflush(stdout);
     std::fprintf(stderr, "prefill workspace: %llu bytes, chunk %d sub %d context %d slots %d, "
                  "stream %d x %llu bytes, free %llu / total %llu bytes (meminfo %s)\n",
                  static_cast<unsigned long long>(ws_bytes), C, S, I.cfg.max_context, I.cfg.max_requests,
@@ -1326,6 +1327,8 @@ struct Prefiller::Impl {
     int rows = 0, nsub = 0, lhdr0 = 0, lffn_hdr0 = 0;
     bool last_dead_opt = false;
     bool any_d2_taps = false;
+    bool d2_tap_attn_mix = false;
+    std::array<int, 5> d2_tap_layers = {5, 15, 25, 35, 45};
     bool prev_moe_fused_norm = false;
     bool prev_moe_norm_f16 = false;
     std::vector<int> piece_first;
@@ -1958,7 +1961,15 @@ struct Prefiller::Impl {
       hhv.push_back({static_cast<int>(std::min<size_t>(static_cast<size_t>(lrows_step), R.lrows.size() - r0)), 0, 0, 0});
     R.any_d2_taps = false;
     for (const auto& pc : ps) {
-      if ((*R.reqs)[pc.ri].hch.d2_taps_needed) { R.any_d2_taps = true; break; }
+      const auto& hch = (*R.reqs)[pc.ri].hch;
+      if (hch.d2_taps_needed) {
+        if (!R.any_d2_taps) {
+          R.d2_tap_attn_mix = hch.d2_tap_attn_mix;
+          R.d2_tap_layers = hch.d2_tap_layers;
+        }
+        R.any_d2_taps = true;
+        break;
+      }
     }
     R.last_dead_opt = pf_lastdead_env() && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
                       I.last_stage && !tpep && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl &&
@@ -2263,9 +2274,12 @@ struct Prefiller::Impl {
       } else {
         hc_mix(w.hc_attn, hk, hy, n, skip_attn_norm, attn_norm_f16);
       }
-      if (R.any_d2_taps && !R.ride && I.last_stage && d2_pf_tap &&
-          ::vx::spec::dflash2::tap_uses_attn_mix() && ::vx::spec::dflash2::is_tap_layer(I.lb + l)) {
-        ::vx::spec::dflash2::enqueue_tap_mixed_plain(I.lb + l, sb.r0, n, mixed, D.H, d2_pf_tap, d2_pf_tap_rows, cs);
+      if (R.any_d2_taps && !R.ride && I.last_stage && d2_pf_tap && R.d2_tap_attn_mix) {
+        int tap_slot = -1;
+        for (int ti = 0; ti < 5; ++ti)
+          if (R.d2_tap_layers[static_cast<size_t>(ti)] == I.lb + l) { tap_slot = ti; break; }
+        if (tap_slot >= 0)
+          ::vx::spec::dflash2::enqueue_tap_mixed_plain(tap_slot, sb.r0, n, mixed, D.H, d2_pf_tap, d2_pf_tap_rows, cs);
       }
       stamp(R.stamp_i);
       float* attn_y = ybuf;
@@ -2916,20 +2930,25 @@ struct Prefiller::Impl {
       }
       stamp(R.stamp_i);
     }
-    if (R.any_d2_taps && !R.ride && !::vx::spec::dflash2::tap_uses_attn_mix() && ::vx::spec::dflash2::is_tap_layer(I.lb + l)) {
-      if (tpep) {
-        for (int k = 0; k < R.nsub; ++k) {
-          if (k < static_cast<int>(R.sp_dirty.size()) && R.sp_dirty[k]) {
-            const auto& sb = R.subs[static_cast<size_t>(k)];
-            const uint64_t seq0 = ++tpep_seq;
-            ++tpep_seq;  // pf_tpep_allgather_hyper uses 2 barriers: seq0 and seq0+1
-            pf_tpep_allgather_hyper(tpep_view, seq0, sb.r0, sb.n, cur_hyper(), cs);
-            R.sp_dirty[k] = 0;
+    if (R.any_d2_taps && !R.ride && !R.d2_tap_attn_mix) {
+      int tap_slot = -1;
+      for (int ti = 0; ti < 5; ++ti)
+        if (R.d2_tap_layers[static_cast<size_t>(ti)] == I.lb + l) { tap_slot = ti; break; }
+      if (tap_slot >= 0) {
+        if (tpep) {
+          for (int k = 0; k < R.nsub; ++k) {
+            if (k < static_cast<int>(R.sp_dirty.size()) && R.sp_dirty[k]) {
+              const auto& sb = R.subs[static_cast<size_t>(k)];
+              const uint64_t seq0 = ++tpep_seq;
+              ++tpep_seq;  // pf_tpep_allgather_hyper uses 2 barriers: seq0 and seq0+1
+              pf_tpep_allgather_hyper(tpep_view, seq0, sb.r0, sb.n, cur_hyper(), cs);
+              R.sp_dirty[k] = 0;
+            }
           }
         }
-      }
-      if (I.last_stage && d2_pf_tap && R.rows > 0) {
-        ::vx::spec::dflash2::enqueue_tap_hc4_mean_plain(I.lb + l, R.rows, cur_hyper(), D.H, D.HC, d2_pf_tap, d2_pf_tap_rows, cs);
+        if (I.last_stage && d2_pf_tap && R.rows > 0) {
+          ::vx::spec::dflash2::enqueue_tap_hc4_mean_plain(tap_slot, R.rows, cur_hyper(), D.H, D.HC, d2_pf_tap, d2_pf_tap_rows, cs);
+        }
       }
     }
     if (!waited) {

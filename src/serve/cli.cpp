@@ -2440,6 +2440,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
                                   {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
                                   {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}});
+        if (const char* save = std::getenv("VX_BENCH_TOKEN_IDS"); save && *save == '1') {
+          report["runs"].back()["token_ids"] = r.toks.at(0);
+        }
       }
       auto svals = rep_steady;
       std::sort(svals.begin(), svals.end());

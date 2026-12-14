@@ -1248,4 +1248,68 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
   return out;
 }
 
+bool all_pairs_nvlink(const std::vector<int>& devs) {
+  const size_t n = devs.size();
+  if (n < 2) return false;
+  Nvml nvml;
+  if (!nvml.load() || !nvml.by_pci || !nvml.nvlink_state || !nvml.nvlink_remote_pci) return false;
+  auto canon_pci = [](std::string id) {
+    id = normalize_pci_bus_id(std::move(id));
+    for (char& ch : id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return id;
+  };
+  std::vector<std::string> self_pci(n);
+  std::vector<std::set<std::string>> nvlink_peers(n);
+  for (size_t i = 0; i < n; ++i) {
+    char bus_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), devs[i]) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    self_pci[i] = canon_pci(bus_buf);
+    nvmlDevice_t h = nullptr;
+    if (self_pci[i].empty() || nvml.by_pci(bus_buf, &h) != 0 || !h) return false;
+    int lanes = 0;
+    for (unsigned link = 0; link < 18; ++link) {
+      int active = 0;
+      if (nvml.nvlink_state(h, link, &active) == 0 && active != 0) {
+        ++lanes;
+        NvmlPciInfo rinfo{};
+        if (nvml.nvlink_remote_pci(h, link, &rinfo) == 0) {
+          rinfo.bus_id[sizeof(rinfo.bus_id) - 1] = '\0';
+          rinfo.bus_id_legacy[sizeof(rinfo.bus_id_legacy) - 1] = '\0';
+          std::string rbus = rinfo.bus_id[0] ? std::string(rinfo.bus_id)
+                                             : std::string(rinfo.bus_id_legacy);
+          if (rbus.empty() && (rinfo.domain || rinfo.bus || rinfo.device)) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%04x:%02x:%02x.0", rinfo.domain, rinfo.bus, rinfo.device);
+            rbus = buf;
+          }
+          rbus = canon_pci(std::move(rbus));
+          if (!rbus.empty()) nvlink_peers[i].insert(std::move(rbus));
+        }
+      }
+    }
+    if (lanes == 0) return false;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const int da = devs[i], db = devs[j];
+      if (da == db) continue;
+      int ok_ab = 0, ok_ba = 0, nat_ab = 0, nat_ba = 0;
+      if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+          cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba ||
+          cudaDeviceGetP2PAttribute(&nat_ab, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess || !nat_ab ||
+          cudaDeviceGetP2PAttribute(&nat_ba, cudaDevP2PAttrNativeAtomicSupported, db, da) != cudaSuccess || !nat_ba) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      const bool direct_nvl =
+          nvlink_peers[i].count(self_pci[j]) != 0 || nvlink_peers[j].count(self_pci[i]) != 0;
+      if (!direct_nvl) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace vx::probe

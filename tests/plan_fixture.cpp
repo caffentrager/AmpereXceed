@@ -7,10 +7,12 @@
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
 #include "offload/s3_registry.h"
+#include "offload/sched.h"
 #include "offload/loss_policy.h"
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
@@ -23,6 +25,7 @@
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/spec_engine.h"
@@ -3967,6 +3970,603 @@ int main(int argc, char** argv) {
         }
       }
       std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
+    }
+
+    // PASS 36: Field-stability regressions (shared cuBLAS loader null-safety, TP+EP extra-bucket fixed headroom, PP-lanes budget flag)
+    {
+      check(vx::gpu::dlsym_cublas(nullptr, "cublasCreate_v2") == nullptr,
+            "PASS 36.1: dlsym_cublas(nullptr, ...) must return nullptr safely");
+      vx::gpu::dlclose_cublas(nullptr);
+
+      vx::spec::SpecConfig def_sc;
+      check(!def_sc.pp_lanes_budget, "PASS 36.2: SpecConfig::pp_lanes_budget must default to false");
+
+      vx::multi::PlanIn pin;
+      pin.k_heads = 16; pin.v_heads = 16; pin.q_heads = 16; pin.kv_heads = 4;
+      pin.hc_count = 4; pin.vocab = 248320; pin.vd = 128; pin.hd = 256;
+      pin.head_bytes = 600'000'000ull;
+      pin.per_card_fixed = 2'300'000'000ull;
+      for (int l = 0; l < 48; ++l) {
+        vx::multi::LayerIn li;
+        li.dense = 60'000'000ull; li.dense_sharded = 45'000'000ull;
+        li.experts = 400'000'000ull; li.blob = 2'000'000ull; li.qsa = (l % 4 == 3);
+        pin.layers.push_back(li);
+      }
+      for (int i = 0; i < 4; ++i) {
+        vx::multi::CardIn c;
+        c.device = i; c.label = "A100-40GB"; c.vram = 16ULL << 30;
+        c.nvlink = true; c.p2p_bw_gbs = 85.0; c.link_gbs = 12.5; c.speed = 1.0;
+        pin.cards.push_back(c);
+      }
+      pin.rows = 8;
+      const auto p_r8 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r8.fits && p_r8.stages.size() == 4 && p_r8.stages[0].fixed == 900'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=8 must keep 900 MB fixed reserve");
+      pin.rows = 32;
+      const auto p_r32 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r32.fits && p_r32.stages.size() == 4 && p_r32.stages[0].fixed == 1'092'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=32 must add +192 MB extra-bucket CUDA Graph headroom");
+      std::puts("PASS 36 Field-stability regressions (cublas_loader, pp_lanes_budget, TP+EP extra-bucket headroom) verified");
+    }
+
+    // PASS 37: FITQ-128 per-layer CPU latency prior (scalar protection + AVX2 hybrid WaterFill unlock)
+    {
+      vx::offload::SchedConfig sc;
+      sc.n_layers = 3;
+      sc.n_chunks = 10;
+      sc.cpu_workers = 16;
+      sc.link_Bpus = 12500.0;  // 12.5 GB/s PCIe Gen3 x16
+      sc.blob = {1'650'000.0, 1'650'000.0, 1'650'000.0};
+      sc.chunk_us0 = 60.0;
+      sc.chunk_us0_layer = {60.0, 2400.0, 180.0};  // layer 0: fast SIMD; layer 1: scalar FITQ-128; layer 2: AVX2 FITQ-128
+      sc.tcpu_c1_layer = {1, 0, 1};
+      sc.pull_async = true;
+      sc.land_credit_us = 35.0;
+      sc.policy = vx::offload::SplitPolicy::WaterFill;
+      vx::offload::Scheduler wf(sc);
+      check(wf.params().split[0][4] > 0,
+            "PASS 37.1: WaterFill must keep fast SIMD layer (60 us/chunk) hybrid on CPU");
+      check(wf.params().split[1][4] == 0 && wf.params().split[1][8] == 0,
+            "PASS 37.2: WaterFill must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      check(wf.params().split[2][4] > 0 && wf.params().split[2][8] > 0,
+            "PASS 37.3: WaterFill must enable hybrid CPU+PCIe splitting on AVX2 FITQ-128 layer (180 us/chunk) from window 0");
+      sc.policy = vx::offload::SplitPolicy::FreeToken;
+      vx::offload::Scheduler ft(sc);
+      check(ft.params().split[1][4] == 0,
+            "PASS 37.4: FreeToken must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      std::puts("PASS 37 FITQ-128 per-layer CPU latency prior (scalar protection + AVX2 hybrid unlock) verified");
+    }
+
+    // PASS 38: Pure-PCIe auto-TP & DFlash2 auto-unlock in select_optimal_auto_plan()
+    {
+      auto make_qwen4_pcie_in = [](int n_cards, uint64_t vram_a, uint64_t vram_b, double link_gbs,
+                                   bool dflash2, uint64_t exp_per_layer) {
+        vx::multi::PlanIn in{};
+        in.k_heads = 16; in.v_heads = 32; in.q_heads = 16; in.kv_heads = 2;
+        in.hc_count = 4; in.vocab = 248320; in.vd = 128; in.hd = 256;
+        in.n_used = 8;
+        in.head_bytes = 550'000'000ull;
+        in.per_card_fixed = 2'000'000'000ull;
+        in.rows = 1;
+        in.requests = 1;
+        in.prefer_tp_for_dflash2 = dflash2;
+        in.hit = {{0.0, 0.0}, {0.2, 0.70}, {0.5, 0.88}, {0.8, 0.96}, {1.0, 1.0}};
+        for (int l = 0; l < 40; ++l) {
+          vx::multi::LayerIn li{};
+          li.dense = 65'000'000ull;
+          li.dense_sharded = 45'000'000ull;
+          li.experts = exp_per_layer;
+          li.blob = exp_per_layer / 256ull;
+          li.qsa = (l % 4 == 3);
+          in.layers.push_back(li);
+        }
+        for (int i = 0; i < n_cards; ++i) {
+          vx::multi::CardIn c{};
+          c.device = i;
+          c.label = (i == 0) ? "RTX-3090-A" : "RTX-3090-B";
+          c.vram = (i == 0) ? vram_a : vram_b;
+          c.link_gbs = link_gbs;
+          c.speed = 1.0;
+          c.arch_cc = 86;
+          c.vram_bw_gbs = 936.0;
+          c.nvlink = false;
+          c.p2p_bw_gbs = 0.0;
+          in.cards.push_back(c);
+        }
+        return in;
+      };
+
+      // 38.1: 2x PCIe Gen4 24GB (100% VRAM fit on ~20 GB Qwen4-35B) -> selects TpEp with DFlash2
+      const auto p2 = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 24.0, true, 450'000'000ull), {0, 1});
+      check(p2.fits && p2.mode == vx::multi::ParallelMode::TpEp && p2.stages.size() == 2,
+            "PASS 38.1: 2x 24GB PCIe Gen4 full-VRAM with prefer_tp_for_dflash2 must select TpEp");
+
+      // 38.2: 4x PCIe Gen4 16GB (100% VRAM fit on ~42 GB model) -> selects TpEp with DFlash2
+      const auto p4 = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(4, 16ULL << 30, 16ULL << 30, 22.0, true, 900'000'000ull), {0, 1, 2, 3});
+      check(p4.fits && p4.mode == vx::multi::ParallelMode::TpEp && p4.stages.size() == 4,
+            "PASS 38.2: 4x 16GB PCIe Gen4 full-VRAM with prefer_tp_for_dflash2 must select TpEp");
+
+      // 38.3: Heterogeneous 16GB + 32GB PCIe (100% VRAM fit in TpEp):
+      //       without prefer_tp_for_dflash2 stays Pipeline (hom_vram guard); with prefer_tp_for_dflash2 unlocks TpEp!
+      const auto p_het_off = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 16ULL << 30, 32ULL << 30, 13.0, false, 450'000'000ull), {0, 1});
+      check(p_het_off.fits && p_het_off.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.3: heterogeneous 16G+32G PCIe without prefer_tp_for_dflash2 must keep Pipeline");
+      const auto p_het_on = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 16ULL << 30, 32ULL << 30, 13.0, true, 450'000'000ull), {0, 1});
+      check(p_het_on.fits && p_het_on.mode == vx::multi::ParallelMode::TpEp && p_het_on.stages.size() == 2,
+            "PASS 38.3: heterogeneous 16G+32G PCIe full-VRAM with prefer_tp_for_dflash2 must unlock TpEp");
+
+      // 38.4: Narrow PCIe x4 (3.2 GB/s) or non-full-VRAM offload (2x 12GB on 48GB model) must stay Pipeline!
+      const auto p_narrow = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 3.2, true, 450'000'000ull), {0, 1});
+      check(p_narrow.fits && p_narrow.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.4: narrow PCIe x4 (3.2 GB/s) must NOT select TpEp even with prefer_tp_for_dflash2");
+      const auto p_offload = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 1'050'000'000ull), {0, 1});
+      check(p_offload.fits && p_offload.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.4: non-full-VRAM offload (2x 12GB on 48GB model) must stay Pipeline");
+
+      // 38.5: DFlash2 VRAM accounting on draft rank prevents selecting full-resident TpEp when draft GPU lacks headroom
+      {
+        auto in_no_d2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, false, 470'000'000ull);
+        const auto tp_no_d2 = vx::multi::plan_tp_ep(in_no_d2, {0, 1});
+        check(tp_no_d2.fits && tp_no_d2.stages.back().resident >= 0.999,
+              "PASS 38.5: baseline 2x 12GiB TpEp without DFlash2 must fit 9.40 GB experts/rank");
+        auto in_tight_d2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_tight_d2.dflash2_bytes = 1'200'000'000ull;
+        const auto tp_tight = vx::multi::plan_tp_ep(in_tight_d2, {0, 1});
+        check(!tp_tight.fits || tp_tight.stages.back().resident < 0.999,
+              "PASS 38.5: plan_tp_ep must deduct dflash2_bytes on the draft rank so tight cards are not misclassified as 100% resident");
+        const auto auto_tight = vx::multi::select_optimal_auto_plan(in_tight_d2, {0, 1});
+        check(auto_tight.fits && auto_tight.mode == vx::multi::ParallelMode::Pipeline,
+              "PASS 38.5: select_optimal_auto_plan must fall back to Pipeline when DFlash2 breaks TpEp full residency");
+      }
+
+      // 38.6: Shared CheckpointShape / kv_bytes_per_slot / estimate_engine_vram_bytes (8-KV-head vs 2-KV-head)
+      {
+        vx::spec::dflash2::CheckpointShape s8;
+        const bool ok8 = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_hidden_layers":5,"hidden_size":2048,"num_key_value_heads":8,"head_dim":128,"block_size":16})", s8);
+        check(ok8 && s8.layers == 5 && s8.hidden_size == 2048 && s8.kv_heads == 8 && s8.head_dim == 128 && s8.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must parse 8-KV-head B=16 checkpoint");
+        vx::spec::dflash2::CheckpointShape s2;
+        const bool ok2 = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":null,"text_config":{"num_key_value_heads":4},"dflash_config":{"num_hidden_layers":5,"hidden_size":2048,"num_key_value_heads":2,"head_dim":128,"block_size":8}})", s2);
+        check(ok2 && s2.kv_heads == 2 && s2.head_dim == 128 && s2.block_size == 8,
+              "PASS 38.6: parse_checkpoint_shape_json must skip outer null and prefer dflash_config over text_config");
+        // P1-6: decimal/exponent exact-integer JSON numbers (2.0, 2e0, 1.6e1) must match CUDA loader, rejecting fractional/inexact floats.
+        vx::spec::dflash2::CheckpointShape sf;
+        const bool okf = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_hidden_layers":5.0,"hidden_size":2.048e3,"num_key_value_heads":2.0,"head_dim":1.28e2,"block_size":1.6e1,"dflash_config":{"num_key_value_heads":8}})", sf);
+        check(okf && sf.layers == 5 && sf.hidden_size == 2048 && sf.kv_heads == 2 && sf.head_dim == 128 && sf.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must accept exact-int floats/exponents (2.0, 1.6e1) with top-level priority");
+        vx::spec::dflash2::CheckpointShape sbad;
+        const bool okbad = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":2.5,"block_size":10.0000000000000001,"head_dim":1e-400,"dflash_config":{"num_key_value_heads":2e0}})", sbad);
+        check(!okbad && sbad.kv_heads == 8 && sbad.block_size == 8 && sbad.head_dim == 128,
+              "PASS 38.6: parse_checkpoint_shape_json must reject invalid top-level non-int floats without falling through to nested dflash_config");
+        vx::spec::dflash2::CheckpointShape snull;
+        const bool oknull = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":null,"dflash_config":{"num_key_value_heads":2e0,"block_size":1.6e1}})", snull);
+        check(oknull && snull.kv_heads == 2 && snull.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must skip outer null and accept nested exact exponent ints");
+        const uint64_t kv8_1 = vx::spec::dflash2::kv_bytes_per_slot(s8.layers, s8.kv_heads, s8.head_dim, 16384);
+        const uint64_t kv2_1 = vx::spec::dflash2::kv_bytes_per_slot(s2.layers, s2.kv_heads, s2.head_dim, 16384);
+        check(kv8_1 == (320ULL << 20) && kv8_1 * 8ULL == (2560ULL << 20),
+              "PASS 38.6: 8-KV-head 8x16384 KV must be exact 2560 MiB");
+        check(kv2_1 == (80ULL << 20) && kv2_1 * 8ULL == (640ULL << 20),
+              "PASS 38.6: 2-KV-head 8x16384 KV must be exact 640 MiB");
+        vx::spec::dflash2::EngineVramParams vp8;
+        vp8.max_req_slots = 8; vp8.max_ctx = 16384; vp8.use_q8 = true;
+        uint64_t kv8_tot = 0, peak8 = 0, fixed8 = 0;
+        uint64_t kv2_tot = 0, peak2 = 0, fixed2 = 0;
+        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot, &peak8, &fixed8);
+        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot, &peak2, &fixed2);
+        check(kv8_tot - kv2_tot == (1920ULL << 20) &&
+                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (1920ULL << 20) &&
+                  vram8 == std::max(fixed8 + kv8_tot, peak8) &&
+                  vram2 == std::max(fixed2 + kv2_tot, peak2),
+              "PASS 38.6: 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
+      }
+
+      // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
+      {
+        auto in_dev2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_dev2.dflash2_device = 2;     // primary engine off-rank on GPU 2
+        in_dev2.dflash2_bytes = 1'200'000'000ull;
+        const auto tp_off = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(tp_off.fits && tp_off.stages[0].resident >= 0.999 && tp_off.stages[1].resident >= 0.999,
+              "PASS 38.7: off-rank primary DFlash2 (dev 2) leaves ranks 0 & 1 100% resident");
+        in_dev2.dflash2_device2 = 0;    // secondary engine on TP rank 0!
+        in_dev2.dflash2_bytes2 = 1'200'000'000ull;
+        const auto tp_dev2 = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(!tp_dev2.fits || tp_dev2.stages[0].resident < 0.999,
+              "PASS 38.7: dflash2_device2 on TP rank 0 must deduct engine2 VRAM from rank 0");
+        // Disabled prefer_tp_for_dflash2 (e.g. --policies none) must deduct 0 bytes on both ranks
+        in_dev2.prefer_tp_for_dflash2 = false;
+        const auto tp_none = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(tp_none.fits && tp_none.stages[0].resident >= 0.999 && tp_none.stages[1].resident >= 0.999,
+              "PASS 38.7: prefer_tp_for_dflash2=false (--policies none) must deduct 0 DFlash2 bytes");
+      }
+
+      // 38.8: optimal_serve_kv_budget with both pin_slots & pin_ctx computes real fv (not bogus 1.0)
+      {
+        const auto bgt = vx::plan::optimal_serve_kv_budget(
+            /*free_vram_b=*/12ULL << 30, /*dense_b=*/1'500'000'000ULL, /*routed_exp_b=*/9'000'000'000ULL,
+            /*kv_b_per_tok=*/20'480ULL, /*state_b_per_slot=*/100'000'000ULL,
+            /*link_gbs=*/24.0, /*cpu_lane_gbs=*/20.0,
+            /*req_slots_hint=*/16, /*ctx_hint=*/8192, /*hbm_gbs=*/900.0,
+            /*pin_slots=*/true, /*pin_ctx=*/true,
+            /*extra_fixed_b=*/1'680'000'000ULL, /*phys_vram_b=*/12ULL << 30, /*full_residency_cliff=*/true);
+        check(bgt.slots == 16 && bgt.ctx == 8192 && bgt.fv_with_budget < 0.99,
+              "PASS 38.8: pinned slots+ctx exceeding VRAM must report real fv_with_budget < 1.0");
+      }
+
+      // 38.9: Hetero [12G slow (3060), 24G fast (3090)] and Narrow 2x24G (x4) keep 1x24G + DFlash2 instead of 2-card PP
+      {
+        auto in_h1224 = make_qwen4_pcie_in(2, 12ULL << 30, 24ULL << 30, 24.0, true, 380'000'000ull);
+        in_h1224.cards[0].speed = 0.40;
+        in_h1224.cards[0].vram_bw_gbs = 360.0;
+        in_h1224.dflash2_bytes = 1'300'000'000ull;
+        const auto p_h1224 = vx::multi::select_optimal_auto_plan(in_h1224, {0, 1}, true, true);
+        check(p_h1224.fits && p_h1224.stages.size() == 1 && p_h1224.stages[0].card == 1 &&
+                  p_h1224.stages[0].resident >= 0.999,
+              "PASS 38.9: Hetero [12G 3060, 24G 3090] fitting 100% on 24G with DFlash2 must pick 1x24G instead of 2-card PP");
+        auto in_narrow2 = make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 3.2, true, 380'000'000ull);
+        in_narrow2.dflash2_bytes = 1'300'000'000ull;
+        const auto p_nar = vx::multi::select_optimal_auto_plan(in_narrow2, {0, 1}, true, true);
+        check(p_nar.fits && p_nar.stages.size() == 1 && p_nar.stages[0].resident >= 0.999,
+              "PASS 38.9: Narrow PCIe x4 2x24G fitting 100% on 1x24G with DFlash2 must pick 1x24G");
+      }
+
+      // 38.10: Hetero [24G (dev 0), 12G (dev 1)] puts largest VRAM LAST (terminal DFlash2 rank) and unlocks TpEp
+      {
+        auto in_rev = make_qwen4_pcie_in(2, 24ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_rev.dflash2_bytes = 1'400'000'000ull;
+        // Without reordering, card 1 (12 GiB) is terminal and fails 100% residency (9.4G + 1.4G + dense + fixed > 12 GiB).
+        // With VRAM-ascending TP ordering, card 0 (24 GiB) is placed last and absorbs DFlash2 cleanly!
+        const auto p_rev_sub = vx::multi::select_optimal_auto_plan(in_rev, {0, 1}, /*allow_subset=*/true, true);
+        check(p_rev_sub.fits && p_rev_sub.mode == vx::multi::ParallelMode::TpEp &&
+                  p_rev_sub.stages.size() == 2 && p_rev_sub.stages.back().card == 0,
+              "PASS 38.10: Hetero [24G, 12G] auto-subset must place 24G last as terminal rank and unlock TpEp");
+        const auto p_rev_exp = vx::multi::select_optimal_auto_plan(in_rev, {0, 1}, /*allow_subset=*/false, true);
+        check(p_rev_exp.fits && p_rev_exp.mode == vx::multi::ParallelMode::TpEp &&
+                  p_rev_exp.stages.size() == 2 && p_rev_exp.stages.back().card == 0,
+              "PASS 38.10: Hetero [24G, 12G] explicit --stages 0,1 must place 24G last and unlock TpEp");
+      }
+
+      // 38.11: Exact DFlash2 tensor-by-tensor VRAM sizing (FP16 full-vocab H=2560 > 3 GB, NOT 1.39 GB)
+      //        and shared 4 GiB KV budget cap (effective_kv_slots: 16x32768 8-head = 6 slots / 3.75 GiB, NOT 10 GiB)
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        vx::spec::dflash2::EngineVramParams vp_fp16;
+        vp_fp16.max_req_slots = 1; vp_fp16.max_ctx = 4096;
+        vp_fp16.use_q8 = false; vp_fp16.q4_mode = 0;
+        vp_fp16.emb_ggml_type = 8;  // Q8_0
+        vp_fp16.target_vocab = 248320; vp_fp16.head_vocab_rows = 248320;
+        uint64_t kv_fp16 = 0;
+        const uint64_t tot_fp16 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16, &kv_fp16);
+        // Codebooks (254.3 MB) + Q8_0 emb (675.4 MB) + FP16 full head (1271.4 MB) = 2.201 GB alone, plus 5 FP16 layers!
+        check(tot_fp16 > 3'000'000'000ULL && (tot_fp16 - kv_fp16) > 2'900'000'000ULL,
+              "PASS 38.11: H=2560 FP16 full-vocab DFlash2 estimate must exceed 3.0 GB (accounting for emb+head+codebooks+5 layers)");
+
+        // Long context 16 slots x 32768 ctx, 8 KV heads: 640 MiB/slot -> capped at 6 slots = 3840 MiB (3.75 GiB)
+        const uint64_t per_sl_32k = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 32768);
+        check(per_sl_32k == (640ULL << 20), "PASS 38.11: 8-head 32K per-slot KV must be 640 MiB");
+        const int eff_sl = vx::spec::dflash2::effective_kv_slots(16, per_sl_32k, 0);
+        check(eff_sl == 6, "PASS 38.11: 16x32768 8-head effective_kv_slots must cap at 6 under 4 GiB KV budget");
+        vx::spec::dflash2::EngineVramParams vp_32k = vp_fp16;
+        vp_32k.max_req_slots = 16; vp_32k.max_ctx = 32768; vp_32k.use_q8 = true;
+        uint64_t kv_32k = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k);
+        check(kv_32k == (3840ULL << 20),
+              "PASS 38.11: 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
+      }
+
+      // 38.12: DeviceAssignment off-rank vs on-rank check + pinned single-card optimal_serve_kv_budget real fv
+      {
+        vx::spec::dflash2::DeviceAssignment da;
+        da.dev1 = 2; da.dev2 = -1;
+        check(!da.primary_on(0, 1) && !da.primary_on(1, 1) && da.primary_on(2, 1),
+              "PASS 38.12: VX_DFLASH2_DEVICE=2 must not report primary on target ranks 0 or 1");
+        check(!da.primary_on(0, 0),
+              "PASS 38.12: VX_DFLASH2_DEVICE=2 must not report primary on single-GPU target 0");
+        da.dev2 = 0;
+        check(da.secondary_on(0, 1) && !da.secondary_on(1, 1) && !da.secondary_on(2, 1),
+              "PASS 38.12: VX_DFLASH2_DEVICE2=0 with DEVICE=2, target=1 must report secondary only on dev 0");
+
+        // P2 fix: pinned slots+ctx on single-GPU/PP (full_residency_cliff=false) must include runtime_reserve_b in fv
+        const auto bgt_single = vx::plan::optimal_serve_kv_budget(
+            /*free_vram_b=*/12ULL << 30, /*dense_b=*/1'500'000'000ULL, /*routed_exp_b=*/8'000'000'000ULL,
+            /*kv_b_per_tok=*/20'480ULL, /*state_b_per_slot=*/100'000'000ULL,
+            /*link_gbs=*/24.0, /*cpu_lane_gbs=*/20.0,
+            /*req_slots_hint=*/8, /*ctx_hint=*/8192, /*hbm_gbs=*/360.0,
+            /*pin_slots=*/true, /*pin_ctx=*/true,
+            /*extra_fixed_b=*/0ULL, /*phys_vram_b=*/12ULL << 30, /*full_residency_cliff=*/false);
+        check(bgt_single.fv_with_budget < 0.99,
+              "PASS 38.12: pinned slots+ctx on single-GPU/PP must compute real fv including runtime reserve");
+      }
+
+      // 38.13: Head quantization init-peak VRAM + ExtraKvCurve short-context min_ctx(4096) & 4 GiB cap
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        vx::spec::dflash2::EngineVramParams vp_q8;
+        vp_q8.max_req_slots = 1; vp_q8.max_ctx = 4096;
+        vp_q8.use_q8 = true; vp_q8.q4_mode = 0;
+        vp_q8.emb_ggml_type = 8; vp_q8.target_vocab = 248320; vp_q8.head_vocab_rows = 248320;
+        uint64_t kv_b = 0, init_peak_b = 0, steady_fixed_b = 0;
+        const uint64_t req_b = vx::spec::dflash2::estimate_engine_vram_bytes(
+            s_fn, vp_q8, &kv_b, &init_peak_b, &steady_fixed_b);
+        check(init_peak_b > steady_fixed_b + kv_b && req_b == init_peak_b,
+              "PASS 38.13: 1-slot full-vocab Q8 head packing init peak (+1212.5 MiB FP16 tmp) must dominate steady state");
+
+        // Short-context --slots 8 --ctx 512 with 8-KV-head DFlash2 must charge 8*4096 = 640 MiB, NOT 8*512 = 80 MiB!
+        vx::plan::ExtraKvCurve cv{};
+        cv.kv_per_tok = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 1);  // 20,480 B/tok
+        cv.min_ctx = 4096; cv.max_slots = 16; cv.cap_bytes = 4ULL << 30;
+        cv.fixed_b = 0; cv.min_total_b = 0; cv.surplus_b = 0;
+        const auto b_plain = vx::plan::optimal_serve_kv_budget(
+            12ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 8, 512, 900.0, true, true, 1'680'000'000ULL, 12ULL << 30, true);
+        const auto b_d2_short = vx::plan::optimal_serve_kv_budget(
+            12ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 8, 512, 900.0, true, true, 1'680'000'000ULL, 12ULL << 30, true, cv);
+        check(b_d2_short.kv_total_bytes - b_plain.kv_total_bytes == (640ULL << 20),
+              "PASS 38.13: ExtraKvCurve at --slots 8 --ctx 512 must charge exact 640 MiB (min_ctx=4096), not 80 MiB");
+
+        // Long-context --slots 16 --ctx 32768 with 8-KV-head DFlash2 must cap at 6 slots = 3840 MiB (3.75 GiB)!
+        const auto b_plain_32k = vx::plan::optimal_serve_kv_budget(
+            24ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 16, 32768, 900.0, true, true, 1'680'000'000ULL, 24ULL << 30, true);
+        const auto b_d2_32k = vx::plan::optimal_serve_kv_budget(
+            24ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 16, 32768, 900.0, true, true, 1'680'000'000ULL, 24ULL << 30, true, cv);
+        check(b_d2_32k.kv_total_bytes - b_plain_32k.kv_total_bytes == (3840ULL << 20),
+              "PASS 38.13: ExtraKvCurve at --slots 16 --ctx 32768 must cap at exact 3840 MiB (6 slots), not 10 GiB");
+      }
+
+      // 38.14: P1-1 output head dequant peak (Q8_0 raw buffer + FP16 tmp > Q4 pack peak, and FP16 head includes Q8_0 raw),
+      //        P1-2 per-candidate prefer_128k selection from resolved_dev1(order.back()),
+      //        P1-3 single-GPU resolve_kv_budget ExtraKvCurve clamping (2 slots -> 1 slot on 8.45 GB VRAM).
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        // Q8_0 output.weight + Q4 head: raw Q8_0 (644.14 MiB) > Q4 head (378.91 MiB), delta = +265.23 MiB!
+        vx::spec::dflash2::EngineVramParams vp_q4_q8;
+        vp_q4_q8.max_req_slots = 1; vp_q4_q8.max_ctx = 4096;
+        vp_q4_q8.use_q8 = true; vp_q4_q8.q4_mode = 1;
+        vp_q4_q8.emb_ggml_type = 8; vp_q4_q8.out_ggml_type = 8;
+        vp_q4_q8.target_vocab = 248320; vp_q4_q8.head_vocab_rows = 248320;
+        vx::spec::dflash2::EngineVramParams vp_q4_f16 = vp_q4_q8;
+        vp_q4_f16.out_ggml_type = 1;  // F16 (no GPU d_tmp_q buffer)
+        uint64_t pk_q8 = 0, pk_f16 = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_q8, nullptr, &pk_q8);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_f16, nullptr, &pk_f16);
+        const uint64_t raw_q8_b = 248320ULL * (2560ULL / 32ULL) * 34ULL;
+        const uint64_t q4_head_b = (248320ULL * 2560ULL / 2ULL) + (248320ULL * 2560ULL / 32ULL) * 4ULL;
+        check(pk_q8 > pk_f16 && (pk_q8 - pk_f16) == (raw_q8_b - q4_head_b),
+              "PASS 38.14: Q8_0 output head dequant peak must exceed Q4 pack peak by exact (raw_q8 - q4_head) = 265.23 MiB");
+        // Unquantized FP16 head with Q8_0 output.weight must still include raw_q8_b in init_peak!
+        vx::spec::dflash2::EngineVramParams vp_fp16_q8 = vp_q4_q8;
+        vp_fp16_q8.use_q8 = false; vp_fp16_q8.q4_mode = 0;
+        vx::spec::dflash2::EngineVramParams vp_fp16_f16 = vp_fp16_q8;
+        vp_fp16_f16.out_ggml_type = 1;
+        uint64_t pk_fp16_q8 = 0, pk_fp16_f16 = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_q8, nullptr, &pk_fp16_q8);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_f16, nullptr, &pk_fp16_f16);
+        check(pk_fp16_q8 > pk_fp16_f16 && (pk_fp16_q8 - pk_fp16_f16) == raw_q8_b,
+              "PASS 38.14: FP16 head path with Q8_0 output.weight must include exact raw_q8_b in init_peak");
+
+        // P1-2: Hetero [16 GiB (dev 0), 8 GiB (dev 1)] with cached 128K vs 64K(full) estimates:
+        // order {0, 1} puts 8 GiB dev 1 last -> prefer_128k=false -> charges dflash2_bytes_64k;
+        // order {1, 0} puts 16 GiB dev 0 last -> prefer_128k=true -> charges dflash2_bytes_128k!
+        auto in_p12 = make_qwen4_pcie_in(2, 16ULL << 30, 8ULL << 30, 24.0, true, 180'000'000ull);
+        in_p12.cards[0].phys_vram = 16ULL << 30;
+        in_p12.cards[1].phys_vram = 8ULL << 30;
+        in_p12.dflash2_bytes_128k = 2'000'000'000ull;
+        in_p12.dflash2_bytes_64k  = 2'920'000'000ull;  // +920 MB larger when <10 GiB skips 128K vocab
+        const auto tp_01 = vx::multi::plan_tp_ep(in_p12, {0, 1});
+        const auto tp_10 = vx::multi::plan_tp_ep(in_p12, {1, 0});
+        check(tp_01.fits && tp_10.fits &&
+                  tp_01.stages.back().mtp >= 2'920'000'000ull &&
+                  tp_10.stages.back().mtp < 2'500'000'000ull,
+              "PASS 38.14: plan_tp_ep must pick 64k/full vs 128k DFlash2 estimate from order.back() physical VRAM");
+
+        // P1-3: Single-GPU resolve_kv_budget with ExtraKvCurve clamps 2x4096 -> 1x4096 on 8.45 GB VRAM
+        // when DFlash2 (~3.447 GB) pushes 2 slots to 8.573 GB (> 8.45 GB) while 1 slot fits at 8.348 GB.
+        vx::plan::ExtraKvCurve cv_s{};
+        cv_s.kv_per_tok = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 1);
+        cv_s.min_ctx = 4096; cv_s.max_slots = 16; cv_s.cap_bytes = 4ULL << 30;
+        cv_s.fixed_b = 2'200'000'000ULL;
+        cv_s.min_total_b = 3'447'000'000ULL;  // init peak dominates at 1-2 slots
+        const auto fit_no_d2 = vx::plan::resolve_kv_budget(
+            8'450'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 0ULL,
+            26112ULL, 118'100'000ULL, 2, 4096, false, false, true);
+        const auto fit_with_d2 = vx::plan::resolve_kv_budget(
+            8'450'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 0ULL,
+            26112ULL, 118'100'000ULL, 2, 4096, false, false, true, cv_s);
+        check(fit_no_d2.slots == 2 && fit_with_d2.slots == 1 && fit_with_d2.clamped &&
+                  fit_with_d2.fixed_no_kv_bytes + fit_with_d2.kv_total_bytes <= 8'450'000'000ULL,
+              "PASS 38.14: single-GPU resolve_kv_budget must include ExtraKvCurve and clamp 2->1 slot on 8.45 GB VRAM");
+
+        // R6-P1-3: Inactive S4 (--track-off s4 -> s4_min_ws_b=0) must NOT disable auto-MTP/DMTP on 10.0 GB VRAM!
+        vx::plan::ExtraKvCurve cv_dmtp = cv_s;
+        cv_dmtp.requires_auto_mtp = true;
+        const auto fit_s4_off = vx::plan::resolve_kv_budget(
+            10'000'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 1'210'000'000ULL,
+            26112ULL, 118'100'000ULL, 1, 4096, true, true, true, cv_dmtp);
+        const auto fit_s4_on = vx::plan::resolve_kv_budget(
+            10'000'000'000ULL, 4'176'000'000ULL, 1'570'000'000ULL, 500'000'000ULL, 1'210'000'000ULL,
+            26112ULL, 118'100'000ULL, 1, 4096, true, true, true, cv_dmtp);
+        check(!fit_s4_off.disable_auto_mtp && fit_s4_on.disable_auto_mtp,
+              "PASS 38.14: s4_min_ws_b=0 (--track-off s4) must keep DMTP auto-MTP enabled on 10 GB VRAM");
+
+        // R6-P1-6: Pascal cc_major=6 disables Q4 matching CUDA loader (same VRAM as q4_mode=0, +191.41 MiB vs Volta+ Q4=2)
+        vx::spec::dflash2::EngineVramParams vp_v_q4 = vp_q4_q8;
+        vp_v_q4.q4_mode = 2; vp_v_q4.cc_major = 8;
+        vx::spec::dflash2::EngineVramParams vp_p_q4 = vp_v_q4;
+        vp_p_q4.cc_major = 6;
+        vx::spec::dflash2::EngineVramParams vp_v_q8 = vp_v_q4;
+        vp_v_q8.q4_mode = 0;
+        const uint64_t vr_v_q4 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_v_q4);
+        const uint64_t vr_p_q4 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_p_q4);
+        const uint64_t vr_v_q8 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_v_q8);
+        check(vr_p_q4 == vr_v_q8 && vr_p_q4 > vr_v_q4 + (190ULL << 20),
+              "PASS 38.14: Pascal cc_major=6 with Q4=2 must match Q8 estimate (+191 MiB over Volta+ Q4)");
+        auto in_pas = make_qwen4_pcie_in(2, 16ULL << 30, 16ULL << 30, 24.0, true, 180'000'000ull);
+        in_pas.cards[0].arch_cc = 86;
+        in_pas.cards[1].arch_cc = 61;
+        in_pas.dflash2_bytes_128k = vr_v_q4;
+        in_pas.dflash2_bytes_128k_noq4 = vr_p_q4;
+        const auto tp_pas = vx::multi::plan_tp_ep(in_pas, {0, 1});
+        const auto tp_amp = vx::multi::plan_tp_ep(in_pas, {1, 0});
+        check(tp_pas.fits && tp_amp.fits &&
+                  tp_pas.stages.back().mtp >= vr_p_q4 &&
+                  tp_amp.stages.back().mtp < vr_p_q4,
+              "PASS 38.14: plan_tp_ep must select noq4 DFlash2 VRAM when order.back() is Pascal sm_61");
+      }
+
+      // 38.15: R8-P1-1: Auto-vocab selection must use effective active_vocab = min(drafter_vocab, target_vocab, emb_rows, out_rows)
+      //        so drafter vocab 248128 + target vocab 248320 + mask 248077 skips bundled 248320 vocab files while explicit override stays enforced.
+      {
+        struct ScopedTempDir {
+          std::filesystem::path dir;
+          explicit ScopedTempDir(std::string_view tag) {
+            static std::atomic<uint64_t> seq{0};
+            const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+            dir = std::filesystem::temp_directory_path() /
+                  ("vx_plan_fixture_" + std::string(tag) + "_" + std::to_string(n));
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::create_directories(dir);
+          }
+          ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+          }
+        };
+        ScopedTempDir td("d2_vocab_248128");
+        {
+          std::ofstream cfg_f(td.dir / "config.json", std::ios::binary);
+          cfg_f << R"({"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
+        }
+        const auto v128 = td.dir / "qwen4_enko_vocab128k_ids.txt";
+        {
+          std::ofstream vf(v128, std::ios::binary);
+          vf << "0\n1\n248077\n248128\n";  // contains ID 248128 (>= 248128, valid only for 248320!)
+        }
+        const auto v128_bin = td.dir / "qwen4_enko_vocab128k_ids.bin";
+        {
+          const int32_t ids[4] = {0, 1, 248077, 248128};
+          std::ofstream bf(v128_bin, std::ios::binary);
+          bf.write(reinterpret_cast<const char*>(ids), sizeof(ids));
+        }
+        const std::string td_utf8 = vx::platform::path_to_utf8(td.dir);
+        const std::string v128_utf8 = vx::platform::path_to_utf8(v128);
+        const std::string v128_bin_utf8 = vx::platform::path_to_utf8(v128_bin);
+        ScopedEnv unset_v("VX_DFLASH2_VOCAB", nullptr);
+        // Forward case: drafter vocab 248128 < target & tensor rows 248320
+        const auto shape_small = vx::spec::dflash2::read_checkpoint_shape(td_utf8, 2048, 248320);
+        check(shape_small.vocab == 248128, "PASS 38.15: checkpoint vocab_size must parse as 248128");
+        const int eff_v = vx::spec::dflash2::resolve_active_vocab(shape_small.vocab, 248320, 248320, 248320);
+        check(eff_v == 248128, "PASS 38.15: resolve_active_vocab(248128, 248320, 248320, 248320) must be 248128");
+        const std::string auto_small = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_v, true, td.dir);
+        const std::string auto_full = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
+        check(auto_small.empty() && !auto_full.empty(),
+              "PASS 38.15: auto-vocab must skip bundled 248320 vocab files for active_vocab=248128 while selecting them for 248320");
+        const auto vp_small = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_small, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248320);
+        check(vp_small.head_vocab_rows == 248128,
+              "PASS 38.15: planner head_vocab_rows must stay full active vocab 248128 matching runtime");
+        // Reverse case (R9-P1-1): drafter vocab 248320, physical tensor rows 248320, target tokenizer vocab 248128
+        vx::spec::dflash2::CheckpointShape shape_248320 = shape_small;
+        shape_248320.vocab = 248320;
+        const int eff_rev = vx::spec::dflash2::resolve_active_vocab(shape_248320.vocab, 248128, 248320, 248320);
+        check(eff_rev == 248128, "PASS 38.15: reverse case resolve_active_vocab(248320, 248128, 248320, 248320) must be 248128");
+        const std::string auto_rev = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_rev, true, td.dir);
+        check(auto_rev.empty(),
+              "PASS 38.15: reverse case (target tokenizer 248128 < physical rows 248320) must also skip bundled 248320 vocab files");
+        const auto vp_rev = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_248320, td.dir, 8, 248128, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248320);
+        check(vp_rev.head_vocab_rows == 248128,
+              "PASS 38.15: reverse case planner head_vocab_rows must be 248128 matching runtime");
+        // Tensor-row-bound case: drafter 248320, target 248320, out_rows 248128
+        const auto vp_out = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_248320, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248128);
+        check(vp_out.head_vocab_rows == 248128,
+              "PASS 38.15: physical out_rows=248128 must bound planner head_vocab_rows to 248128");
+        // Explicit VX_DFLASH2_VOCAB override path + strict [0, active_vocab) token ID validation (text & binary)
+        {
+          ScopedEnv explicit_v("VX_DFLASH2_VOCAB", v128_utf8.c_str());
+          const std::string exp_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_rev, true, td.dir);
+          check(exp_path == v128_utf8,
+                "PASS 38.15: explicit VX_DFLASH2_VOCAB override must still be returned for runtime range validation");
+          bool rej_txt = false;
+          try {
+            (void)vx::spec::dflash2::load_compact_vocab_ids(exp_path, eff_rev, 262144);
+          } catch (const std::runtime_error&) {
+            rej_txt = true;
+          }
+          check(rej_txt, "PASS 38.15: explicit text vocab containing ID 248128 must be rejected for active_vocab=248128");
+          bool rej_bin = false;
+          try {
+            (void)vx::spec::dflash2::load_compact_vocab_ids(v128_bin_utf8, eff_rev, 262144);
+          } catch (const std::runtime_error&) {
+            rej_bin = true;
+          }
+          check(rej_bin, "PASS 38.15: explicit binary vocab containing ID 248128 must be rejected for active_vocab=248128");
+          const auto ok_txt = vx::spec::dflash2::load_compact_vocab_ids(exp_path, 248320, 262144);
+          const auto ok_bin = vx::spec::dflash2::load_compact_vocab_ids(v128_bin_utf8, 248320, 262144);
+          check(ok_txt.size() == 4 && ok_txt[3] == 248128 && ok_bin == ok_txt,
+                "PASS 38.15: valid text and binary vocab containing ID 248128 must load cleanly for active_vocab=248320");
+        }
+        {
+          ScopedEnv off_v("VX_DFLASH2_VOCAB", "none");
+          const std::string off_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
+          check(off_path.empty(), "PASS 38.15: VX_DFLASH2_VOCAB=none must disable compact vocab");
+        }
+        // R10-P1-1: UTF-8 BOM in config.json must parse identically to nlohmann::json (preventing fallback_vocab 248320 -> 128K head under-sizing)
+        {
+          ScopedTempDir td_bom("d2_vocab_bom");
+          {
+            std::ofstream cfg_f(td_bom.dir / "config.json", std::ios::binary);
+            cfg_f.write("\xEF\xBB\xBF", 3);
+            cfg_f << R"({"hidden_size":2560,"intermediate_size":7680,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
+          }
+          {
+            std::ofstream vf(td_bom.dir / "qwen38fn_enko_vocab128k_ids.txt", std::ios::binary);
+            vf << "0\n1\n248077\n248128\n";
+          }
+          const std::string bom_utf8 = vx::platform::path_to_utf8(td_bom.dir);
+          const auto shape_bom = vx::spec::dflash2::read_checkpoint_shape(bom_utf8, 2560, 248320);
+          check(shape_bom.loaded_from_file && shape_bom.vocab == 248128 && shape_bom.hidden_size == 2560,
+                "PASS 38.15: UTF-8 BOM config.json must parse vocab_size=248128 without falling back to 248320");
+          const auto vp_bom = vx::spec::dflash2::make_env_engine_vram_params(
+              bom_utf8, shape_bom, td_bom.dir, 8, 248320, 1, 4096, 16ULL << 30, td_bom.dir, 8, 8, 248320, 248320);
+          check(vp_bom.head_vocab_rows == 248128,
+                "PASS 38.15: UTF-8 BOM config.json must keep full active head_vocab_rows=248128 (not bundled 128K)");
+          vx::spec::dflash2::CheckpointShape s_inv;
+          check(!vx::spec::dflash2::parse_checkpoint_shape_json(
+                    R"({"vocab_size":{},"dflash_config":{"vocab_size":248128}})", s_inv),
+                "PASS 38.15: invalid object value for vocab_size must fail without falling through");
+          check(!vx::spec::dflash2::parse_checkpoint_shape_json(
+                    R"({"vocab_size":248128} trailing)", s_inv),
+                "PASS 38.15: trailing non-whitespace after root JSON object must fail");
+        }
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

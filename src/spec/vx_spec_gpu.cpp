@@ -41,6 +41,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
 #include "spec/lang_guard.h"
@@ -51,6 +52,7 @@
 #include "spec/pipeline_caller.h"
 #include "spec/prefill_bridge.h"
 #include "multi/multi_engine.h"
+#include "multi/split_plan.h"
 #include "offload/ssd_regime.h"
 #include "spec/tree.h"
 #include "spec/gold_verify_input.h"
@@ -541,6 +543,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   if (low_vram_card && !has(o, "prefill") && !has(o, "prefill-ws-mb") && c.max_context <= 2048 && !has(o, "batch"))
     c.prefill_allowed = false;
   SpecConfig& sc = s.sc;
+  sc.auto_max_rows = !has(o, "rows") && !has(o, "max-rows");
   sc.max_rows = parse_strict_int(get(o, "max-rows", fast_single_chain ? "4" : (low_vram_card ? "8" : "40")), "--max-rows");
   if (sc.max_rows < 1 || sc.max_rows > 4096) fail("--max-rows {}: expected value in [1, 4096]", sc.max_rows);
   sc.max_req = parse_strict_int(
@@ -581,7 +584,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
-  sc.allow_dflash2 = !has(o, "no-drafter") && get(o, "policies", "") != "none" && !exact_or_repro && !c.sel.verify;
+  sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
+                     !exact_or_repro && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
@@ -2040,10 +2044,51 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     };
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
-    if (has(o, "no-drafter") || get(o, "policies", "") == "none" ||
+    if (!dflash2::enabled() || has(o, "no-drafter") || get(o, "policies", "") == "none" ||
         s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
       s.sc.allow_dflash2 = false;
     }
+    const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
+    const bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    const bool d2_hybrid_spec = [&] {
+      const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      if (e && *e) return std::atoi(e) != 0;
+      return d2_is_dmtp_spec;
+    }();
+    bool d2_can_attach_spec = !has(o, "stages");
+    if (!d2_can_attach_spec && d2_on_spec) {
+      std::map<std::string, std::string> pre_o = o;
+      pre_o["vx_quiet_preselect"] = "1";
+      spec::SpecConfig pre_sc = s.sc;
+      if (pre_sc.drafter.empty()) {
+        pre_sc.draft_vocab.clear();
+        pre_sc.draft_pph.clear();
+      }
+      try {
+        const auto pre_pc = multi::pipeline_from_options(pre_o, s.cfg, mf, mb, &pre_sc);
+        d2_can_attach_spec = dflash2::topology_allows_attach(
+            true, pre_pc.stages.size(), pre_pc.mode == multi::ParallelMode::TpEp);
+      } catch (...) {
+        multi::ParallelMode pm = multi::ParallelMode::Auto;
+        if (has(o, "parallel")) (void)multi::try_parse_parallel_mode(get(o, "parallel"), pm);
+        else if (const char* ep = std::getenv("VX_PARALLEL_MODE"); ep && *ep) (void)multi::try_parse_parallel_mode(ep, pm);
+        d2_can_attach_spec = (pm == multi::ParallelMode::TpEp);
+      }
+    }
+    const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
+    auto resolve_auto_drafter_spec = [&]() -> std::string {
+      if (mb.has_embedded_mtp) return "@embedded";
+      std::vector<std::string> d_cands;
+      if (!model_dir.empty()) {
+        d_cands.push_back((model_dir / "mtp.vxd").string());
+        if (is_flash_next) {
+          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
+          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        }
+      }
+      return pick_existing(d_cands);
+    };
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
@@ -2059,25 +2104,25 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             fail("VX_DRAFTER='{}' does not point to an existing file", ed);
           }
         }
-      } else if (mb.has_embedded_mtp) {
-        s.sc.drafter = "@embedded";
-      } else {
-        std::vector<std::string> d_cands;
-        if (!model_dir.empty()) {
-          d_cands.push_back((model_dir / "mtp.vxd").string());
-          if (is_flash_next) {
-            d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
-            d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
-          }
+      } else if (d2_standalone_spec) {
+        s.sc.pp_fallback_drafter = resolve_auto_drafter_spec();
+        if (!s.sc.pp_fallback_drafter.empty() && !s.sc.draft_vocab.empty()) {
+          s.sc.pp_fallback_draft_vocab = std::move(s.sc.draft_vocab);
+          s.sc.draft_vocab.clear();
         }
-        s.sc.drafter = pick_existing(d_cands);
+        std::printf("auto-drafter: skipped embedded/external MTP (standalone VX_DFLASH2_MODEL active)\n");
+      } else {
+        s.sc.drafter = resolve_auto_drafter_spec();
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
-      } else {
+      } else if (!d2_standalone_spec) {
         std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER, embedded GGUF MTP, or model directory (%s); pass --drafter <file.vxd|file.gguf|@embedded> to enable MTP speculation\n",
                      model_dir.empty() ? "." : model_dir.string().c_str());
       }
+    }
+    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
+      s.sc.allow_dflash2 = false;
     }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
       const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
@@ -2091,10 +2136,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());
     }
-    if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
-      const fs::path d_dir = (s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
+    auto resolve_auto_vocab_spec = [&](const std::string& drafter_ref) -> std::string {
+      const fs::path d_dir = (drafter_ref == "@embedded" || drafter_ref == "embedded")
                                  ? model_dir
-                                 : fs::path(s.sc.drafter).parent_path();
+                                 : fs::path(drafter_ref).parent_path();
       std::vector<std::string> v_cands;
       if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
@@ -2107,8 +2152,15 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         if (s.lg_mode != LangGuardMode::Off) add_asset_cands(v_cands, d_dir, {"qwen4_ko_vocab64k_ids.txt", "vocab64k_ids.txt"});
         else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
       } else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
-      s.sc.draft_vocab = pick_existing(v_cands);
-      if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      return pick_existing(v_cands);
+    };
+    if (s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
+      if (!s.sc.drafter.empty()) {
+        s.sc.draft_vocab = resolve_auto_vocab_spec(s.sc.drafter);
+        if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      } else if (!s.sc.pp_fallback_drafter.empty() && s.sc.pp_fallback_draft_vocab.empty()) {
+        s.sc.pp_fallback_draft_vocab = resolve_auto_vocab_spec(s.sc.pp_fallback_drafter);
+      }
     }
     if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph")) {
       if (const char* epph = std::getenv("VX_DRAFT_PPH");
@@ -3386,6 +3438,7 @@ int cmd_tfkl(const std::vector<std::string>& pos, const Opt& o) {
   if (prompts.empty()) fail("tfkl: no prompt files specified");
   Setup s = setup(o, longest, 4, 1);
   s.sc.max_req = 1;
+  s.sc.allow_dflash2 = false;
   SpecEngine se(mf, mb, s.cfg, s.sc);
   std::printf("%s", se.report().c_str());
   gpu::Engine& eng = se.base();

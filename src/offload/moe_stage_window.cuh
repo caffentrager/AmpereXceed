@@ -1944,6 +1944,7 @@ std::string MoeStage::grow_after_capture() {
   VX_CK(cudaSetDevice(impl_->device));  // a pipeline stage's S2 attach may leave another card current
   return impl_->grow_after_capture();
 }
+void MoeStage::note_dflash2_allocated() { impl_->dflash2_allocated = true; }
 const uint8_t* MoeStage::layer_topk_device() const { return impl_->D.topk; }
 SsdRegime MoeStage::regime() const {
   const auto& s = *impl_;

@@ -645,29 +645,42 @@ using namespace vx::kern;
     internal::TreeWindow tree;
   };
   PpLaneRec pp_lane[2];
-  std::vector<PwSnap> pp_pre_snaps[2];
+  // Pre-allocated per-request-slot rollback snapshots (1 per req slot, shared across lanes 0/1;
+  // budgeted in sizing_only and allocated inside pw_alloc() before S3 placement — zero runtime cudaMalloc).
+  std::vector<PwSnap> pp_pre_snap_pool;
+
+  static bool pp_lanes_env_on() {
+    static const bool env_on = [] {
+      const char* s = std::getenv("VX_PP_LANES");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    return env_on;
+  }
 
   void pp_pre_snap_clear(int lane) noexcept {
     if (lane < 0 || lane > 1) return;
-    for (auto& sn : pp_pre_snaps[lane]) sn.live = false;
+    for (auto& sn : pp_pre_snap_pool) {
+      if (sn.of == lane) sn.live = false;
+    }
   }
 
   void pp_pre_snap_take(int lane, const PpLaneRec& L) {
     if (lane < 0 || lane > 1) return;
     const size_t nr = L.tree.requests.size();
     VX_CK(cudaSetDevice(prepared_device));
-    auto& vec = pp_pre_snaps[lane];
-    while (vec.size() < nr) {
-      PwSnap tmp{};
-      pw_alloc_one(tmp);
-      vec.push_back(std::move(tmp));
+    for (auto& sn : pp_pre_snap_pool) {
+      if (sn.of == lane) sn.live = false;
     }
-    for (auto& sn : vec) sn.live = false;
     for (size_t i = 0; i < nr; ++i) {
       const auto& tr = L.tree.requests[i];
       if (tr.first < 0 || static_cast<size_t>(tr.first) >= L.ws.rows.size()) continue;
       const auto& row = L.ws.rows[static_cast<size_t>(tr.first)];
       const int req = row.req;
+      if (req < 0 || static_cast<size_t>(req) >= pp_pre_snap_pool.size())
+        fail("pp-lane: req {} out of pre-allocated snapshot pool (size {})", req, pp_pre_snap_pool.size());
+      PwSnap& sn = pp_pre_snap_pool[static_cast<size_t>(req)];
+      if (sn.live && sn.of != lane)
+        fail("pp-lane: req {} already snapshotted in active lane {}", req, sn.of);
       const int pos0 = row.pos;
       int pos1 = pos0;
       for (const auto& rr : L.ws.rows) {
@@ -675,7 +688,6 @@ using namespace vx::kern;
       }
       const int ixr = std::max(1, D.ix_ratio);
       const int reach = std::max(pos1, pos0 + Rm);
-      PwSnap& sn = vec[i];
       sn.b0 = pos0 / ixr;
       sn.nb = std::min(pw_nb_max(), reach / ixr - sn.b0 + 1);
       pw_snap_copy(sn, req, 0);
@@ -694,14 +706,13 @@ using namespace vx::kern;
 
   bool pp_pre_snap_restore_all(int lane) noexcept {
     if (lane < 0 || lane > 1) return true;
-    auto& vec = pp_pre_snaps[lane];
     bool any = false;
-    for (const auto& sn : vec) if (sn.live) { any = true; break; }
+    for (const auto& sn : pp_pre_snap_pool) if (sn.live && sn.of == lane) { any = true; break; }
     if (!any) return true;
     bool ok = true;
     if (cudaSetDevice(prepared_device) != cudaSuccess) ok = false;
-    for (auto& sn : vec) {
-      if (!sn.live) continue;
+    for (auto& sn : pp_pre_snap_pool) {
+      if (!sn.live || sn.of != lane) continue;
       try {
         pw_snap_copy(sn, sn.req, 1);
       } catch (...) {
@@ -738,14 +749,16 @@ using namespace vx::kern;
   }
 
   bool pp_lanes_available() const {
-    static const bool env_on = [] {
-      const char* s = std::getenv("VX_PP_LANES");
-      return !s || !*s || std::atoi(s) != 0;
-    }();
-    if (!env_on || !pipeline || pipeline->is_tp_ep() || pipeline->is_hybrid() || pipeline->n_stages() < 2)
+    if (!pp_lanes_env_on() || !pipeline || pipeline->is_tp_ep() || pipeline->is_hybrid() || pipeline->n_stages() < 2)
       return false;
+    if (max_req_slots < 2) return false;
     if (!pw_alloc_overlap() || scr.n_slots < 2 * Rm) return false;
     if (!E || E->cfg.sel.mode != gpu::Mode::Default || E->cfg.sel.require_batch_invariance) return false;
+    if (controller_stages.size() < pipeline->n_stages()) return false;
+    for (size_t k = 0; k < pipeline->n_stages(); ++k) {
+      const auto* stg = controller_stages[k];
+      if (!stg || static_cast<int>(stg->pp_pre_snap_pool.size()) < max_req_slots) return false;
+    }
     return true;
   }
 
@@ -1111,15 +1124,12 @@ using namespace vx::kern;
   // snapshot on the earlier stages, commits X's true path with the serial commit kernels there and on the last stage, and
   // skips Y's epoch on the last stage. Y's speculative rows use scratch slots Rm .. 2 Rm - 1 (the other half from X's), its
   // drafter steps MTP slot group 1 - X's (draft() hands out group 0).
-  bool pw_strict_greedy_window = false;
   bool pw_suppress_next = false;
   bool pw_suppress_window = false;
   bool pw_overlap() const {
     const int m = pw_mode();
     if (m != 1 && m != 2) return false;
-    if ((sc.l1_pw_auto && pw_strict_greedy_window && !pw_has_inflight()) ||
-        (pw_suppress_window && !pw_has_inflight()))
-      return false;
+    if (pw_suppress_window && !pw_has_inflight()) return false;
     return true;
   }
   struct PwWin {
@@ -1190,11 +1200,35 @@ using namespace vx::kern;
     s.raw = dalloc<float>(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * 4 * D.ix_dim);
     s.pooled = dalloc<float>(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * static_cast<size_t>(pw_nb_max()) * D.ix_dim);
   }
+  size_t pw_snap_bytes() const {
+    const size_t gs = static_cast<size_t>(D.v_heads) * D.kd * D.vd;
+    const size_t gn = std::max<size_t>(1, static_cast<size_t>(n_gdn)) * gs;
+    const auto align256 = [](size_t n_elems, size_t elem_sz) -> size_t {
+      return static_cast<size_t>(ru(static_cast<int64_t>(n_elems * elem_sz) + 64, 256));
+    };
+    return align256(gn, gdn_state_fp16 ? sizeof(__half) : sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_gdn)) * 3 * D.conv_dim, sizeof(float))
+         + align256(9 * static_cast<size_t>(D.HCH), sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * 4 * D.ix_dim, sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * static_cast<size_t>(pw_nb_max()) * D.ix_dim, sizeof(float));
+  }
   void pw_alloc() {  // S2 allocation (before expert placement)
     pw_nsnaps = pw_deep_alloc() ? ((n_gdn + n_qsa <= 10) ? 7 : 4) : 1;
     pw_npre = std::min(kPwMaxPreSnaps, pw_nsnaps + 1);
     for (int i = 0; i < pw_nsnaps; ++i) pw_alloc_one(pw_snap[i]);
     for (int i = 0; i < pw_npre; ++i) pw_alloc_one(pw_pre_root[i]);
+    pp_pre_snap_pool.clear();
+    if (sc.pp_lanes_budget && max_req_slots >= 2) {
+      const uint64_t one_b = pw_snap_bytes();
+      const uint64_t need_b = static_cast<uint64_t>(max_req_slots) * one_b;
+      const uint64_t cap_b = prepared_card_vram > 0
+          ? std::max<uint64_t>(256ull << 20, prepared_card_vram / 8)
+          : (2048ull << 20);
+      if (one_b > 0 && need_b <= cap_b) {
+        pp_pre_snap_pool.resize(static_cast<size_t>(max_req_slots));
+        for (int i = 0; i < max_req_slots; ++i) pw_alloc_one(pp_pre_snap_pool[static_cast<size_t>(i)]);
+      }
+    }
   }
   exec::RequestSlot pw_rslot(int req) {
     if (pw_rs.size() <= static_cast<size_t>(req)) pw_rs.resize(static_cast<size_t>(req) + 1, exec::RequestSlot{0, -1, 0, 0});
@@ -1806,8 +1840,7 @@ using namespace vx::kern;
       pw_end(pw_x, N - 1, &out);
     } else {
       if (!pw_q.empty() || pw_y >= 0 || pw_z >= 0) fail("l1: a successor without its window");
-      if ((sc.l1_pw_auto && pw_strict_greedy_window && !pw_has_inflight()) ||
-          (pw_suppress_window && !pw_has_inflight())) {
+      if (pw_suppress_window && !pw_has_inflight()) {
         pw_suppress_window = false;
         return false;
       }
@@ -2896,15 +2929,21 @@ using namespace vx::kern;
     }
   }
 
+  static std::pair<cudaGraphExec_t, int> resolve_graph(const std::map<int, cudaGraphExec_t>& gs, int graph_key, int base_R) {
+    if (const auto it = gs.find(graph_key); it != gs.end()) return {it->second, graph_key};
+    return {gs.at(base_R), base_R};
+  }
+
   void launch_mtp_all(bool prefix, int R, double* ms, bool async_only = false) {
     if (!m_tp_active || !pipeline || controller_stages.size() <= 1) {
       if (!async_only) {
         launch(prefix ? g_mtp_prefix : g_mtp, R, ms);
       } else {
         const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
+        const auto [ge, used_key] = resolve_graph(prefix ? g_mtp_prefix : g_mtp, graph_key, R);
         VX_CK(cudaEventRecord(ev0, st));
-        VX_CK(cudaGraphLaunch((prefix ? g_mtp_prefix : g_mtp).at(graph_key), st));
-        if (cur_long && !prefix) ++wstats.qsa_long_mtp;
+        VX_CK(cudaGraphLaunch(ge, st));
+        if (used_key == R + kLongKey && !prefix) ++wstats.qsa_long_mtp;
         if (!prefix) note_mtp_head(R);
         VX_CK(cudaEventRecord(ev1, st));
       }
@@ -2912,18 +2951,21 @@ using namespace vx::kern;
     }
     const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
     const size_t n_stg = controller_stages.size();
+    bool any_long = false;
     pipeline->tp_run([&](size_t k) {
       Impl* stg = controller_stages[k];
       VX_CK(cudaSetDevice(stg->prepared_device));
       auto& gs = prefix ? stg->g_mtp_prefix : stg->g_mtp;
+      const auto [ge, used_key] = resolve_graph(gs, graph_key, R);
+      if (k + 1 == n_stg) any_long = (used_key == R + kLongKey);
       const bool time_this = (k + 1 == n_stg) && (ms != nullptr || async_only);
       if (time_this) VX_CK(cudaEventRecord(stg->ev0, stg->st));
-      VX_CK(cudaGraphLaunch(gs.at(graph_key), stg->st));
+      VX_CK(cudaGraphLaunch(ge, stg->st));
       if (time_this) VX_CK(cudaEventRecord(stg->ev1, stg->st));
       if (!async_only) VX_CK(cudaStreamSynchronize(stg->st));
     });
     VX_CK(cudaSetDevice(prepared_device));
-    if (cur_long && !prefix) ++wstats.qsa_long_mtp;
+    if (any_long && !prefix) ++wstats.qsa_long_mtp;
     if (!prefix) {
       note_mtp_head(R);
       mtp_tp_top1_deferred = (m_tp_active && m_head_tp && m_use_compact_vocab && !m_pph &&
@@ -2946,9 +2988,12 @@ using namespace vx::kern;
     if (!late_ple) ple_finish();  // --ple-ahead >= 1: the main window's PLE rows, read while S3's before_launch ran (the graph copies h_in)
     if (ms) VX_CK(cudaEventRecord(ev0, st));
     const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
-    VX_CK(cudaGraphLaunch(gs.at(graph_key), st));
+    const auto [ge, used_key] = resolve_graph(gs, graph_key, R);
+    const bool used_short = (used_key == R + kShortKey);
+    const bool used_long = (used_key == R + kLongKey);
+    VX_CK(cudaGraphLaunch(ge, st));
     if (launched_out) *launched_out = true;
-    if (cur_long && &gs != &g_mtp_prefix) ++(&gs == &g_mtp ? wstats.qsa_long_mtp : wstats.qsa_long_main);
+    if (used_long && &gs != &g_mtp_prefix) ++(&gs == &g_mtp ? wstats.qsa_long_mtp : wstats.qsa_long_main);
     if (&gs == &g_mtp) note_mtp_head(R);  // capture does not execute or increment this counter
     if (ms) VX_CK(cudaEventRecord(ev1, st));
     std::exception_ptr ple_err;
@@ -2968,9 +3013,9 @@ using namespace vx::kern;
     if (ple_err) std::rethrow_exception(ple_err);
     if (&gs == &g_main) {  // QSA: actual completed executions, not graph construction or capture
       check_ple_timeout("launch(main)");
-      const int variant = cur_short ? 0 : cur_long ? 2 : 1;
+      const int variant = used_short ? 0 : used_long ? 2 : 1;
       ++wstats.qsa_main_graphs[variant];
-      const auto& floor_use = floor_main_use.at(graph_key);
+      const auto& floor_use = floor_main_use.at(used_key);
       if (floor_use.h7_kv_pairs) {
         ++wstats.h7_kv_graphs[variant];
         wstats.h7_kv_pairs[variant] += floor_use.h7_kv_pairs;
@@ -2999,8 +3044,8 @@ using namespace vx::kern;
         wstats.h5_norm2s_nodes[b] += floor_use.h5_norm2s_nodes[b];
       }
       if (n_qsa > 0 && attn2 && !(sc.diag_s1 & 4)) {  // main implies !attn_mtp; diag bit 4 returns before the fold branch
-        if (sc.qsa_fold > 0 && cur_short) ++wstats.qsa_f1_graphs[variant];
-        if ((cur_short && sc.qsa_fold > 0) || (!cur_short && sc.qsa_fold >= 2)) ++wstats.qsa_f4_graphs[variant];
+        if (sc.qsa_fold > 0 && used_short) ++wstats.qsa_f1_graphs[variant];
+        if ((used_short && sc.qsa_fold > 0) || (!used_short && sc.qsa_fold >= 2)) ++wstats.qsa_f4_graphs[variant];
       }
     }
     if (&gs == &g_mtp) flush_mroute();

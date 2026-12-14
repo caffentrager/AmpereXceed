@@ -225,7 +225,10 @@ namespace vx::offload {
         for (int l = 0; l < NL; ++l) total_exp_b += static_cast<uint64_t>(L[l].blob) * static_cast<uint64_t>(E);
         const double rev_gb =
             (std::isfinite(cfg.vram_reserve_gb) && cfg.vram_reserve_gb > 0.0) ? std::min(cfg.vram_reserve_gb, 1e6) : 0.0;
-        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9);
+        const uint64_t s4_res = static_cast<uint64_t>(rev_gb * 1e9);
+        const uint64_t d2_res =
+            std::min<uint64_t>(cfg.dflash2_reserve_bytes, tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
+        const uint64_t reserve = s4_res + d2_res;
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
         if (total_exp_b + need_margin <= fb_now) D.n_stage = 1;
       }
@@ -486,8 +489,11 @@ namespace vx::offload {
       return static_cast<uint64_t>(capped);
     };
     const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
-    // what other tracks allocate after placement (S4's prefill workspace): left free
-    const uint64_t reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? total_b : (1ull << 52));
+    // what other tracks allocate after placement: S4 prefill workspace + co-resident DFlash2/DMTP draft engine
+    const uint64_t s4_reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t d2_reserve =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t reserve = s4_reserve + d2_reserve;
 #if defined(_WIN32)
     // wddm_proc_cap_bytes already reserves ~13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
@@ -509,17 +515,25 @@ namespace vx::offload {
     // Keep reserve_extra_mb free alongside any deferred prefill reserve so post-placement allocations (CUDA Graph
     // variants and auxiliary buffers) do not crowd out the prefill workspace at long context.
     // When s3:grow is enabled, placement reserves a wider margin and grow_after_capture() reclaims unused HBM after capture.
-    const double base_extra_mb = low_vram ? std::min(cfg.vram_reserve_extra_mb, 120.0) : cfg.vram_reserve_extra_mb;
+    const double base_extra_mb = (low_vram && cfg.vram_reserve_extra_mb <= 256.0)
+                                     ? std::min(cfg.vram_reserve_extra_mb, 120.0)
+                                     : cfg.vram_reserve_extra_mb;
     double extra_mb = cfg.grow_margin_mb >= 0 ? std::max(base_extra_mb, kGrowPlaceExtraMb) : base_extra_mb;
 #if defined(_WIN32)
-    if (wddm_active && total_b > 0 && total_b <= 9'000'000'000ULL && cfg.grow_margin_mb >= 0 && reserve > 0) {
-      const char* env_wsub = std::getenv("VX_WDDM_S4_SUB");
-      const char* env_wfl = std::getenv("VX_WDDM_GROW_FLOOR_MB");
-      const bool wddm_sub_optin = (env_wsub && std::atoi(env_wsub) > 0) || (env_wfl && *env_wfl);
-      if (wddm_sub_optin) {
-        // When opting into compact 8 GiB WDDM S4 sub-chunk / grow tuning, widen pre-capture reserve headroom so
-        // grow_after_capture() places all 3 mixed-quant classes cleanly post-capture.
-        extra_mb = std::max(extra_mb, 750.0);
+    if (wddm_active && low_vram && reserve > 0) {
+      double wddm_floor_mb = 1050.0;
+      if (const char* env_wfl = std::getenv("VX_WDDM_GROW_FLOOR_MB"); env_wfl && *env_wfl) {
+        const double fl = std::atof(env_wfl);
+        if (std::isfinite(fl) && fl >= 0.0 && fl <= 1e6) wddm_floor_mb = fl;
+      }
+      const double wddm_keep_mb = std::max(wddm_post_mb, wddm_floor_mb - wddm_clamped_off / 1e6);
+      if (cfg.grow_margin_mb >= 0) {
+        // Mirror grow_after_capture()'s WDDM non-paging floor pre-capture so desktop-occupied VRAM never
+        // lets prepare() overshoot into 0-free-VRAM WDDM paging before ws_lend allocates the deferred S4 workspace.
+        // grow_after_capture() reclaims any spare MB down to wddm_keep_mb right after graph capture.
+        extra_mb += std::max(0.0, wddm_keep_mb - wddm_post_mb);
+      } else {
+        extra_mb = std::max(extra_mb, std::max(0.0, wddm_keep_mb - margin_b / 1e6));
       }
     }
 #endif
@@ -571,7 +585,8 @@ namespace vx::offload {
     prepared.device = device; prepared.global_layer_begin = cfg.global_layer_begin;
     prepared.layers = NL; prepared.experts = E;
     prepared.placement_budget_bytes = budget; prepared.workspace_bytes = dev_bytes;
-    prepared.deferred_reserve_bytes = reserve;
+    prepared.deferred_reserve_bytes = s4_reserve;
+    prepared.dflash2_reserve_bytes = d2_reserve;
     prepared.ram_budget_bytes = cfg.tier ? cfg.tier->planned_ram_bytes() :
         ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : clamp_u64(cfg.ram_budget_gb * 1e9));
     prepared.planned_global_ids.reserve(placed_order.size());
@@ -1462,11 +1477,30 @@ namespace vx::offload {
     scf.tcpu_c1_layer.assign(NL, 0);
     for (int l = 0; l < NL; ++l) scf.tcpu_c1_layer[l] = (cpu::fast_gu(L[l].t_gu) || kern::lane::is_nl3(static_cast<int>(L[l].t_gu)) || kern::lane::is_nl4(static_cast<int>(L[l].t_gu))) ? 1 : 0;
     scf.chunk_us0_layer.assign(NL, 0.0);
-    if (!cpu::is_x86_simd(cpu::select_isa())) {
-      for (int l = 0; l < NL; ++l) {
-        if (quant::fitq::is_fitq(static_cast<int>(L[l].t_gu)) || quant::fitq::is_fitq(static_cast<int>(L[l].t_down)))
-          scf.chunk_us0_layer[l] = 2400.0;
+    const bool fitq_simd_isa = cpu::is_x86_simd(cpu::select_isa()) && cfg.cpu.accum != cpu::Accum::F64 &&
+                               (H > 0) && ((H % 128) == 0);
+    for (int l = 0; l < NL; ++l) {
+      const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_gu));
+      const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_down));
+      if (!gu_fitq && !dn_fitq) continue;
+      bool dn_chunks_ok = true;
+      if (dn_fitq) {
+        if (geom.n[l] <= 0) dn_chunks_ok = false;
+        for (int c = 0; c < geom.n[l]; ++c) {
+          const int nn_c = geom.b[l][c + 1] - geom.b[l][c];
+          if (nn_c <= 0 || (nn_c % 128) != 0) {
+            dn_chunks_ok = false;
+            break;
+          }
+        }
       }
+      const bool fast_fitq_layer = fitq_simd_isa &&
+                                   (!gu_fitq || cpu::fast_gu(L[l].t_gu)) &&
+                                   (!dn_fitq || (cpu::fast_down(L[l].t_down) && dn_chunks_ok));
+      // Full 8-wide AVX2 rotated-activation FITQ (~180 us/64n-chunk) participates in hybrid WaterFill from window 0;
+      // non-SIMD / scalar / Accum::F64 falls back to the 2400 us Issue #25 prior to prevent scalar CPU stalls.
+      scf.chunk_us0_layer[l] = fast_fitq_layer ? 180.0 : 2400.0;
+      if (!fast_fitq_layer) scf.tcpu_c1_layer[l] = 0;
     }
     scf.n_used = NU;
     scf.cpu_off = cfg.reproducible || scf.cpu_workers == 0 || all_vram_static;

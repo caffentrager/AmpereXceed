@@ -457,14 +457,111 @@ inline constexpr int kEmbedSmem = 4096;
   if (rg == 0) o_out[static_cast<int64_t>(r) * d.v_heads * d.vd + head * d.vd + col] = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
 }
 
+// Fused 1-warp COL_W=8 gdn_step + deterministic last-CTA single-warp gdn_out_norm (0 extra launches, L2-hot ob).
+// Saturates 82..108 SMs on low-v_heads TP-2/TP-4 decode (e.g. Qwen4 TP-4 v_heads=8 -> 128 CTAs at R=1).
+[[maybe_unused]] static __global__ void __launch_bounds__(32, 8) gdn_step_w8_norm_kernel(
+    const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
+    const float* conv_out, const float* a_in, const float* b_in, const float* A, const float* dt_bias,
+    const float* z_in, const float* ssm_w, unsigned* norm_cnt, Dims d, float* o_out, float* y_out) {
+  __shared__ float sk[128], sq[128];
+  const int head = blockIdx.x, c0 = blockIdx.y * 8, r = blockIdx.z;
+  if (r >= hdr->n_rows) return;
+  const int lane = threadIdx.x, lc = lane & 7, rg = lane >> 3, col = c0 + lc;
+  const RequestSlot rs = slots[rows[r].req];
+  const float* c = conv_out + static_cast<int64_t>(r) * d.conv_dim;
+  const int kh = head % d.k_heads;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    sq[lane + u * 32] = c[kh * d.kd + lane + u * 32];
+    sk[lane + u * 32] = c[d.k_heads * d.kd + kh * d.kd + lane + u * 32];
+  }
+  __syncwarp();
+  const float v = c[2 * d.k_heads * d.kd + head * d.vd + col];
+  const float beta = sigmoid_f(b_in[r * d.v_heads + head]);
+  const float av = a_in[r * d.v_heads + head] + dt_bias[head];
+  const float sp = av > 20.f ? av : log1pf(expf(av));
+  const float decay = expf(A[head] * sp);
+  float* S = p.gdn_state + ((static_cast<int64_t>(rs.state) * p.n_gdn + gl) * d.v_heads + head) * d.kd * d.vd;
+  float s[32];
+#pragma unroll
+  for (int k = 0; k < 32; ++k) s[k] = sld(&S[(rg * 32 + k) * d.vd + col]) * decay;
+  float kv = 0.f;
+#pragma unroll
+  for (int k = 0; k < 32; ++k) kv = fmaf(s[k], sk[rg * 32 + k], kv);
+  const float kvc = __shfl_sync(0xffffffffu, kv, lc) + __shfl_sync(0xffffffffu, kv, lc + 8) +
+                    __shfl_sync(0xffffffffu, kv, lc + 16) + __shfl_sync(0xffffffffu, kv, lc + 24);
+  const float delta = (v - kvc) * beta;
+  float o = 0.f;
+#pragma unroll
+  for (int k = 0; k < 32; ++k) {
+    s[k] = fmaf(sk[rg * 32 + k], delta, s[k]);
+    o = fmaf(s[k], sq[rg * 32 + k], o);
+  }
+#pragma unroll
+  for (int k = 0; k < 32; ++k) sst(&S[(rg * 32 + k) * d.vd + col], s[k]);
+  const float o0 = __shfl_sync(0xffffffffu, o, lc);
+  const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+  const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+  const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
+  const int64_t o_base = (static_cast<int64_t>(r) * d.v_heads + head) * 128;
+  if (rg == 0) o_out[o_base + col] = o0 + o1 + o2 + o3;
+  // Flush every rg==0 writer lane to L2/global FIRST, then warp-sync before lane 0 signals norm_cnt.
+  __threadfence();
+  __syncwarp();
+  int is_last = 0;
+  if (lane == 0) is_last = (atomicAdd(&norm_cnt[r * d.v_heads + head], 1u) == 15u) ? 1 : 0;
+  is_last = __shfl_sync(0xffffffffu, is_last, 0);
+  if (is_last) {
+    __threadfence();
+    float ov[4];
+    float ws[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const float ov_u = __ldcg(&o_out[o_base + lane + u * 32]);
+      ov[u] = ov_u;
+      float wu = ov_u * ov_u;
+#pragma unroll
+      for (int m = 16; m > 0; m >>= 1) wu += __shfl_xor_sync(0xffffffffu, wu, m);
+      ws[u] = wu;
+    }
+    // Bit-identical reduction order to block_sum(v * v, sh) in 128-thread gdn_out_norm_kernel
+    const float ss = (ws[0] + ws[2]) + (ws[1] + ws[3]);
+    const float rr = 1.f / sqrtf(ss / 128.f + d.eps);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int j = lane + u * 32;
+      y_out[o_base + j] = ov[u] * rr * ssm_w[j] * sigmoid_f(z_in[o_base + j]);
+    }
+    if (lane == 0) norm_cnt[r * d.v_heads + head] = 0u;
+  }
+}
+
+inline bool gdn_step_norm_fuse_on() {
+  static const int env = [] {
+    const char* e = std::getenv("VX_GDN_STEP_NORM_FUSE");
+    return (e && *e) ? (e[0] != '0' ? 1 : 0) : 1;
+  }();
+  return env != 0;
+}
+
 inline int gdn_step_mode(int v_heads, int vd, int z_dim) {
   static const int env = [] {
     const char* e = std::getenv("VX_GDN_STEP_MODE");
     return (e && *e) ? std::atoi(e) : -1;
   }();
   if (env >= 0) return env;
-  // Auto-enable 2-warp COL_W=16 (96 CTAs) when default 32-col grid under-fills V100 80 SMs (e.g. TP-4: 12*4 = 48 < 80)
+  // Auto-select 1-warp COL_W=8 (128+ CTAs, 0 __syncthreads()) when 16-col grid under-fills SMs
+  // (e.g. Qwen4 TP-4: 8*8 = 64 < 80 -> 8*16 = 128 CTAs!), and 2-warp COL_W=16 when 32-col grid under-fills 80 SMs.
+  if (v_heads * (vd / 16) * z_dim < 80 && (vd % 8) == 0) return 1;
   return (v_heads * (vd / 32) * z_dim < 80) ? 2 : 0;
+}
+
+inline void launch_gdn_step_norm(int R, const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
+                                 const float* conv_out, const float* a_in, const float* b_in, const float* A, const float* dt_bias,
+                                 const float* z_in, const float* ssm_w, unsigned* norm_cnt, Dims d, float* o_out, float* y_out,
+                                 cudaStream_t st) {
+  gdn_step_w8_norm_kernel<<<dim3(d.v_heads, 16, R), 32, 0, st>>>(
+      hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z_in, ssm_w, norm_cnt, d, o_out, y_out);
 }
 
 inline void launch_gdn_step(int R, const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
@@ -1180,7 +1277,7 @@ inline bool try_launch_gdn_step_norm(
     int R, const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
     const float* conv_out, const float* a_in, const float* b_in, const float* A, const float* dt_bias,
     const float* z, const float* ssm_norm, Dims d, float* y_out, cudaStream_t st,
-    float* ob_scratch = nullptr, bool batch_invariant = false) {
+    float* ob_scratch = nullptr, bool batch_invariant = false, unsigned* norm_cnt = nullptr) {
   const int mode = gdn_fuse_norm_mode();
   if (mode <= 0 || d.kd != 128 || d.vd != 128) return false;
   if (p.gdn_state_f16 != nullptr && !batch_invariant && R >= 1 && R <= 16 && d.v_heads > 0 && d.v_heads <= 64) {
@@ -1200,6 +1297,12 @@ inline bool try_launch_gdn_step_norm(
       // Zero-atomic 128-bit float4 1-CTA-per-head (100% batch-invariant across R=1..16; >= 96 CTAs for R >= 3!)
       gdn_step_norm_v4_kernel<<<dim3(d.v_heads, R), dim3(32, 8), 0, st>>>(
           hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
+      return true;
+    }
+    // On TP-2/TP-4 where v_heads is sharded (e.g. 8 or 12), split2_v2 launches only 16..48 CTAs at R=1..2.
+    // Switch to 1-warp COL_W=8 fused norm (128..384 CTAs, 0 __syncthreads()) while keeping single-GPU (v_heads>=32) on split2_v2!
+    if (ob_scratch != nullptr && norm_cnt != nullptr && d.v_heads * 2 * R < 64 && gdn_step_norm_fuse_on()) {
+      launch_gdn_step_norm(R, hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, norm_cnt, d, ob_scratch, y_out, st);
       return true;
     }
     if (ob_scratch != nullptr) {

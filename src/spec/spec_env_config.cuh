@@ -177,7 +177,7 @@ __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
     const unsigned long long t_end = t0 + 30000000000ull;
     for (;;) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-      asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(ready_flag));
+      asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(ready_flag) : "memory");
 #else
       asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(ready_flag) : "memory");
 #endif
@@ -455,7 +455,18 @@ struct SpecEngine::Impl {
   internal::TreeWindow controller_tree;
   bool sizing_only = false;
   bool attached_steps = false, step_fused = false, step_timed = false;
+  bool wddm_driver = false;
   int prepared_device = -1, local_begin = 0, local_end = 0;
+  static bool detect_wddm_driver(int dev) {
+#if defined(_WIN32)
+    int tcc = 0;
+    if (dev >= 0 && cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev) == cudaSuccess) return tcc == 0;
+    return true;
+#else
+    (void)dev;
+    return false;
+#endif
+  }
   std::vector<exec::Row> attached_rows;
   internal::TreeWindow attached_tree;
   bool attached_window_live = false, attached_window_done = false;
@@ -494,6 +505,7 @@ struct SpecEngine::Impl {
   int dflash2_tap_max_rows = 0;
   int dflash2_tap_dev = -1;
   dflash2::Session* dflash2_sess = nullptr;
+  dflash2::TapConfig dflash2_tap_cfg;
   bool standalone_dflash2_active() const {
     return !mtp && sc.allow_dflash2 && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
            E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
@@ -566,6 +578,7 @@ struct SpecEngine::Impl {
   bool s3_tier = false;  // standalone S5 metadata; placement fixes this for the engine lifetime
   unsigned long long* s3_stats = nullptr;  // [layer][cells, misses, miss bytes, windows] - the stage's S1-style counters
   int max_req_slots = 0;                   // engine request slots
+  uint64_t prepared_card_vram = 0;         // stage card VRAM budget (matches measure_stage & prepare_stage)
   std::vector<int> buckets, mbuckets;
   cudaStream_t st = nullptr;
   std::vector<void*> allocs;
@@ -1307,6 +1320,7 @@ struct SpecEngine::Impl {
   Impl(const gguf::ModelFiles& mf, const model::ModelBinding& mb, gpu::Config cfg, SpecConfig s) : sc(std::move(s)) {
     validate_draft_vocab_config();
     prepared_device = cfg.device;
+    wddm_driver = detect_wddm_driver(prepared_device);
     VX_CK(cudaSetDevice(cfg.device));
     try {
       Rm = std::max(1, sc.max_rows);
@@ -1327,6 +1341,56 @@ struct SpecEngine::Impl {
       if (sc.device_sampler) alloc_dsampler();
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
       cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
+      if (cfg.dflash2_reserve_bytes == 0 && sc.allow_dflash2 && dflash2::live_enabled() &&
+          cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+        const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+        if (d2m && !d2m->empty() && (!dflash2::checkpoint_is_dmtp(*d2m) || !sc.drafter.empty())) {
+          const auto da = dflash2::resolve_env_device_assignment();
+          const bool on_primary = da.primary_on(cfg.device, cfg.device);
+          const bool on_secondary = !on_primary && da.secondary_on(cfg.device, cfg.device);
+          if (on_primary || on_secondary) {
+            const auto d2_shape = dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab);
+            const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
+            const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+            const uint64_t emb_rows = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;
+            const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                              : (mf.tensor("output") ? mf.tensor("output") : emb_t);
+            const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+            const uint64_t out_rows = (out_t && out_t->shape.size() >= 2) ? out_t->shape[1] : 0ULL;
+            const std::filesystem::path gguf_dir =
+                mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+            auto query_dev_vram = [&](int d, uint64_t fallback) -> uint64_t {
+              uint64_t out_v = fallback;
+              if (d == cfg.device) {
+                size_t f_tmp = 0, t_tmp = 0;
+                if (cudaMemGetInfo(&f_tmp, &t_tmp) == cudaSuccess && t_tmp > 0) out_v = static_cast<uint64_t>(t_tmp);
+                else (void)cudaGetLastError();
+              } else if (d >= 0) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.totalGlobalMem > 0)
+                  out_v = static_cast<uint64_t>(prop.totalGlobalMem);
+                else (void)cudaGetLastError();
+              }
+              return out_v;
+            };
+            const int d1_dev = da.resolved_dev1(cfg.device);
+            const uint64_t d1_phys = query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL);
+            int cc_maj = cfg.card.cc_major > 0 ? cfg.card.cc_major : 8;
+            int cc_attr = 0;
+            if (cudaDeviceGetAttribute(&cc_attr, cudaDevAttrComputeCapabilityMajor, cfg.device) == cudaSuccess && cc_attr > 0) {
+              cc_maj = cc_attr;
+            } else {
+              (void)cudaGetLastError();
+            }
+            const int eff_slots = on_secondary ? 1 : std::max(1, max_req_slots);
+            const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
+            const auto vp = dflash2::make_env_engine_vram_params(
+                *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
+                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows);
+            cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
+          }
+        }
+      }
       eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
       E = &eng->impl();
       st = E->st;
@@ -1392,6 +1456,7 @@ struct SpecEngine::Impl {
       dflash2_alloc_tap();
       dflash2_init_session(mf);
       capture();
+      if (s3 && dflash2_sess) s3->note_dflash2_allocated();
       E->after_capture();  // s3:grow: every graph exists now
       upload_graphs();
       // Last potentially throwing initialization: registered callbacks borrow this.
@@ -1411,6 +1476,7 @@ struct SpecEngine::Impl {
     side_mtp_worker = true;
     attached_steps = true;  // skips g_main capture; captures g_mtp and g_mtp_prefix only
     prepared_device = cfg.device;
+    wddm_driver = detect_wddm_driver(prepared_device);
     VX_CK(cudaSetDevice(prepared_device));
     try {
       cfg.mtp_only_carrier = true;
@@ -1492,6 +1558,7 @@ struct SpecEngine::Impl {
     sizing_only = measure;
     attached_steps = true;
     prepared_device = cfg.device;
+    wddm_driver = !sizing_only && detect_wddm_driver(prepared_device);
     if (!sizing_only) VX_CK(cudaSetDevice(prepared_device));
     local_begin = cfg.layer_begin;
     local_end = cfg.layer_end < 0 ? mb.hp.n_layer : cfg.layer_end;
@@ -1511,6 +1578,7 @@ struct SpecEngine::Impl {
     Rmtp = (terminal || tp_mtp_pre) ? std::max(1, sc.mtp_max_rows) : 1;
     max_rows_all = std::max(Rm, Rmtp);
     max_req_slots = cfg.max_requests;
+    prepared_card_vram = cfg.card.vram;
     if (Rw < 1 || (Rw > kGemvRows && Rw % kGemvRows)) fail("spec: invalid Tree row bucket");
     dims_from(mf, mb, cfg);
     m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
@@ -1723,6 +1791,7 @@ struct SpecEngine::Impl {
     }
     for (void*& p : allocs) if (p) { (void)cudaFree(p); p = nullptr; }
     allocs.clear();
+    pp_pre_snap_pool.clear();
     s2_canon[0] = {};
     s2_canon[1] = {};
     lsa_state.release();
@@ -1833,6 +1902,7 @@ struct SpecEngine::Impl {
     if (!out) out = mf.tensor("output");
     if (!out || out->shape.empty() || out->shape[0] == 0) fail("spec: no valid output tensor");
     D.vocab = static_cast<int>(out->n_elems / out->shape.at(0));
+    target_valid_vocab = (hp.n_vocab > 0) ? std::min(D.vocab, hp.n_vocab) : D.vocab;
     special_token_floor = sc.special_token_start;
     if (special_token_floor < 0) {
       if (const auto* tt = mf.kv("tokenizer.ggml.token_type");
@@ -1926,6 +1996,7 @@ struct SpecEngine::Impl {
   }
   int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0, t320_stride = 640;
   int32_t special_token_floor = 0;
+  int target_valid_vocab = 0;
   bool gdn_state_fp16 = false, gdn_ckpt_fp16 = false;
   float* gdn_gx_bounce = nullptr;
   float* gdn_gkv_bounce = nullptr;
