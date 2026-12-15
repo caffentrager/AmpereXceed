@@ -685,8 +685,9 @@ struct Prefiller::Impl {
   void check_registry() {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
     const uint32_t kv_fmt = kv_format_of(I.P.kv_mode);
+    const Selection kv_sel = effective_selection_for_kv(I.cfg);
     attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4) &&
-                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, I.cfg.sel) != nullptr;
+                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, kv_sel) != nullptr;
     const Entry* e_gch = I.P.n_gdn > 0 ? I.reg.find("pf_gdn_gch", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) : nullptr;
     gdn_gch_ok = e_gch != nullptr;
     const bool use_hilo = eff_hilo();
@@ -708,7 +709,7 @@ struct Prefiller::Impl {
     std::sort(need.begin(), need.end());
     need.erase(std::unique(need.begin(), need.end()), need.end());
     std::string missing;
-    Selection sel = I.cfg.sel;
+    Selection sel = effective_selection_for_kv(I.cfg);
     for (auto& f : sel.opt_in) {
       if (f == "pf-hi") f = "pf_hi";
       else if (f == "pf-far") f = "pf_far";

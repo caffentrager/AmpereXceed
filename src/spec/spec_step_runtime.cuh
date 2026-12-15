@@ -4326,17 +4326,16 @@
       VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
           const int64_t base = static_cast<int64_t>(ql) * p.n_pages_total +
                                static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
-          io(static_cast<uint8_t*>(p.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-          io(static_cast<uint8_t*>(p.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-          if (p.kv_mode == KvMode::Int8) {
-            io(p.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-            io(p.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+          const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, static_cast<uint64_t>(base) * pe, pe);
+          io(static_cast<uint8_t*>(p.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+          io(static_cast<uint8_t*>(p.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+          if (sl.scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+            io(reinterpret_cast<uint8_t*>(p.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
           }
           io(p.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
         }
@@ -4368,10 +4367,8 @@
       if (!nq || n <= 0) return 0;
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      size_t per_pg = pe * kb + pe * vb + pp * sizeof(float);
-      if (p.kv_mode == KvMode::Int8) per_pg += 2 * (pe / kern::kKvQ8Group) * sizeof(__half);
+      const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, 0, pe);
+      const size_t per_pg = static_cast<size_t>(sl.k_bytes + sl.v_bytes + 2ULL * sl.scale_bytes) + pp * sizeof(float);
       const size_t npg = static_cast<size_t>((n + D.page - 1) / D.page);
       return static_cast<size_t>(nq) * npg * per_pg;
     };
@@ -4397,15 +4394,14 @@
       const Dims& md = m_tp_active ? D : D_full;
       const size_t pe = static_cast<size_t>(D.page) * md.kv_heads * md.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
       for (int pg = 0; pg < (n_mtp + D.page - 1) / D.page; ++pg) {
         const int64_t base = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(pg)])));
-        io(static_cast<uint8_t*>(mp.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-        io(static_cast<uint8_t*>(mp.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-        if (mp.kv_mode == KvMode::Int8) {
-          io(mp.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-          io(mp.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+        const KvSliceBytes sl = kv_slice_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe, pe);
+        io(static_cast<uint8_t*>(mp.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        io(static_cast<uint8_t*>(mp.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+          io(reinterpret_cast<uint8_t*>(mp.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
         }
         io(mp.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
       }
@@ -4561,18 +4557,17 @@
     std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
     VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
         const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-        append(out, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb);
-        append(out, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb);
-        if (p.kv_mode == KvMode::Int8) {
-          append(out, p.k_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
-          append(out, p.v_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
+        const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, idx, row);
+        append(out, static_cast<const uint8_t*>(p.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        append(out, static_cast<const uint8_t*>(p.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+          append(out, reinterpret_cast<const uint8_t*>(p.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
         }
         if (t % D.ix_ratio == D.ix_ratio - 1)
           append(out, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + (t / D.ix_ratio) % per_page) * D.ix_dim,
@@ -4611,9 +4606,10 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int vc = target_valid_vocab > 0 ? target_valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
-  const int ep_world = (E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1;
-  dflash2::ModelFootprintHint model_hint{};
-  if (E) {
+  const int ep_world = (sc.dflash2_ep_world > 1) ? sc.dflash2_ep_world
+                                                : ((E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1);
+  dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
+  if (model_hint.total_model_vram_bytes == 0 && E) {
     const uint64_t world_div = static_cast<uint64_t>(ep_world);
     const double layer_frac = (E->n_model_layers > 0 && E->le > E->lb)
                                   ? std::clamp(static_cast<double>(E->le - E->lb) / static_cast<double>(E->n_model_layers),
@@ -4625,7 +4621,8 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
         static_cast<uint64_t>(static_cast<double>(E->mb.bytes.routed_expert) * layer_frac) / world_div;
     model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
   }
-  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers, model_hint, ep_world);
+  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
+                                         model_hint, ep_world, sc.dflash2_plan, sc.dflash2_tp_devices);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty()) {
@@ -4935,6 +4932,34 @@ struct PipelineCaller {
     result->impl_ = pc.stages.back().spec_stage->state;
     if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
         cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+      // Populate terminal TP+EP world, device set, and per-rank model footprint BEFORE MultiEngine attaches `E`
+      // so 2x/4x TP+EP ranks (e.g. 2x CMP 170HX) never fall back to unsharded ep_world=1 sizing.
+      const auto& term_grp = groups.back();
+      const int term_ep_world = term_grp.is_tp_ep() ? static_cast<int>(term_grp.world()) : 1;
+      auto& term_sc = result->impl_->sc;
+      term_sc.dflash2_ep_world = std::max(1, term_ep_world);
+      term_sc.dflash2_tp_devices.clear();
+      if (term_grp.is_tp_ep()) {
+        for (size_t si = term_grp.stage_begin; si < term_grp.stage_end && si < pc.stages.size(); ++si) {
+          term_sc.dflash2_tp_devices.push_back(pc.stages[si].device);
+        }
+      } else {
+        term_sc.dflash2_tp_devices.push_back(pc.stages.back().device);
+      }
+      if (term_sc.dflash2_model_hint.total_model_vram_bytes == 0) {
+        const uint64_t wdiv = static_cast<uint64_t>(term_sc.dflash2_ep_world);
+        const auto& last_stg = pc.stages.back();
+        const int n_total_l = std::max(1, mb.hp.n_layer);
+        const int lb_i = std::max(0, last_stg.layer_begin);
+        const int le_i = (last_stg.layer_end > lb_i && last_stg.layer_end <= n_total_l) ? last_stg.layer_end : n_total_l;
+        const double lfrac = std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+        term_sc.dflash2_model_hint.dense_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.routed_expert_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.total_model_vram_bytes =
+            term_sc.dflash2_model_hint.dense_bytes + term_sc.dflash2_model_hint.routed_expert_bytes;
+      }
       result->impl_->dflash2_alloc_tap();
       result->impl_->dflash2_init_session(mf, cfg.max_context);
     }

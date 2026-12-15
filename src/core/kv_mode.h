@@ -58,6 +58,28 @@ VX_KV_HD inline constexpr uint64_t kv_scale_span_bytes(KvMode m, uint64_t elems)
   return 0ULL;
 }
 
+// Unified byte offsets and lengths for a KV slice [elem_off, elem_off + elems).
+// Sub-byte safe for KvMode::Q4 (0.5 B/elem codes + 1 B/16-elem E4M3 scales) and exact for all modes.
+struct KvSliceBytes {
+  uint64_t k_off = 0;
+  uint64_t k_bytes = 0;
+  uint64_t v_off = 0;
+  uint64_t v_bytes = 0;
+  uint64_t scale_off = 0;
+  uint64_t scale_bytes = 0;
+};
+
+VX_KV_HD inline constexpr KvSliceBytes kv_slice_bytes(KvMode m, uint64_t elem_off, uint64_t elems) {
+  return KvSliceBytes{
+      kv_k_span_bytes(m, elem_off),
+      kv_k_span_bytes(m, elems),
+      kv_v_span_bytes(m, elem_off),
+      kv_v_span_bytes(m, elems),
+      kv_scale_span_bytes(m, elem_off),
+      kv_scale_span_bytes(m, elems),
+  };
+}
+
 VX_KV_HD inline constexpr int kv_k_bytes(KvMode m) {
   return (m == KvMode::F32 || m == KvMode::K32V16) ? 4 : (m == KvMode::Int8 ? 1 : (m == KvMode::Q4 ? 0 : 2));
 }

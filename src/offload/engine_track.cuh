@@ -954,12 +954,12 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);
   if ((s.vram_reserve_gb > 0 || s.dflash2_reserve_bytes > 0) && s.vram_reserve_extra_mb > 0)
     note += std::format("+ {:.0f} MB kept free for what is allocated after placement (s3:reserve_extra_mb). ", s.vram_reserve_extra_mb);
+  const char* env_ag_opt = std::getenv("VX_S3_AUTO_GROW");
+  const bool auto_grow_env_on = (!env_ag_opt || !*env_ag_opt || std::atoi(env_ag_opt) != 0);
   if (o.count("grow")) {
     s.grow_margin_mb = s3_parse_d(get("grow", "-1"));
   } else {
-    const char* env_ag = std::getenv("VX_S3_AUTO_GROW");
-    const bool auto_grow_on = (!env_ag || !*env_ag || std::atoi(env_ag) != 0);
-    s.grow_margin_mb = (auto_grow_on && !s.reproducible && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify) ? 64.0 : -1.0;
+    s.grow_margin_mb = (auto_grow_env_on && !s.reproducible && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify) ? 64.0 : -1.0;
   }
   if (!std::isfinite(s.grow_margin_mb) || (s.grow_margin_mb != -1 && (s.grow_margin_mb < 0 || s.grow_margin_mb > 4096)))
     fail("VX_S3 grow={}: -1 (off) or 0 .. 4096 (MB kept free beside the deferred reserve once graphs are captured)", s.grow_margin_mb);
@@ -2041,9 +2041,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (!o.count("a6")) s.cfg.a6 = 63;
     if (!o.count("band_order")) s.cfg.a6 |= 64;
     if (!will_tier) {
+      const char* env_ag_ap = std::getenv("VX_S3_AUTO_GROW");
+      const bool auto_grow_ap_on = (!env_ag_ap || !*env_ag_ap || std::atoi(env_ag_ap) != 0);
       const char* env_grow_multi = std::getenv("VX_AUTO_GROW_MULTI");
       const bool auto_grow_multi = !env_grow_multi || !*env_grow_multi || std::atoi(env_grow_multi) != 0;
-      if (s.cfg.uma_zerocopy) {
+      if (s.cfg.uma_zerocopy || !auto_grow_ap_on) {
         if (!o.count("grow")) s.cfg.grow_margin_mb = -1.0;
       } else {
         if (!o.count("grow")) s.cfg.grow_margin_mb = !single_stage ? (auto_grow_multi ? 192.0 : 128.0) : ((total_vram <= (18ULL << 30)) ? 64.0 : 32.0);

@@ -53,6 +53,7 @@ extern char** environ;
 #include "platform/ram_probe.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
 #include "probe/probe.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -1337,13 +1338,16 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
 plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& a, const BackendInfo* bi) {
   plan::Inputs in;
   const std::string mode_str = a.get("mode", bi && !bi->mode.empty() ? bi->mode : "default");
-  const KvMode km = resolve_cli_kv_mode(a, mode_str);
+  const KvMode km = (bi && bi->kv_mode.has_value()) ? *bi->kv_mode : resolve_cli_kv_mode(a, mode_str);
   if (m.mb) {
     in = plan::inputs_from_model(*m.mb, km);
     plan::StateConfig kc;
     kc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
+    if (bi && bi->dense_rq_savings_bytes > 0) {
+      in.dense = (in.dense > bi->dense_rq_savings_bytes) ? (in.dense - bi->dense_rq_savings_bytes) : 0ULL;
+    }
   }
   in.ctx = a.geti("ctx", bi ? bi->max_context : 32768);
   in.requests = std::max(1, bi ? bi->max_slots : 1);
@@ -1471,14 +1475,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   ni.mtp_path = a.get("drafter", backend->info().drafter_path);
   ni.mode = backend->info().mode;
   if (m.mb) {
-    const KvMode km = resolve_cli_kv_mode(a, ni.mode);
+    const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
     plan::StateConfig sc;
     sc.ctx = ni.plan_in.ctx;
     sc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
     uint64_t vram = 0;
     for (const auto& c : ni.plan_in.cards) vram += c.vram;
-    if (vram > m.mb->bytes.dense) ni.max_requests = sb.max_requests((vram - m.mb->bytes.dense) / 2);  // half of the VRAM remaining after dense weights
+    const uint64_t eff_dense = ni.plan_in.dense;
+    if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);  // half of the VRAM remaining after dense weights
   }
   const Notice n = startup_notice(ni);
   std::printf("%s", n.text.c_str());
@@ -2041,9 +2046,9 @@ int cmd_ctl(const Args& a) {
 
 // ---- vx plan / vx probe -------------------------------------------------------------------------------------------------
 int cmd_plan(const Args& a, const GpuHooks* gpu) {
-  (void)parse_selection(a);
+  const kern::Selection sel = parse_selection(a);
   ModelCtx m;
-  if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]");
+  if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|i8|q4] [--remeasure]");
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
   m.mb.emplace(model::bind_qwen4exp(*m.mf));
   bool cached = false;
@@ -2055,21 +2060,55 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   uint64_t eff_vram = 0;
   uint64_t tier_vram = 0;
   int n_plan_cards = 0;
+  int min_cc_major = 8, min_cc_minor = 0;
+  bool have_cc = false;
+  std::vector<plan::Card> plan_cards;
   for (const auto& g : pr.gpus) {
     if (g.error.empty()) {
-      eff_vram += effective_card_vram_for_plan(g, g.index);
+      const uint64_t ev = effective_card_vram_for_plan(g, g.index);
+      eff_vram += ev;
       tier_vram += tier_card_vram_for_plan(g, g.index);
+      plan_cards.push_back({ev, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+      if (g.cc_major > 0 && (!have_cc || g.cc_major < min_cc_major || (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor))) {
+        min_cc_major = g.cc_major;
+        min_cc_minor = g.cc_minor;
+        have_cc = true;
+      }
       ++n_plan_cards;
     }
   }
   int dflt_slots = tier_vram > 0 ? plan::recommended_serve_slots(tier_vram) : 8;
   int dflt_ctx = tier_vram > 0 ? plan::recommended_serve_context(tier_vram) : 8192;
   bi.mode = a.get("mode", "default");
-  const KvMode km = resolve_cli_kv_mode(a, bi.mode);
+  std::optional<KvMode> explicit_kv;
+  if (a.has("kv")) {
+    const std::string kv_str = a.get("kv");
+    if (!kv_str.empty() && kv_str != "auto") {
+      explicit_kv = parse_kv_mode(kv_str);
+      if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
+    }
+  }
+  KvMode km = resolve_cli_kv_mode(a, bi.mode);
+  const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
+  const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
+  const auto mvp = plan::evaluate_model_vram_plan(*m.mf, *m.mb, plan_cards, req_slots_hint, req_ctx_hint, sel,
+                                                  explicit_kv, cli_prefill_allowed(a), min_cc_major, min_cc_minor);
+  if (mvp.active && mvp.plan.max_rung_applied > 0) {
+    if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
+    bi.dense_rq_savings_bytes = mvp.dense_rq_savings;
+    ni.backend_notes += "[VRAM-PLAN] " + mvp.plan.summary + "\n";
+  }
+  bi.kv_mode = km;
   if (km == KvMode::F16) bi.lossy.push_back("kv-fp16");
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
   else if (km == KvMode::Int8) bi.lossy.push_back("kv-int8");
   else if (km == KvMode::Q4) bi.lossy.push_back("kv-q4");
+  if (mvp.active && mvp.plan.dense_rq != plan::DenseRqAuto::None && !mvp.dense_rq_explicit) {
+    bi.lossy.push_back(std::string("dense_rq:") + plan::dense_rq_env_str(mvp.plan.dense_rq));
+  }
+  if (mvp.active && mvp.plan.head_rq != plan::DenseRqAuto::None && !mvp.head_rq_explicit) {
+    bi.lossy.push_back(std::string("head_rq:") + plan::dense_rq_env_str(mvp.plan.head_rq));
+  }
   {
     float notice_rr = 0.f, notice_rp = -1.f;
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
@@ -2093,9 +2132,11 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
     const bool no_prefill = a.get("no-prefill", "0") != "0";
-    const uint64_t s4_min_b = no_prefill ? 0ULL : 1'570'000'000ULL;
+    const uint64_t s4_min_b = no_prefill ? 0ULL : ((mvp.active && mvp.plan.pf_1buf) ? 1'100'000'000ULL : 1'570'000'000ULL);
     const uint64_t rt_fixed_b = plan::is_small_vram_card(tier_vram > 0 ? tier_vram : eff_vram) ? 500'000'000ULL : 1'100'000'000ULL;
-    const auto fit = plan::resolve_kv_budget(eff_vram, m.mb->bytes.dense, s4_min_b, rt_fixed_b, 0ULL,
+    const uint64_t eff_dense_pre =
+        m.mb->bytes.dense > bi.dense_rq_savings_bytes ? (m.mb->bytes.dense - bi.dense_rq_savings_bytes) : 0ULL;
+    const auto fit = plan::resolve_kv_budget(eff_vram, eff_dense_pre, s4_min_b, rt_fixed_b, 0ULL,
                                              sb_pre.kv_per_token, state_slot_b, dflt_slots, dflt_ctx,
                                              false, false, no_prefill);
     dflt_slots = fit.slots;
@@ -2113,7 +2154,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;
-  if (vram > m.mb->bytes.dense) ni.max_requests = sb.max_requests((vram - m.mb->bytes.dense) / 2);
+  if (vram > ni.plan_in.dense) ni.max_requests = sb.max_requests((vram - ni.plan_in.dense) / 2);
   const Notice n = startup_notice(ni);
   std::printf("%s  probe     %s (%.2f s, fingerprint %s)\n", n.text.c_str(), cached ? "from cache" : "measured", pr.seconds, pr.fingerprint.c_str());
   return n.refuse ? 2 : 0;

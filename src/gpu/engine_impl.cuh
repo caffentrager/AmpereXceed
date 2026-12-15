@@ -538,14 +538,16 @@ struct Engine::Impl {
       return match && (nc % 32 == 0);
     };
     const bool rq_allowed = (cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance);
+    const bool dense_rq_allowed = rq_allowed && !cfg.sel.has_disable("dense_rq");
+    const bool head_rq_allowed = rq_allowed && !cfg.sel.has_disable("head_rq");
     const char* env_dense_rq = std::getenv("VX_DENSE_RQ");
     const char* env_head_rq = std::getenv("VX_HEAD_RQ");
     const char* eff_dense_rq = (env_dense_rq && *env_dense_rq) ? env_dense_rq
                                                                : (cfg.auto_dense_rq.empty() ? nullptr : cfg.auto_dense_rq.c_str());
     const char* eff_head_rq = (env_head_rq && *env_head_rq) ? env_head_rq
                                                             : (cfg.auto_head_rq.empty() ? nullptr : cfg.auto_head_rq.c_str());
-    const uint32_t dense_rq_fmt = rq_allowed ? dense::parse_requant_fmt(eff_dense_rq) : 0u;
-    const uint32_t head_rq_fmt = rq_allowed ? dense::parse_requant_fmt(eff_head_rq) : 0u;
+    const uint32_t dense_rq_fmt = dense_rq_allowed ? dense::parse_requant_fmt(eff_dense_rq) : 0u;
+    const uint32_t head_rq_fmt = head_rq_allowed ? dense::parse_requant_fmt(eff_head_rq) : 0u;
     auto requant_dst = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> uint32_t {
       if (t->type != T_Q8_0 || to_q8s(t, sh, w)) return 0u;
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
@@ -1289,14 +1291,17 @@ struct Engine::Impl {
       if (!cfg.sel.has_opt_in("kv_k32"))
         cfg.sel.opt_in.emplace_back("kv_k32");
     }
-    if (P.kv_mode == KvMode::Int8) {
-      const bool has_i8_opt = cfg.sel.has_opt_in("kv_int8") && !cfg.sel.has_disable("kv_int8");
-      if (cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance || !has_i8_opt)
-        fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
-    } else if (P.kv_mode == KvMode::Q4) {
-      const bool has_q4_opt = cfg.sel.has_opt_in("kv_q4") && !cfg.sel.has_disable("kv_q4");
-      if (cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance || !has_q4_opt)
-        fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
+    {
+      const Selection kv_sel_chk = effective_selection_for_kv(cfg);
+      if (P.kv_mode == KvMode::Int8) {
+        const bool has_i8_opt = kv_sel_chk.has_opt_in("kv_int8") && !kv_sel_chk.has_disable("kv_int8");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_i8_opt)
+          fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+      } else if (P.kv_mode == KvMode::Q4) {
+        const bool has_q4_opt = kv_sel_chk.has_opt_in("kv_q4") && !kv_sel_chk.has_disable("kv_q4");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_q4_opt)
+          fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
+      }
     }
     resolve_max_context(mb, cfg, cfg.card.vram);
     D.max_pages = (cfg.max_context + D.page - 1) / D.page;
@@ -1339,7 +1344,7 @@ struct Engine::Impl {
     // Bit-class validation over the buckets the registry is asked for (above kGemvRows a window asks for the 8-row chunk's entries)
     if (const std::string v = reg.validate(cfg.card, cfg.sel, std::min(rows_cap, kGemvRows)); !v.empty()) fail("gpu: registry: {}", v);
     {
-      Selection kv_sel = cfg.sel;
+      Selection kv_sel = effective_selection_for_kv(cfg);
       if (kv_sel.mode == Mode::Exact) kv_sel.verify = false;
       if (!reg.find("kv", kv_fmt, 1, cfg.card, kv_sel)) {
         const bool cross_arch_exact = cfg.sel.mode == Mode::Exact && !kern::CardMatch{}.matches_exact(cfg.card);
@@ -2995,7 +3000,10 @@ struct Engine::Impl {
   static int sel_rows(int R) { return R > kGemvRows ? kGemvRows : R; }
   const Entry* need(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (!e) {
       const Entry* any = reg.find(op, fmt, R, cfg.card, Selection{Mode::Default, {}, true, {}});
       fail("gpu: no registry entry for {} {} R={} on {} in this mode{}", op, format_name(fmt), R,
@@ -3009,7 +3017,10 @@ struct Engine::Impl {
   }
   const Entry* pick(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (e) {
       used[{op, e->impl, fmt}][R0] = e->grade(R);
       if (e->kcheck_compat && e->grade(R) == Precision::Unverified) compat_used.emplace(op, fmt);
@@ -3020,8 +3031,11 @@ struct Engine::Impl {
   // used only when the mode allows it in every R bucket of the graphs - otherwise a row's bits would depend on the
   // bucket (e.g. offering hc_down_norm / hc_up_mix for R 1-2 only would break N=1 vs N>=3 invariance).
   const Entry* pick_all(const char* op, uint32_t fmt, int R) const {
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
     for (int b : buckets)
-      if (!reg.find(op, fmt, sel_rows(b), cfg.card, cfg.sel)) return nullptr;
+      if (!reg.find(op, fmt, sel_rows(b), cfg.card, eff_sel)) return nullptr;
     return pick(op, fmt, R);
   }
   void ck() { VX_CK(cudaGetLastError()); }

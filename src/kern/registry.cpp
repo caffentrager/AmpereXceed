@@ -21,6 +21,8 @@ std::string canonical_feature_name(std::string_view raw) {
   if (raw == "kv-k32") return "kv_k32";
   if (raw == "kv-fp16") return "kv_fp16";
   if (raw == "kv-v32") return "kv_v32";
+  if (raw == "dense-rq") return "dense_rq";
+  if (raw == "head-rq") return "head_rq";
   if (raw == "hc-q8") return "hc_q8";
   if (raw == "hc3-int8" || raw == "hc3_int8" || raw == "hc3_expert") return "hc3";
   if (raw == "spec_relax") return "relax";
@@ -1130,6 +1132,9 @@ const ValidationCatalog& validation_catalog() {
       c.op_impls.emplace(e.op, e.impl);
       c.op_impl_fmts.emplace(e.op, e.impl, fmt_name(e.format));
     }
+    // Load-time weight requantization features controlled by VramBudgetPlan / VX_DENSE_RQ / VX_HEAD_RQ.
+    c.features.insert("dense_rq");
+    c.features.insert("head_rq");
     for (auto it = c.features.begin(); it != c.features.end(); ++it) {
       if (it != c.features.begin()) c.features_csv += ", ";
       c.features_csv += *it;

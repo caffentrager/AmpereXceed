@@ -67,6 +67,16 @@ struct ModelFootprintHint {
   uint64_t non_draft_overhead_bytes = 0; // KV + recurrent state + prefill WS + runtime (0 = default estimate)
 };
 
+// Resolved drafter memory policy propagated from VramBudgetPlan -> reserve / ExtraKvCurve -> DFlash2Engine::init
+// so planner, S3 reservation, and actual CUDA loader never drift. Explicit non-"auto" env vars still override.
+struct DraftPlanOverride {
+  bool active = false;
+  bool host_emb = false;
+  bool host_cb = false;
+  int q4_mode = 0;
+  bool prefer_128k = true;
+};
+
 // Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
 // When `sliding_window > 0`, caps physical KV storage to the smallest power-of-2 >= sliding_window + 512
 // (e.g. 4096 for window=2048, giving 2048 tokens of rollback cushion while saving 63-315 MB/slot at 16K-64K).
@@ -190,19 +200,22 @@ inline bool auto_prefer_128k_vocab(uint64_t draft_vram_bytes, const ModelFootpri
 }
 
 // Runtime Q4 mode (`VX_DFLASH2_Q4`): explicit integer always overrides; when unset or "auto",
-// auto-selects Q4=2 on Volta+ when the loaded model + overhead leaves tight VRAM headroom (unless Q8 is disabled).
+// honors an active DraftPlanOverride if supplied, else auto-selects Q4=2 on Volta+ when VRAM is squeezed.
 inline int env_q4_mode(int cc_major = 8, uint64_t draft_vram_bytes = 0, bool allow_auto_q4 = true,
-                       const ModelFootprintHint& hint = {}) {
+                       const ModelFootprintHint& hint = {}, const DraftPlanOverride& plan_ov = {}) {
   int q4_mode = 0;
-  const bool auto_q4 = allow_auto_q4 && auto_compact_draft_weights(draft_vram_bytes, hint);
+  const int auto_q4_val = allow_auto_q4
+                              ? (plan_ov.active ? plan_ov.q4_mode
+                                                : (auto_compact_draft_weights(draft_vram_bytes, hint) ? 2 : 0))
+                              : 0;
   if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) {
     if (iequals_ascii(q4, "auto")) {
-      q4_mode = auto_q4 ? 2 : 0;
+      q4_mode = auto_q4_val;
     } else {
       q4_mode = std::atoi(q4);
     }
-  } else if (auto_q4) {
-    q4_mode = 2;
+  } else {
+    q4_mode = auto_q4_val;
   }
   return resolve_q4_mode(q4_mode, cc_major);
 }
@@ -210,11 +223,11 @@ inline int env_q4_mode(int cc_major = 8, uint64_t draft_vram_bytes = 0, bool all
 // Zero-copy pinned-host input embedding table (`VX_DFLASH2_HOST_EMB`):
 // Each draft round reads only 2-3 rows (~4-6 KB) from token_embd; keeping the 540-675 MB table in mapped
 // pinned RAM frees VRAM whenever the loaded model exceeds available VRAM, while surplus GPUs keep it in HBM.
-inline bool env_host_emb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {}) {
+inline bool env_host_emb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {},
+                         const DraftPlanOverride& plan_ov = {}) {
+  const bool auto_val = plan_ov.active ? plan_ov.host_emb : auto_offload_draft_tables(draft_vram_bytes, hint);
   if (const char* he = std::getenv("VX_DFLASH2_HOST_EMB"); he && *he) {
-    if (iequals_ascii(he, "auto")) {
-      return auto_offload_draft_tables(draft_vram_bytes, hint);
-    }
+    if (iequals_ascii(he, "auto")) return auto_val;
     if (iequals_ascii(he, "0") || iequals_ascii(he, "off") || iequals_ascii(he, "false") || iequals_ascii(he, "no")) {
       return false;
     }
@@ -223,17 +236,17 @@ inline bool env_host_emb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint
     }
     return std::atoi(he) != 0;
   }
-  return auto_offload_draft_tables(draft_vram_bytes, hint);
+  return auto_val;
 }
 
 // Zero-copy pinned-host candidate selector codebooks (`VX_DFLASH2_HOST_CB`):
 // pred_cb + succ_cb (254 MB) read at most ~131 KB per B=16 round; keeping them in mapped pinned RAM
 // frees 254 MB bit-identically whenever the loaded model exceeds available VRAM, while surplus GPUs keep them in HBM.
-inline bool env_host_cb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {}) {
+inline bool env_host_cb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {},
+                        const DraftPlanOverride& plan_ov = {}) {
+  const bool auto_val = plan_ov.active ? plan_ov.host_cb : auto_offload_draft_tables(draft_vram_bytes, hint);
   if (const char* hc = std::getenv("VX_DFLASH2_HOST_CB"); hc && *hc) {
-    if (iequals_ascii(hc, "auto")) {
-      return auto_offload_draft_tables(draft_vram_bytes, hint);
-    }
+    if (iequals_ascii(hc, "auto")) return auto_val;
     if (iequals_ascii(hc, "0") || iequals_ascii(hc, "off") || iequals_ascii(hc, "false") || iequals_ascii(hc, "no")) {
       return false;
     }
@@ -242,7 +255,7 @@ inline bool env_host_cb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint&
     }
     return std::atoi(hc) != 0;
   }
-  return auto_offload_draft_tables(draft_vram_bytes, hint);
+  return auto_val;
 }
 
 struct EngineVramParams {
@@ -667,7 +680,8 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
                                                     uint64_t emb_rows = 0,
                                                     uint64_t out_rows = 0,
                                                     uint64_t exec_vram_bytes = 0,
-                                                    const ModelFootprintHint& hint = {}) {
+                                                    const ModelFootprintHint& hint = {},
+                                                    const DraftPlanOverride& plan_ov = {}) {
   EngineVramParams p;
   p.max_req_slots = max_req_slots;
   p.max_ctx = max_ctx;
@@ -675,16 +689,16 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) p.use_q8 = (std::atoi(q8) != 0);
   p.cc_major = cc_major > 0 ? cc_major : 8;
   const uint64_t eff_exec_vram = (exec_vram_bytes > 0) ? exec_vram_bytes : draft_vram_bytes;
-  p.q4_mode = env_q4_mode(p.cc_major, eff_exec_vram, p.use_q8, hint);
-  p.host_emb = env_host_emb(eff_exec_vram, hint);
-  p.host_cb = env_host_cb(eff_exec_vram, hint);
+  p.q4_mode = env_q4_mode(p.cc_major, eff_exec_vram, p.use_q8, hint, plan_ov);
+  p.host_emb = env_host_emb(eff_exec_vram, hint, plan_ov);
+  p.host_cb = env_host_cb(eff_exec_vram, hint, plan_ov);
   p.emb_ggml_type = emb_ggml_type;
   p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
   p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
   p.emb_rows = emb_rows;
   p.out_rows = out_rows;
   const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
-  const bool prefer_128k = auto_prefer_128k_vocab(draft_vram_bytes, hint);
+  const bool prefer_128k = plan_ov.active ? plan_ov.prefer_128k : auto_prefer_128k_vocab(draft_vram_bytes, hint);
   p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
   return p;

@@ -4511,6 +4511,8 @@ class DFlash2Engine {
   __half* d_succ_cb = nullptr;
   __half* h_pred_cb = nullptr;
   __half* h_succ_cb = nullptr;
+  bool pred_cb_host_mapped = false;
+  bool succ_cb_host_mapped = false;
   bool cb_is_host_mapped = false;
 
   uint8_t* d_emb_raw = nullptr;
@@ -4635,18 +4637,23 @@ class DFlash2Engine {
     }
     sel_hproj.free();
     auto fdev = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    if (cb_is_host_mapped) {
+    if (pred_cb_host_mapped) {
       if (h_pred_cb) { cudaFreeHost(h_pred_cb); h_pred_cb = nullptr; }
-      if (h_succ_cb) { cudaFreeHost(h_succ_cb); h_succ_cb = nullptr; }
       d_pred_cb = nullptr;
-      d_succ_cb = nullptr;
-      cb_is_host_mapped = false;
+      pred_cb_host_mapped = false;
     } else {
       fdev(d_pred_cb);
-      fdev(d_succ_cb);
       h_pred_cb = nullptr;
+    }
+    if (succ_cb_host_mapped) {
+      if (h_succ_cb) { cudaFreeHost(h_succ_cb); h_succ_cb = nullptr; }
+      d_succ_cb = nullptr;
+      succ_cb_host_mapped = false;
+    } else {
+      fdev(d_succ_cb);
       h_succ_cb = nullptr;
     }
+    cb_is_host_mapped = false;
     if (emb_is_host_mapped) {
       if (h_emb_raw) { cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
       d_emb_raw = nullptr;
@@ -4903,7 +4910,8 @@ class DFlash2Engine {
             int max_kv_slots = 1, int target_valid_vocab = 0,
             const std::filesystem::path& auto_vocab_gguf_dir = {},
             bool auto_vocab_enable = false, bool auto_vocab_prefer_128k = true,
-            const vx::spec::dflash2::ModelFootprintHint& model_hint = {}) {
+            const vx::spec::dflash2::ModelFootprintHint& model_hint = {},
+            const vx::spec::dflash2::DraftPlanOverride& plan_ov = {}) {
     try {
     dev = device_id;
     max_ctx = max_context;
@@ -4976,9 +4984,9 @@ class DFlash2Engine {
     const uint64_t eff_vram_b = vx::spec::dflash2::effective_draft_vram_bytes(dev, phys_vram_b);
     use_zfull = false;
     if (const char* zf = std::getenv("VX_DFLASH2_ZFULL"); zf && *zf) use_zfull = (std::atoi(zf) != 0);
-    quant_q4_mode = vx::spec::dflash2::env_q4_mode(cc_major, eff_vram_b, quant_q8, model_hint);
-    const bool want_host_emb = vx::spec::dflash2::env_host_emb(eff_vram_b, model_hint);
-    const bool want_host_cb = vx::spec::dflash2::env_host_cb(eff_vram_b, model_hint);
+    quant_q4_mode = vx::spec::dflash2::env_q4_mode(cc_major, eff_vram_b, quant_q8, model_hint, plan_ov);
+    const bool want_host_emb = vx::spec::dflash2::env_host_emb(eff_vram_b, model_hint, plan_ov);
+    const bool want_host_cb = vx::spec::dflash2::env_host_cb(eff_vram_b, model_hint, plan_ov);
     max_ctx_batch = (want_host_emb || want_host_cb) ? 128 : 512;
     const bool q4_head = (quant_q4_mode == 1 || quant_q4_mode == 2 || quant_q4_mode == 3);
     const bool q4_mlp  = (quant_q4_mode == 2 || quant_q4_mode == 3 || quant_q4_mode == 4 || quant_q4_mode == 5);
@@ -5058,12 +5066,16 @@ class DFlash2Engine {
     if (want_host_cb) {
       d_pred_cb = load_bf16_as_f16_mapped_or_throw(
           sf, "candidate_selector.predecessor_codebook", static_cast<size_t>(kVocab) * kSelRank, h_pred_cb);
+      pred_cb_host_mapped = true;
       d_succ_cb = load_bf16_as_f16_mapped_or_throw(
           sf, "candidate_selector.successor_codebook", static_cast<size_t>(kVocab) * kSelRank, h_succ_cb);
+      succ_cb_host_mapped = true;
       cb_is_host_mapped = true;
     } else {
       d_pred_cb = load_bf16_as_f16(sf, "candidate_selector.predecessor_codebook", static_cast<size_t>(kVocab) * kSelRank);
+      pred_cb_host_mapped = false;
       d_succ_cb = load_bf16_as_f16(sf, "candidate_selector.successor_codebook", static_cast<size_t>(kVocab) * kSelRank);
+      succ_cb_host_mapped = false;
       cb_is_host_mapped = false;
     }
 

@@ -107,6 +107,7 @@ struct Config {
   // (independent of S4 prefill workspace reserve; honored by S3 even when S4 or s3:reserve_gb is 0).
   uint64_t dflash2_reserve_bytes = 0;
   // Dynamic VramBudgetPlan auto overrides (0 / empty = auto/default; explicit CLI/env vars always win).
+  bool kv_auto_selected = false;  // true when VramBudgetPlan dynamically selected Int8/Q4 without mutating user opt_in
   int auto_prefill_bufs = 0;
   std::string auto_dense_rq;
   std::string auto_head_rq;
@@ -114,6 +115,20 @@ struct Config {
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {
   return sel.has_disable(name);
+}
+
+// Effective Selection used for KV kernel/registry checks without mutating user's cfg.sel.opt_in.
+inline kern::Selection effective_selection_for_kv(const Config& cfg) {
+  kern::Selection s = cfg.sel;
+  if (cfg.kv_auto_selected && cfg.kv_mode.has_value() &&
+      s.mode == kern::Mode::Default && !s.require_batch_invariance && !s.verify) {
+    if (*cfg.kv_mode == KvMode::Int8 && !s.has_disable("kv_int8") && !s.has_opt_in("kv_int8")) {
+      s.opt_in.push_back("kv_int8");
+    } else if (*cfg.kv_mode == KvMode::Q4 && !s.has_disable("kv_q4") && !s.has_opt_in("kv_q4")) {
+      s.opt_in.push_back("kv_q4");
+    }
+  }
+  return s;
 }
 
 inline KvMode validate_kv_mode(const kern::Selection& sel, KvMode km) {
@@ -166,7 +181,7 @@ inline KvMode resolve_kv_mode(const kern::Selection& sel, std::optional<KvMode> 
 }
 
 inline KvMode resolve_kv_mode(const Config& cfg) {
-  return resolve_kv_mode(cfg.sel, cfg.kv_mode);
+  return resolve_kv_mode(effective_selection_for_kv(cfg), cfg.kv_mode);
 }
 
 inline uint64_t sim_vram_bytes_for_device(int stage_or_dev_idx, uint64_t phys_vram_b) {

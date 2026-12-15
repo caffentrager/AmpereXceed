@@ -240,7 +240,13 @@ namespace vx::offload {
           const uint64_t avail_for_exp = (fb_now > need_margin) ? (fb_now - need_margin) : 0ULL;
           if (avail_for_exp * 2ULL < total_exp_b) {
             const char* env_ms = std::getenv("VX_S3_MAX_STAGE_SLOTS");
-            const int max_st = (env_ms && *env_ms) ? std::atoi(env_ms) : 48;
+            int max_st = 48;
+            if (env_ms && *env_ms) {
+              std::string ms_low(env_ms);
+              for (char& ch : ms_low)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+              if (ms_low != "auto") max_st = std::atoi(env_ms);
+            }
             if (max_st > 0) D.n_stage = std::min(D.n_stage, std::max(1, max_st));
           }
         }

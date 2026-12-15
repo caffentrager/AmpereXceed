@@ -2488,8 +2488,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     const std::string kv_opt = get("kv", "");
     if (!kv_opt.empty() && kv_opt != "auto") {
       pc.base.kv_mode = parse_kv_mode(kv_opt);
+      pc.base.kv_auto_selected = false;
       if (!pc.base.kv_mode.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_opt);
+        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_opt);
       }
     }
   }
@@ -2814,15 +2815,22 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         // Cache all 3 VRAM tiers ({>13.5 GB VRAM emb, 10-12 GiB host emb, <10 GiB 64K+host emb+auto Q4})
         // x cc_q4={cc>=7, cc<7} estimates so each candidate order evaluates exact head vocab, host_emb,
         // and Q4 mode matching dflash2_engine.cuh:init() and dflash2_cuda.cu.
+        const bool d1_is_aux = (da.dev1 >= 0) &&
+            std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev1; });
+        const spec::dflash2::DraftPlanOverride sp_plan_ov =
+            (spec_cfg && spec_cfg->dflash2_plan.active && !d1_is_aux) ? spec_cfg->dflash2_plan
+                                                                      : spec::dflash2::DraftPlanOverride{};
+        const spec::dflash2::ModelFootprintHint sp_model_hint =
+            (spec_cfg && !d1_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
         const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
-            16ULL << 30, {}, out_type, 8, emb_rows, out_rows);
+            16ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         const auto vp1_128k_low = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
-            12ULL << 30, {}, out_type, 8, emb_rows, out_rows);
+            12ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         const auto vp1_64k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
-            8ULL << 30, {}, out_type, 8, emb_rows, out_rows);
+            8ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         auto vp1_128k_noq4 = vp1_128k;
         vp1_128k_noq4.cc_major = 6;
         vp1_128k_noq4.q4_mode = 0;

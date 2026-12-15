@@ -1388,21 +1388,23 @@ struct SpecEngine::Impl {
             }
             const int eff_slots = on_secondary ? 1 : std::max(1, max_req_slots);
             const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
-            dflash2::ModelFootprintHint model_hint{};
-            const uint64_t world_div = static_cast<uint64_t>(std::max(1, cfg.ep_world));
-            const int n_total_l = std::max(1, mb.hp.n_layer);
-            const int lb_i = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
-            const int le_i = (cfg.layer_end > lb_i && cfg.layer_end <= n_total_l) ? cfg.layer_end : n_total_l;
-            const double layer_frac =
-                std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
-            model_hint.dense_bytes =
-                static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * layer_frac) / world_div;
-            model_hint.routed_expert_bytes =
-                static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * layer_frac) / world_div;
-            model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+            dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
+            if (model_hint.total_model_vram_bytes == 0) {
+              const uint64_t world_div = static_cast<uint64_t>(std::max(1, cfg.ep_world));
+              const int n_total_l = std::max(1, mb.hp.n_layer);
+              const int lb_i = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
+              const int le_i = (cfg.layer_end > lb_i && cfg.layer_end <= n_total_l) ? cfg.layer_end : n_total_l;
+              const double layer_frac =
+                  std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+              model_hint.dense_bytes =
+                  static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * layer_frac) / world_div;
+              model_hint.routed_expert_bytes =
+                  static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * layer_frac) / world_div;
+              model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+            }
             const auto vp = dflash2::make_env_engine_vram_params(
                 *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
-                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys, model_hint);
+                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys, model_hint, sc.dflash2_plan);
             cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
           }
         }

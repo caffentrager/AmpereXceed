@@ -74,7 +74,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                         int vocab_size, int max_req_slots, int max_context,
                         int target_body_layers = 0,
                         const ModelFootprintHint& model_hint_override = {},
-                        int target_ep_world = 1);
+                        int target_ep_world = 1,
+                        const DraftPlanOverride& draft_plan = {},
+                        const std::vector<int>& tp_group_devices = {});
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
 bool destroy_session(Session* s);
 void reset_req(Session* s, int req);
