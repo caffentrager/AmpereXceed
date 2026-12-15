@@ -403,96 +403,33 @@ int resolve_gpu_index(const std::string& raw, const std::vector<probe::GpuInfo>&
   return -1;
 }
 
-template <typename ProbeRes>
-int resolve_cli_dev_id(const ProbeRes& inv, const std::string& tok) {
-  if constexpr (requires { resolve_device_id(tok, inv.gpus); }) {
-    return resolve_device_id(tok, inv.gpus);
-  } else if constexpr (requires { resolve_device_id(inv.gpus, tok); }) {
-    return resolve_device_id(inv.gpus, tok);
-  } else if constexpr (requires { resolve_device_id(inv, tok); }) {
-    return resolve_device_id(inv, tok);
-  } else if constexpr (requires { resolve_device_id(tok, inv); }) {
-    return resolve_device_id(tok, inv);
-  } else {
-    const int id = resolve_gpu_index(tok, inv.gpus);
-    if (id < 0) fail("unknown GPU specifier '{}' in --device/--stages", tok);
-    return id;
-  }
-}
-
 std::string strip_stage_layers_suffix(std::string tok) {
-  while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
-  while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
-  const size_t c1 = tok.find(':');
-  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos && tok.find('.', c1 + 1) == std::string::npos) {
-    tok.erase(c1);
-  }
-  return tok;
+  return plan::split_stage_token(tok).dev_tok;
 }
 
 std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu) {
   if (a.has("no-gpu")) return {};
-  auto trim_ws = [](std::string s) {
+  if (!a.has("stages") && !a.has("device")) return {};
+  if (!gpu || !gpu->probe_gpus) return {};
+  const std::string st_s = a.get("stages", "");
+  const std::string dv_s = a.get("device", "");
+  const auto trim_s = [](std::string s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
     return s;
   };
-  std::vector<std::string> toks;
-  if (a.has("stages")) {
-    const std::string st = trim_ws(a.get("stages"));
-    if (st.empty() || st == "auto") return {};
-    size_t p = 0;
-    while (p < st.size()) {
-      size_t q = st.find_first_of(",;", p);
-      if (q == std::string::npos) q = st.size();
-      std::string part = strip_stage_layers_suffix(st.substr(p, q - p));
-      if (!part.empty()) toks.push_back(std::move(part));
-      p = q + 1;
-    }
-  } else if (a.has("device")) {
-    const std::string dv = trim_ws(a.get("device"));
-    if (dv.empty() || dv == "auto") return {};
-    toks.push_back(dv);
-  } else {
-    return {};
-  }
-  if (toks.empty()) return {};
-  auto is_nonneg_int = [](const std::string& s) {
-    if (s.empty()) return false;
-    for (char ch : s)
-      if (ch < '0' || ch > '9') return false;
-    return true;
-  };
-  bool need_inventory = false;
-  for (const auto& t : toks) {
-    if (!is_nonneg_int(t)) {
-      need_inventory = true;
-      break;
-    }
-  }
-  std::optional<probe::Result> inv;
-  if (need_inventory) {
-    if (!gpu || !gpu->probe_gpus) return {};
-    inv.emplace();
-    probe::Options inv_o;
-    inv_o.measure_memory = false;
-    inv_o.measure_links = false;
-    gpu->probe_gpus(*inv, inv_o);
-  }
-  std::vector<int> out;
-  for (const auto& t : toks) {
-    int id = -1;
-    if (is_nonneg_int(t)) {
-      try {
-        id = std::stoi(t);
-      } catch (const std::exception&) {
-        fail("invalid GPU index '{}' in --device/--stages", t);
-      }
-    } else if (inv) {
-      id = resolve_cli_dev_id(*inv, t);
-    }
-    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
-  }
+  const bool stages_active = a.has("stages") && !trim_s(st_s).empty() && trim_s(st_s) != "auto";
+  const bool device_active = !a.has("stages") && a.has("device") && !trim_s(dv_s).empty() && trim_s(dv_s) != "auto";
+  if (!stages_active && !device_active) return {};
+  probe::Result inv;
+  probe::Options inv_o;
+  inv_o.measure_memory = false;
+  inv_o.measure_links = false;
+  gpu->probe_gpus(inv, inv_o);
+  std::vector<int> out = plan::resolve_cli_selected_gpu_indices(
+      a.has("stages") ? std::optional<std::string_view>(st_s) : std::nullopt,
+      a.has("device") ? std::optional<std::string_view>(dv_s) : std::nullopt,
+      inv.gpus);
   std::sort(out.begin(), out.end());
   return out;
 }

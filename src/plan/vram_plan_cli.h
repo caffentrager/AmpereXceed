@@ -108,8 +108,75 @@ inline bool resolve_cli_parallel_is_tp_ep(std::string_view parallel_opt, size_t 
   return (s == "tp_ep" || s == "tpep" || s == "tp+ep");
 }
 
-// Shared --stages / --device GPU selector matching serve/cli.cpp:resolve_cli_probe_devices().
-// Returns selected GPU indices in order (empty when neither --stages nor --device pins specific GPUs).
+struct StageTokenSplit {
+  std::string dev_tok;
+  std::string layer_suffix;  // e.g. ":20" (empty when no :layers suffix is present)
+};
+
+// Split a single --stages token into (device_spec, optional :layers suffix), preserving PCI bus IDs (e.g. 0000:01:00.0).
+inline StageTokenSplit split_stage_token(std::string_view raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+  const std::string tok(raw.substr(b, e - b));
+  const size_t c1 = tok.find(':');
+  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+      tok.find('.', c1 + 1) == std::string::npos) {
+    return {tok.substr(0, c1), tok.substr(c1)};
+  }
+  return {tok, ""};
+}
+
+// Strict single-GPU token resolver shared by vx plan, vx plan --notice, and gpu_backend.
+// Throws if any explicitly requested GPU index/UUID/PCI-bus-ID is unknown or unavailable.
+inline int resolve_gpu_token_strict(std::string_view raw, const std::vector<probe::GpuInfo>& gpus,
+                                    const char* flag = "--device/--stages") {
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+  const std::string tok(raw.substr(b, e - b));
+  if (tok.empty()) fail("{}: empty GPU specifier", flag);
+  bool all_digits = true;
+  for (char ch : tok) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    const int64_t id64 = parse_strict_i64_cli(tok, flag);
+    if (id64 < 0 || id64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      fail("{}: invalid GPU index '{}'", flag, tok);
+    }
+    const int id = static_cast<int>(id64);
+    for (const auto& g : gpus) {
+      if (g.index == id && g.error.empty()) return id;
+    }
+    fail("{}: GPU index {} not found among {} usable CUDA device(s)", flag, id, gpus.size());
+  }
+  auto to_lower = [](std::string s) {
+    for (char& ch : s)
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return s;
+  };
+  const std::string tl = to_lower(tok);
+  for (const auto& g : gpus) {
+    if (!g.error.empty()) continue;
+    if (!g.uuid.empty()) {
+      const std::string ul = to_lower(g.uuid);
+      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return g.index;
+    }
+    if (!g.pci_bus_id.empty()) {
+      const std::string bl = to_lower(g.pci_bus_id);
+      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return g.index;
+    }
+  }
+  fail("{}: unknown or unavailable GPU '{}'", flag, tok);
+}
+
+// Shared --stages / --device GPU selector across vx plan and vx plan --notice.
+// Returns empty vector ONLY when neither --stages nor --device pins specific GPUs (or set to "auto").
+// Rejects any invalid/missing GPU token instead of silently dropping it or falling back to all GPUs.
 inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::string_view> stages_opt,
                                                          std::optional<std::string_view> device_opt,
                                                          const std::vector<probe::GpuInfo>& gpus) {
@@ -119,25 +186,23 @@ inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::stri
     while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t')) --e;
     return std::string(sv.substr(b, e - b));
   };
-  auto strip_layers = [&](std::string tok) -> std::string {
-    tok = trim_ws(tok);
-    const size_t c1 = tok.find(':');
-    if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
-        tok.find('.', c1 + 1) == std::string::npos) {
-      tok.erase(c1);
-    }
-    return tok;
-  };
   std::vector<std::string> toks;
+  const char* flag = "--device";
   if (stages_opt.has_value()) {
+    flag = "--stages";
     const std::string st = trim_ws(*stages_opt);
     if (st.empty() || st == "auto") return {};
     size_t p = 0;
     while (p < st.size()) {
       size_t q = st.find_first_of(",;", p);
       if (q == std::string::npos) q = st.size();
-      std::string part = strip_layers(st.substr(p, q - p));
-      if (!part.empty()) toks.push_back(std::move(part));
+      const StageTokenSplit sp = split_stage_token(std::string_view(st).substr(p, q - p));
+      if (sp.dev_tok.empty()) fail("--stages: empty GPU entry in '{}'", st);
+      if (!sp.layer_suffix.empty()) {
+        const int64_t nl = parse_strict_i64_cli(std::string_view(sp.layer_suffix).substr(1), "--stages");
+        if (nl < 1) fail("--stages: layer count must be >= 1 in '{}'", st);
+      }
+      toks.push_back(sp.dev_tok);
       p = q + 1;
     }
   } else if (device_opt.has_value()) {
@@ -147,50 +212,10 @@ inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::stri
   } else {
     return {};
   }
-  if (toks.empty()) return {};
-
-  auto resolve_tok = [&](const std::string& tok) -> int {
-    bool all_digits = !tok.empty();
-    for (char ch : tok) {
-      if (ch < '0' || ch > '9') {
-        all_digits = false;
-        break;
-      }
-    }
-    if (all_digits) {
-      try {
-        const int id = std::stoi(tok);
-        if (gpus.empty()) return id;
-        for (const auto& g : gpus)
-          if (g.index == id && g.error.empty()) return id;
-      } catch (...) {
-      }
-      return -1;
-    }
-    auto to_lower = [](std::string s) {
-      for (char& ch : s)
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-      return s;
-    };
-    const std::string tl = to_lower(tok);
-    for (const auto& g : gpus) {
-      if (!g.error.empty()) continue;
-      if (!g.uuid.empty()) {
-        const std::string ul = to_lower(g.uuid);
-        if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return g.index;
-      }
-      if (!g.pci_bus_id.empty()) {
-        const std::string bl = to_lower(g.pci_bus_id);
-        if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return g.index;
-      }
-    }
-    return -1;
-  };
-
   std::vector<int> out;
   for (const auto& t : toks) {
-    const int id = resolve_tok(t);
-    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+    const int id = resolve_gpu_token_strict(t, gpus, flag);
+    if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
   }
   return out;
 }

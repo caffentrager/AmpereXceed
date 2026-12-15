@@ -690,10 +690,12 @@ uint64_t nvml_phys_free_bytes_for_pci(const char* pci_bus_id) {
     NvmlState() {
       lib = LoadLibraryA("nvml.dll");
       if (!lib) return;
-      init_fn = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlInit_v2"));
-      shutdown_fn = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlShutdown"));
-      by_pci_fn = reinterpret_cast<int (*)(const char*, Dev*)>(GetProcAddress(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
-      mem_fn = reinterpret_cast<int (*)(Dev, Mem*)>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo"));
+      init_fn = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(lib, "nvmlInit_v2")));
+      shutdown_fn = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(lib, "nvmlShutdown")));
+      by_pci_fn = reinterpret_cast<int (*)(const char*, Dev*)>(
+          reinterpret_cast<void*>(GetProcAddress(lib, "nvmlDeviceGetHandleByPciBusId_v2")));
+      mem_fn = reinterpret_cast<int (*)(Dev, Mem*)>(
+          reinterpret_cast<void*>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo")));
       if (init_fn && by_pci_fn && mem_fn && init_fn() == 0) ready = true;
     }
     ~NvmlState() {

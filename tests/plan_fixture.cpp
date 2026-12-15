@@ -5278,11 +5278,22 @@ int main(int argc, char** argv) {
           const auto s_dev1 = resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("GPU-bbbbbbbb"), two_gpus);
           const auto s_layers = resolve_cli_selected_gpu_indices(std::string_view("1:20,0:20"), std::nullopt, two_gpus);
           const auto s_auto = resolve_cli_selected_gpu_indices(std::string_view("auto"), std::nullopt, two_gpus);
+          const auto sp_single = split_stage_token("0:40");
+          const auto sp_pci = split_stage_token("0000:01:00.0");
+          bool bad_dev_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("2"), two_gpus); } catch (const std::exception&) { bad_dev_threw = true; }
+          bool bad_stage_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::string_view("0,9"), std::nullopt, two_gpus); } catch (const std::exception&) { bad_stage_threw = true; }
+          bool bad_uuid_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("GPU-deadbeef"), two_gpus); } catch (const std::exception&) { bad_uuid_threw = true; }
           check(s_stage0 == std::vector<int>({0}) &&
                     s_dev1 == std::vector<int>({1}) &&
                     s_layers == std::vector<int>({1, 0}) &&
-                    s_auto.empty(),
-                "PASS 41.5: resolve_cli_selected_gpu_indices must filter --stages/--device tokens cleanly");
+                    s_auto.empty() &&
+                    sp_single.dev_tok == "0" && sp_single.layer_suffix == ":40" &&
+                    sp_pci.dev_tok == "0000:01:00.0" && sp_pci.layer_suffix.empty() &&
+                    bad_dev_threw && bad_stage_threw && bad_uuid_threw,
+                "PASS 41.5: resolve_cli_selected_gpu_indices must filter valid tokens, preserve :layers/PCI IDs, and reject missing GPUs");
         }
 
         // --parallel tp_ep normalization & PP topology_allows_attach gating
