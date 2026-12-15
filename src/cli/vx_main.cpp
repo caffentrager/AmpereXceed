@@ -99,7 +99,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -137,18 +137,22 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
           if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
           return std::nullopt;
         };
+        auto set_bool01 = [&](const std::string& v) {
+          if (key == "no-drafter" && v == "0") a.opt.erase(key);
+          else a.opt[key] = v;
+        };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = norm_bool01(*eq_val)) set_bool01(*nb);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
           if (auto nb = norm_bool01(argv[k + 1])) {
-            a.opt[key] = *nb;
+            set_bool01(*nb);
             ++k;
           } else {
-            a.opt[key] = "1";
+            set_bool01("1");
           }
         } else {
-          a.opt[key] = "1";
+          set_bool01("1");
         }
       } else if (flags.count(key)) {
         if (!eq_val.has_value()) {
@@ -534,10 +538,22 @@ int cmd_plan(const Args& a) {
   std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
     const auto r = run_probe(a);
+    std::vector<int> sel_devs;
+    if (!a.has("cards")) {
+      const std::string st_s = a.get("stages", "");
+      const std::string dv_s = a.get("device", "");
+      sel_devs = plan::resolve_cli_selected_gpu_indices(
+          a.has("stages") ? std::optional<std::string_view>(st_s) : std::nullopt,
+          a.has("device") ? std::optional<std::string_view>(dv_s) : std::nullopt,
+          r.gpus);
+    }
+    auto dev_selected = [&](int dev_idx) -> bool {
+      return sel_devs.empty() || std::find(sel_devs.begin(), sel_devs.end(), dev_idx) != sel_devs.end();
+    };
     double est_hbm = 0.0;
     bool have_cc = false;
     for (const auto& g : r.gpus) {
-      if (g.error.empty()) {
+      if (g.error.empty() && dev_selected(g.index)) {
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
                                         g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
         if (g.cc_major > 0 && (!have_cc || g.cc_major < min_cc_major || (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor))) {
@@ -549,7 +565,7 @@ int cmd_plan(const Args& a) {
     }
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
-        if (g.error.empty()) {
+        if (g.error.empty() && dev_selected(g.index)) {
           const uint64_t eff_vram =
               plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
@@ -564,6 +580,7 @@ int cmd_plan(const Args& a) {
       if (m.node < 0) in.bw_cpu = m.read_gbs * 0.55;  // estimated engine-side share of streaming bandwidth
     double h2d = 0.0, probed_hbm = 0.0;
     for (const auto& l : r.links) {
+      if (!dev_selected(l.gpu)) continue;
       h2d = std::max(h2d, l.h2d_gbs);
       if (l.hbm_gbs > 0.0) probed_hbm = std::max(probed_hbm, l.hbm_gbs);
     }
@@ -2192,7 +2209,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-drafter", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

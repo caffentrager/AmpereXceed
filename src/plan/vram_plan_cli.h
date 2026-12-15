@@ -17,6 +17,7 @@
 #include "kern/registry.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "probe/probe.h"
 
 namespace vx::plan {
 
@@ -71,23 +72,27 @@ inline int64_t parse_cli_prefill_ws_mb_bytes(std::string_view raw) {
   return static_cast<int64_t>(static_cast<uint64_t>(ws_mb) << 20);
 }
 
-// Strict validation matching gpu_backend.cpp (--draft / --no-drafter).
-inline bool parse_cli_draft_allowed(bool no_drafter_flag, std::optional<std::string_view> draft_opt) {
-  int draft_n = -1;
-  if (draft_opt.has_value()) {
-    size_t b = 0, e = draft_opt->size();
-    while (b < e && std::isspace(static_cast<unsigned char>((*draft_opt)[b]))) ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>((*draft_opt)[e - 1]))) --e;
-    const std::string_view trimmed = draft_opt->substr(b, e - b);
-    if (trimmed != "auto") {
-      const int64_t v = parse_strict_i64_cli(trimmed, "--draft");
-      if (v < 0 || v > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-        fail("--draft {}: expected >= 0", std::string(trimmed));
-      }
-      draft_n = static_cast<int>(v);
-    }
+// Canonical --draft parser shared across vx plan, vx plan --notice, scheduler, and gpu_backend:
+// returns std::nullopt for omitted or "auto"; validates non-negative integer otherwise.
+inline std::optional<int> parse_cli_draft_nodes(std::optional<std::string_view> draft_opt) {
+  if (!draft_opt.has_value()) return std::nullopt;
+  size_t b = 0, e = draft_opt->size();
+  while (b < e && std::isspace(static_cast<unsigned char>((*draft_opt)[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>((*draft_opt)[e - 1]))) --e;
+  const std::string_view trimmed = draft_opt->substr(b, e - b);
+  std::string lower(trimmed);
+  for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (lower == "auto") return std::nullopt;
+  const int64_t v = parse_strict_i64_cli(trimmed, "--draft");
+  if (v < 0 || v > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    fail("--draft {}: expected >= 0", std::string(trimmed));
   }
-  return !no_drafter_flag && draft_n != 0;
+  return static_cast<int>(v);
+}
+
+inline bool parse_cli_draft_allowed(bool no_drafter_flag, std::optional<std::string_view> draft_opt) {
+  const std::optional<int> d = parse_cli_draft_nodes(draft_opt);
+  return !no_drafter_flag && (!d.has_value() || *d != 0);
 }
 
 // Normalize --parallel option to determine whether explicit TP+EP sharding applies for multi-card plans.
@@ -101,6 +106,93 @@ inline bool resolve_cli_parallel_is_tp_ep(std::string_view parallel_opt, size_t 
     else if (!std::isspace(static_cast<unsigned char>(c))) s.push_back(c);
   }
   return (s == "tp_ep" || s == "tpep" || s == "tp+ep");
+}
+
+// Shared --stages / --device GPU selector matching serve/cli.cpp:resolve_cli_probe_devices().
+// Returns selected GPU indices in order (empty when neither --stages nor --device pins specific GPUs).
+inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::string_view> stages_opt,
+                                                         std::optional<std::string_view> device_opt,
+                                                         const std::vector<probe::GpuInfo>& gpus) {
+  auto trim_ws = [](std::string_view sv) -> std::string {
+    size_t b = 0, e = sv.size();
+    while (b < e && (sv[b] == ' ' || sv[b] == '\t')) ++b;
+    while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t')) --e;
+    return std::string(sv.substr(b, e - b));
+  };
+  auto strip_layers = [&](std::string tok) -> std::string {
+    tok = trim_ws(tok);
+    const size_t c1 = tok.find(':');
+    if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+        tok.find('.', c1 + 1) == std::string::npos) {
+      tok.erase(c1);
+    }
+    return tok;
+  };
+  std::vector<std::string> toks;
+  if (stages_opt.has_value()) {
+    const std::string st = trim_ws(*stages_opt);
+    if (st.empty() || st == "auto") return {};
+    size_t p = 0;
+    while (p < st.size()) {
+      size_t q = st.find_first_of(",;", p);
+      if (q == std::string::npos) q = st.size();
+      std::string part = strip_layers(st.substr(p, q - p));
+      if (!part.empty()) toks.push_back(std::move(part));
+      p = q + 1;
+    }
+  } else if (device_opt.has_value()) {
+    const std::string dv = trim_ws(*device_opt);
+    if (dv.empty() || dv == "auto") return {};
+    toks.push_back(dv);
+  } else {
+    return {};
+  }
+  if (toks.empty()) return {};
+
+  auto resolve_tok = [&](const std::string& tok) -> int {
+    bool all_digits = !tok.empty();
+    for (char ch : tok) {
+      if (ch < '0' || ch > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits) {
+      try {
+        const int id = std::stoi(tok);
+        if (gpus.empty()) return id;
+        for (const auto& g : gpus)
+          if (g.index == id && g.error.empty()) return id;
+      } catch (...) {
+      }
+      return -1;
+    }
+    auto to_lower = [](std::string s) {
+      for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      return s;
+    };
+    const std::string tl = to_lower(tok);
+    for (const auto& g : gpus) {
+      if (!g.error.empty()) continue;
+      if (!g.uuid.empty()) {
+        const std::string ul = to_lower(g.uuid);
+        if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return g.index;
+      }
+      if (!g.pci_bus_id.empty()) {
+        const std::string bl = to_lower(g.pci_bus_id);
+        if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return g.index;
+      }
+    }
+    return -1;
+  };
+
+  std::vector<int> out;
+  for (const auto& t : toks) {
+    const int id = resolve_tok(t);
+    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+  }
+  return out;
 }
 
 struct CliVramPlanInputs {

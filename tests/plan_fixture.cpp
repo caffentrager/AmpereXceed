@@ -5251,18 +5251,39 @@ int main(int argc, char** argv) {
         check(bad_ws_threw && neg_ws_threw,
               "PASS 41.5: parse_cli_prefill_ws_mb_bytes must reject non-integer and negative values");
 
-        check(parse_cli_draft_allowed(false, std::nullopt) &&
+        check(!parse_cli_draft_nodes(std::nullopt).has_value() &&
+                  !parse_cli_draft_nodes(std::string_view("auto")).has_value() &&
+                  parse_cli_draft_nodes(std::string_view("0")).value_or(-1) == 0 &&
+                  parse_cli_draft_nodes(std::string_view("4")).value_or(-1) == 4 &&
+                  parse_cli_draft_allowed(false, std::nullopt) &&
                   parse_cli_draft_allowed(false, std::string_view("auto")) &&
                   parse_cli_draft_allowed(false, std::string_view("4")) &&
                   !parse_cli_draft_allowed(false, std::string_view("0")) &&
                   !parse_cli_draft_allowed(true, std::string_view("4")),
-              "PASS 41.5: parse_cli_draft_allowed must handle --no-drafter and --draft auto|0|N");
+              "PASS 41.5: parse_cli_draft_nodes & parse_cli_draft_allowed must handle omitted/auto/0/N and --no-drafter");
         bool neg_draft_threw = false;
         try { (void)parse_cli_draft_allowed(false, std::string_view("-1")); } catch (const std::exception&) { neg_draft_threw = true; }
         bool bad_draft_threw = false;
         try { (void)parse_cli_draft_allowed(false, std::string_view("abc")); } catch (const std::exception&) { bad_draft_threw = true; }
         check(neg_draft_threw && bad_draft_threw,
               "PASS 41.5: parse_cli_draft_allowed must reject negative or invalid --draft values");
+
+        // Explicit --stages / --device filtering on multi-GPU probe inventory
+        {
+          vx::probe::GpuInfo g0{}, g1{};
+          g0.index = 0; g0.uuid = "GPU-aaaaaaaa-0000"; g0.pci_bus_id = "0000:01:00.0";
+          g1.index = 1; g1.uuid = "GPU-bbbbbbbb-1111"; g1.pci_bus_id = "0000:02:00.0";
+          const std::vector<vx::probe::GpuInfo> two_gpus = {g0, g1};
+          const auto s_stage0 = resolve_cli_selected_gpu_indices(std::string_view("0"), std::nullopt, two_gpus);
+          const auto s_dev1 = resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("GPU-bbbbbbbb"), two_gpus);
+          const auto s_layers = resolve_cli_selected_gpu_indices(std::string_view("1:20,0:20"), std::nullopt, two_gpus);
+          const auto s_auto = resolve_cli_selected_gpu_indices(std::string_view("auto"), std::nullopt, two_gpus);
+          check(s_stage0 == std::vector<int>({0}) &&
+                    s_dev1 == std::vector<int>({1}) &&
+                    s_layers == std::vector<int>({1, 0}) &&
+                    s_auto.empty(),
+                "PASS 41.5: resolve_cli_selected_gpu_indices must filter --stages/--device tokens cleanly");
+        }
 
         // --parallel tp_ep normalization & PP topology_allows_attach gating
         check(resolve_cli_parallel_is_tp_ep("tp_ep", 2) &&

@@ -207,10 +207,10 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "no-drafter", "raw", "think", "each-item", "list", "all", "help"};
+    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
+    "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
     "no-hf-token", "allow-custom-manifest-hashes"};
@@ -267,18 +267,22 @@ Args parse(int argc, char** argv, int from) {
           if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
           return std::nullopt;
         };
+        auto set_bool01 = [&](const std::string& v) {
+          if (key == "no-drafter" && v == "0") a.opt.erase(key);
+          else a.opt[key] = v;
+        };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = norm_bool01(*eq_val)) set_bool01(*nb);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
           if (auto nb = norm_bool01(argv[k + 1])) {
-            a.opt[key] = *nb;
+            set_bool01(*nb);
             ++k;
           } else {
-            a.opt[key] = "1";
+            set_bool01("1");
           }
         } else {
-          a.opt[key] = "1";
+          set_bool01("1");
         }
       } else if (kValueOpts.count(key)) {
         if (eq_val.has_value()) {
@@ -1168,8 +1172,10 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
   if (c.idle_sleep_s < 0.0) fail("--idle-sleep {}: expected >= 0", c.idle_sleep_s);
   const int dflt_draft = (!c.reproducible && b.info().drafter) ? b.info().auto_draft_nodes : 0;
   const double dflt_conf = (!c.reproducible && b.info().drafter) ? static_cast<double>(b.info().auto_draft_conf) : 0.0;
-  c.policy.max_nodes = a.geti("draft", dflt_draft);
-  if (c.policy.max_nodes < 0) fail("--draft {}: expected >= 0", c.policy.max_nodes);
+  const std::string draft_raw = a.get("draft", "");
+  const std::optional<int> parsed_draft =
+      a.has("draft") ? plan::parse_cli_draft_nodes(std::string_view(draft_raw)) : std::nullopt;
+  c.policy.max_nodes = parsed_draft.value_or(dflt_draft);
   c.policy.max_depth = std::max(c.policy.max_nodes, 1);
   const double draft_conf = a.getd("draft-conf", dflt_conf);
   if (draft_conf < 0.0 || draft_conf > 1.0) fail("--draft-conf {}: expected in [0, 1]", draft_conf);

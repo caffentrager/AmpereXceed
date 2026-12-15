@@ -350,11 +350,10 @@ class GpuBackend final : public Backend {
     const auto align_bucket = [](int r) { return r <= 8 ? std::max(1, r) : ((r + 7) & ~7); };
     c.prefill_allowed = get(eff_opts, "no-prefill", "0") == "0";
     if (eff_opts.count("prefill-ws-mb")) {
-      const int64_t ws_mb = parse_strict_i64(eff_opts.at("prefill-ws-mb"), "--prefill-ws-mb");
-      constexpr int64_t kMaxWsMb = std::numeric_limits<int64_t>::max() >> 20;
-      if (ws_mb < 0 || ws_mb > kMaxWsMb) fail("--prefill-ws-mb {}: expected in [0, {}]", ws_mb, kMaxWsMb);
-      c.prefill_workspace_bytes = static_cast<int64_t>(static_cast<uint64_t>(ws_mb) << 20);
+      c.prefill_workspace_bytes = plan::parse_cli_prefill_ws_mb_bytes(eff_opts.at("prefill-ws-mb"));
     }
+    const std::optional<int> explicit_draft_opt =
+        eff_opts.count("draft") ? plan::parse_cli_draft_nodes(eff_opts.at("draft")) : std::nullopt;
     c.expert_vram_gb = parse_strict_double(get(eff_opts, "expert-vram-gb", "-1"), "--expert-vram-gb");
     if (c.expert_vram_gb > 1e6) fail("--expert-vram-gb {}: expected <= 1000000", c.expert_vram_gb);
     c.expert_ram_gb = parse_strict_double(get(eff_opts, "expert-ram-gb", "-1"), "--expert-ram-gb");
@@ -528,8 +527,9 @@ class GpuBackend final : public Backend {
     }
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
+    const bool draft_enabled_opt = !o.count("no-drafter") && (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
     const bool d2_policy_ok =
-        !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
+        draft_enabled_opt &&
         c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
     const bool allow_d2_env = d2_build_live && d2_policy_ok;
@@ -648,6 +648,7 @@ class GpuBackend final : public Backend {
     uint64_t bgt_vram_outer = 0ULL;
     uint64_t bgt_tier_vram_outer = 0ULL;
     bool auto_kv_on_outer = true;
+    std::map<int, probe::GpuInfo> probed_gpu_by_dev;
     auto run_vram_budget_eval = [&](bool is_tp_ep_now, bool log_summary) {
       if (bgt_vram_outer == 0) return;
       const double stage_share_now =
@@ -735,6 +736,61 @@ class GpuBackend final : public Backend {
         }
       }
     };
+    auto refresh_stage_budget_from_devs = [&](const std::vector<int>& stage_devs, bool is_tp_ep_now, bool log_summary,
+                                              uint64_t single_eff_override = 0ULL,
+                                              uint64_t single_tier_override = 0ULL) {
+      if (stage_devs.empty()) return;
+      has_multi_stages = (stage_devs.size() > 1);
+      n_planned_stages = stage_devs.size();
+      planned_tp_ep = has_multi_stages && is_tp_ep_now;
+      planned_stage_devs = stage_devs;
+      stage_eff_vram_by_dev.clear();
+      uint64_t min_sv = 0ULL, sum_sv = 0ULL, min_tv = 0ULL;
+      int min_cc_maj = 0, min_cc_min = 0;
+      for (int sdev : stage_devs) {
+        const auto itg = probed_gpu_by_dev.find(sdev);
+        if (itg == probed_gpu_by_dev.end()) continue;
+        const auto& g = itg->second;
+        const uint64_t sv = (!has_multi_stages && single_eff_override > 0)
+                                ? single_eff_override
+                                : effective_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
+        const uint64_t tv = (!has_multi_stages && single_tier_override > 0)
+                                ? single_tier_override
+                                : tier_vram_for_device(g.vram_total, g.index);
+        stage_eff_vram_by_dev[sdev] = sv;
+        min_sv = (min_sv == 0) ? sv : std::min(min_sv, sv);
+        sum_sv += sv;
+        min_tv = (min_tv == 0) ? tv : std::min(min_tv, tv);
+        if (g.cc_major > 0 &&
+            (min_cc_maj == 0 || g.cc_major < min_cc_maj || (g.cc_major == min_cc_maj && g.cc_minor < min_cc_min))) {
+          min_cc_maj = g.cc_major;
+          min_cc_min = g.cc_minor;
+        }
+      }
+      if (min_sv == 0 && !has_multi_stages && single_eff_override > 0) {
+        min_sv = single_eff_override;
+        sum_sv = single_eff_override;
+        min_tv = single_tier_override > 0 ? single_tier_override : single_eff_override;
+        stage_eff_vram_by_dev[stage_devs[0]] = min_sv;
+      }
+      if (min_sv > 0) {
+        if (has_multi_stages) {
+          min_stage_eff_vram = min_sv;
+          sum_stage_eff_vram = sum_sv;
+          min_stage_tier_vram = min_tv;
+        } else {
+          eff_vram = min_sv;
+          card_tier_vram = min_tv;
+          if (min_cc_maj > 0) {
+            c.card.cc_major = min_cc_maj;
+            c.card.cc_minor = min_cc_min;
+          }
+        }
+        bgt_vram_outer = min_sv;
+        bgt_tier_vram_outer = min_tv;
+      }
+      run_vram_budget_eval(planned_tp_ep, log_summary);
+    };
     {
       probe::Result pr;
       probe::Options po;
@@ -745,6 +801,7 @@ class GpuBackend final : public Backend {
         if (g.error.empty()) {
           phys_vram_by_dev[g.index] = g.vram_total;
           cc_major_by_dev[g.index] = g.cc_major;
+          probed_gpu_by_dev[g.index] = g;
         }
       }
       if (pin_device) {
@@ -1207,20 +1264,24 @@ class GpuBackend final : public Backend {
     if (has_multi_stages) {
       const bool prev_tp_ep = planned_tp_ep;
       const size_t prev_stages = n_planned_stages;
+      const std::vector<int> prev_devs = planned_stage_devs;
+      std::vector<int> chk_devs;
       try {
         Opt chk_opts = eff_opts;
         chk_opts["vx_quiet_preselect"] = "1";
         const auto chk_pc = multi::pipeline_from_options(chk_opts, c, mf, mb, &sc);
         n_planned_stages = std::max<size_t>(1, chk_pc.stages.size());
         planned_tp_ep = (chk_pc.mode == multi::ParallelMode::TpEp);
+        for (const auto& stg : chk_pc.stages) chk_devs.push_back(stg.device);
         if (!planned_tp_ep && !explicit_rows && !s3_disabled && (c.max_rows > 64 || sc.max_rows > 64)) {
           c.max_rows = std::min(c.max_rows, 64);
           sc.max_rows = std::min(sc.max_rows, 64);
         }
       } catch (...) {
       }
-      if (planned_tp_ep != prev_tp_ep || n_planned_stages != prev_stages) {
-        run_vram_budget_eval(planned_tp_ep, true);
+      if (!chk_devs.empty() &&
+          (planned_tp_ep != prev_tp_ep || n_planned_stages != prev_stages || chk_devs != prev_devs)) {
+        refresh_stage_budget_from_devs(chk_devs, planned_tp_ep, true);
       }
     }
     const bool d2_can_attach_topology =
@@ -1313,8 +1374,7 @@ class GpuBackend final : public Backend {
         }
         return pick_valid_drafter(d_cands);
       };
-      if (sc.drafter.empty() && !o.count("drafter") && !o.count("no-drafter") &&
-          get(o, "draft", "auto") != "0") {
+      if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
         const char* env_drafter = std::getenv("VX_DRAFTER");
         const bool explicit_env_drafter = (env_drafter && *env_drafter);
         if (explicit_env_drafter) {
@@ -1692,6 +1752,8 @@ class GpuBackend final : public Backend {
         drafter_was_auto = false;
       }
       if (fb_eff_vram > 0) {
+        // Re-evaluate dynamic VRAM budget, KV mode, RQ, PF buffers, and DFlash2 plan for the single fallback card.
+        refresh_stage_budget_from_devs({c.device}, /*is_tp_ep_now=*/false, true, fb_eff_vram, fb_tier_vram);
         const bool s4_active_fb = c.prefill_allowed && !s4_track_off;
         const bool pf_1buf_fb = c.auto_prefill_bufs == 1 ||
                                 (std::getenv("VX_PF_BUFS") && std::atoi(std::getenv("VX_PF_BUFS")) == 1);
@@ -1711,10 +1773,12 @@ class GpuBackend final : public Backend {
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
         plan::ExtraKvCurve fb_d2_curve{};
         const uint64_t fb_dense = mb.bytes.dense > vram_plan_dense_savings ? (mb.bytes.dense - vram_plan_dense_savings) : 0ULL;
-        sc.dflash2_plan = {};
+        sc.dflash2_plan = vram_d2_plan;
         sc.dflash2_ep_world = 1;
         sc.dflash2_tp_devices = {c.device};
-        sc.dflash2_model_hint = make_d2_hint(fb_dense, mb.bytes.routed_expert);
+        sc.dflash2_model_hint = stage_d2_hint.total_model_vram_bytes > 0
+                                    ? stage_d2_hint
+                                    : make_d2_hint(fb_dense, mb.bytes.routed_expert);
         if (d2_model_on && sc.allow_dflash2 && (!d2_is_dmtp_dir || !sc.drafter.empty())) {
           stage_eff_vram_by_dev[c.device] = fb_eff_vram;
           fb_d2_curve = make_dflash2_kv_curve_for_devs(
@@ -1863,8 +1927,7 @@ class GpuBackend final : public Backend {
       info_.auto_draft_nodes = 0;
       info_.auto_draft_conf = 0.f;
     }
-    const int draft_opt = parse_strict_int(get(eff_opts, "draft", info_.drafter ? std::to_string(info_.auto_draft_nodes) : "0"), "--draft");
-    if (draft_opt < 0) fail("serve: --draft must be >= 0 (got {})", draft_opt);
+    const int draft_opt = explicit_draft_opt.value_or(info_.drafter ? info_.auto_draft_nodes : 0);
     draft_opt_ = draft_opt;
     const int actual_max_rows = se_->effective_max_rows();
     const int64_t want_rows = static_cast<int64_t>(std::max(1, slots)) * (1LL + static_cast<int64_t>(draft_opt));
