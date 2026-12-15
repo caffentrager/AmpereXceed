@@ -188,10 +188,21 @@ inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::stri
   };
   std::vector<std::string> toks;
   const char* flag = "--device";
+  std::optional<int> validated_dev;
+  if (device_opt.has_value()) {
+    const std::string dv = trim_ws(*device_opt);
+    std::string dv_low = dv;
+    for (char& ch : dv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!dv.empty() && dv_low != "auto") {
+      validated_dev = resolve_gpu_token_strict(dv, gpus, "--device");
+    }
+  }
   if (stages_opt.has_value()) {
     flag = "--stages";
     const std::string st = trim_ws(*stages_opt);
-    if (st.empty() || st == "auto") return {};
+    std::string st_low = st;
+    for (char& ch : st_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (st.empty() || st_low == "auto") return {};
     size_t p = 0;
     while (p < st.size()) {
       size_t q = st.find_first_of(",;", p);
@@ -205,10 +216,8 @@ inline std::vector<int> resolve_cli_selected_gpu_indices(std::optional<std::stri
       toks.push_back(sp.dev_tok);
       p = q + 1;
     }
-  } else if (device_opt.has_value()) {
-    const std::string dv = trim_ws(*device_opt);
-    if (dv.empty() || dv == "auto") return {};
-    toks.push_back(dv);
+  } else if (validated_dev.has_value()) {
+    return {*validated_dev};
   } else {
     return {};
   }

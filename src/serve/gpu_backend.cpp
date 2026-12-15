@@ -143,41 +143,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }
 
 int resolve_gpu_token(const std::string& raw, const std::vector<probe::GpuInfo>& gpus) {
-  std::string tok = raw;
-  while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
-  while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
-  if (tok.empty()) fail("empty GPU specifier in --device/--stages");
-  bool all_digits = true;
-  for (char ch : tok) {
-    if (ch < '0' || ch > '9') {
-      all_digits = false;
-      break;
-    }
-  }
-  if (all_digits) {
-    const int id = parse_strict_int(tok, "--device/--stages");
-    if (gpus.empty()) return id;
-    for (const auto& g : gpus)
-      if (g.index == id) return id;
-    fail("GPU index {} not found among {} enumerated CUDA device(s)", id, gpus.size());
-  }
-  auto to_lower = [](std::string s) {
-    for (char& ch : s)
-      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    return s;
-  };
-  const std::string tl = to_lower(tok);
-  for (const auto& g : gpus) {
-    if (!g.uuid.empty()) {
-      const std::string ul = to_lower(g.uuid);
-      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return g.index;
-    }
-    if (!g.pci_bus_id.empty()) {
-      const std::string bl = to_lower(g.pci_bus_id);
-      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return g.index;
-    }
-  }
-  fail("unknown GPU specifier '{}' in --device/--stages", tok);
+  return plan::resolve_gpu_token_strict(raw, gpus, "--device/--stages");
 }
 
 std::filesystem::path utf8_path(std::string_view s) {
@@ -308,6 +274,18 @@ class GpuBackend final : public Backend {
   GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
     Opt eff_opts = o;
     gpu::Config c;
+    if (eff_opts.count("device")) {
+      std::string dv = eff_opts.at("device");
+      while (!dv.empty() && (dv.front() == ' ' || dv.front() == '\t')) dv.erase(dv.begin());
+      while (!dv.empty() && (dv.back() == ' ' || dv.back() == '\t')) dv.pop_back();
+      std::string dvl = dv;
+      for (char& ch : dvl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (dvl.empty() || dvl == "auto") {
+        eff_opts.erase("device");
+      } else {
+        eff_opts["device"] = dv;
+      }
+    }
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
     const bool pin_ctx = eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0;
     const bool pin_device = eff_opts.count("device") > 0;
@@ -733,6 +711,17 @@ class GpuBackend final : public Backend {
       if (!pin_ctx) {
         c.max_context = initial_ctx_req;
       }
+      // When VX_AUTO_KV_BUDGET=0, apply small-VRAM card defaults BEFORE run_vram_budget_eval() so
+      // VramBudgetPlan sizes KV/RQ for the exact final serving slots x context rather than 8 x 8192.
+      if (!auto_kv_on_outer && bgt_tier_vram_outer > 0 && plan::is_small_vram_card(bgt_tier_vram_outer)) {
+        if (!pin_slots) {
+          slots = plan::recommended_serve_slots(bgt_tier_vram_outer);
+          c.max_requests = slots;
+        }
+        if (!pin_ctx) {
+          c.max_context = plan::recommended_serve_context(bgt_tier_vram_outer);
+        }
+      }
       run_vram_budget_eval(planned_tp_ep, log_summary);
       const double min_stage_share =
           (has_multi_stages && !planned_tp_ep && sum_stage_eff_vram > 0)
@@ -817,14 +806,6 @@ class GpuBackend final : public Backend {
                        "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency (0 misses); pass --kv i8 --opt-in kv_int8 or explicit --ctx to override\n",
                        prev_slots, prev_ctx, c.max_requests, c.max_context);
         }
-      } else if (bgt_tier_vram_outer > 0 && plan::is_small_vram_card(bgt_tier_vram_outer)) {
-        if (!pin_slots) {
-          slots = plan::recommended_serve_slots(bgt_tier_vram_outer);
-          c.max_requests = slots;
-        }
-        if (!pin_ctx) {
-          c.max_context = plan::recommended_serve_context(bgt_tier_vram_outer);
-        }
       }
     };
     auto refresh_stage_budget_from_devs = [&](const std::vector<int>& stage_devs, bool is_tp_ep_now, bool log_summary,
@@ -844,6 +825,7 @@ class GpuBackend final : public Backend {
       }
       stage_eff_vram_by_dev.clear();
       uint64_t min_sv = 0ULL, sum_sv = 0ULL, min_tv = 0ULL;
+      int single_mem_clk_mhz = 0;
       for (int sdev : stage_devs) {
         const auto itg = probed_gpu_by_dev.find(sdev);
         if (itg == probed_gpu_by_dev.end()) continue;
@@ -866,6 +848,7 @@ class GpuBackend final : public Backend {
           c.card.set_pcie_link(g.pcie_gen, g.pcie_width, g.pcie_gen_max, g.pcie_width_max);
           c.card.app_clock_mhz = g.sm_clock_cur_mhz > 0 ? g.sm_clock_cur_mhz : g.sm_clock_max_mhz;
           c.card_integrated = g.integrated;
+          single_mem_clk_mhz = g.mem_clock_max_mhz;
         }
         stage_eff_vram_by_dev[sdev] = sv;
         min_sv = (min_sv == 0) ? sv : std::min(min_sv, sv);
@@ -877,6 +860,47 @@ class GpuBackend final : public Backend {
         sum_sv = single_eff_override;
         min_tv = single_tier_override > 0 ? single_tier_override : single_eff_override;
         stage_eff_vram_by_dev[stage_devs[0]] = min_sv;
+      }
+      if (!has_multi_stages) {
+        double new_h2d = 0.0, new_d2h = 0.0, new_hbm = 0.0;
+        const probe::Result hw_s = load_cached_hw_probe({c.device});
+        for (const auto& l : hw_s.links) {
+          if (l.gpu == c.device && l.h2d_gbs > 0.0) {
+            new_h2d = l.h2d_gbs;
+            new_d2h = l.d2h_gbs > 0.0 ? l.d2h_gbs : l.h2d_gbs;
+            if (l.hbm_gbs > 0.0) new_hbm = l.hbm_gbs;
+            break;
+          }
+        }
+        if (new_h2d <= 0.0 && eff_opts.count("link-bw-gbs")) {
+          new_h2d = std::max(0.0, parse_strict_double(eff_opts.at("link-bw-gbs"), "--link-bw-gbs"));
+        }
+        if (new_hbm <= 0.0 && eff_opts.count("hbm-bw-gbs")) {
+          new_hbm = std::max(0.0, parse_strict_double(eff_opts.at("hbm-bw-gbs"), "--hbm-bw-gbs"));
+        }
+        if (const char* sl = std::getenv("VX_SIM_LINK_GBS"); sl && *sl) {
+          new_h2d = std::max(0.0, std::atof(sl));
+          new_d2h = new_h2d;
+        }
+        if (new_h2d <= 0.0 && c.card.pcie_width > 0) {
+          const double lane_gbs = (c.card.pcie_gen >= 4) ? 1.8 : 0.8;
+          new_h2d = std::max(1.5, static_cast<double>(c.card.pcie_width) * lane_gbs);
+        }
+        if (new_hbm <= 0.0 && c.card.vram > 0) {
+          new_hbm = plan::estimate_unprobed_hbm_gbs(c.card.cc_major, c.card.cc_minor, c.card.vram,
+                                                    single_mem_clk_mhz, c.card_integrated);
+        }
+        if (new_h2d > 0.0) {
+          card_h2d_gbs = new_h2d;
+          card_d2h_gbs = new_d2h > 0.0 ? new_d2h : new_h2d;
+          c.cached_h2d_gbs = card_h2d_gbs;
+          c.cached_d2h_gbs = card_d2h_gbs;
+        }
+        if (new_hbm > 0.0) {
+          card_hbm_gbs = new_hbm;
+          c.cached_hbm_gbs = card_hbm_gbs;
+          c.card.hbm_gbs = card_hbm_gbs;
+        }
       }
       if (min_sv > 0) {
         if (has_multi_stages) {
@@ -1279,6 +1303,25 @@ class GpuBackend final : public Backend {
     sc.qsa_short = get(o, "qsa-short", "1") != "0";
     sc.qsa_long = get(o, "qsa-long", "1") != "0";
     sc.topk_mapped = get(o, "topk-mapped", "1") != "0";
+    auto sync_auto_rows_after_topology = [&](uint64_t tier_vram_now) {
+      sc.max_req = slots;
+      const bool allow_auto_128_now = s3_disabled || (planned_tp_ep && tp_ep_all_resident_est_outer);
+      if (!explicit_rows) {
+        const int row_cap_now = allow_auto_128_now ? gpu::kMaxWindowRows : 64;
+        c.max_rows = std::min(row_cap_now,
+                              align_bucket(default_engine_max_rows(has_multi_stages, tier_vram_now, slots, allow_auto_128_now)));
+      }
+      if (!o.count("max-rows") && !o.count("rows")) {
+        const int new_spec_rows =
+            (!has_multi_stages && tier_vram_now > 0 && plan::is_small_vram_card(tier_vram_now))
+                ? std::max(8, c.max_rows)
+                : (d2_model_on ? std::max(40, c.max_rows) : 40);
+        sc.max_rows = align_bucket(new_spec_rows);
+      }
+      if (!has_multi_stages && !o.count("mtp-rows") && !o.count("rows")) {
+        sc.mtp_max_rows = align_bucket((tier_vram_now > 0 && plan::is_small_vram_card(tier_vram_now)) ? 16 : 32);
+      }
+    };
     // Re-evaluate multi-GPU topology WITH actual S2 SpecConfig before deciding standalone DFlash2 skip or >64 rows.
     if (has_multi_stages) {
       const bool prev_tp_ep = planned_tp_ep;
@@ -1301,7 +1344,7 @@ class GpuBackend final : public Backend {
       if (!chk_devs.empty() &&
           (planned_tp_ep != prev_tp_ep || n_planned_stages != prev_stages || chk_devs != prev_devs)) {
         refresh_stage_budget_from_devs(chk_devs, planned_tp_ep, true);
-        sc.max_req = slots;
+        sync_auto_rows_after_topology(bgt_tier_vram_outer > 0 ? bgt_tier_vram_outer : card_tier_vram);
       }
     }
     const bool d2_can_attach_topology =
@@ -1772,12 +1815,9 @@ class GpuBackend final : public Backend {
         drafter_was_auto = false;
       }
       if (fb_eff_vram > 0) {
-        // Re-evaluate dynamic VRAM budget, unpinned slots/ctx KV budget, RQ, PF buffers, and DFlash2 plan for the fallback card.
+        // Re-evaluate fallback GPU bandwidth, unpinned slots/ctx KV budget, VRAM plan, auto rows, and DFlash2 plan.
         refresh_stage_budget_from_devs({c.device}, /*is_tp_ep_now=*/false, true, fb_eff_vram, fb_tier_vram);
-        sc.max_req = slots;
-        if (!explicit_rows) {
-          c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
-        }
+        sync_auto_rows_after_topology(fb_tier_vram);
         const bool s4_active_fb = c.prefill_allowed && !s4_track_off;
         const bool pf_1buf_fb = c.auto_prefill_bufs == 1 ||
                                 (std::getenv("VX_PF_BUFS") && std::atoi(std::getenv("VX_PF_BUFS")) == 1);

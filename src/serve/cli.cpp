@@ -413,13 +413,14 @@ std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu) {
   if (!gpu || !gpu->probe_gpus) return {};
   const std::string st_s = a.get("stages", "");
   const std::string dv_s = a.get("device", "");
-  const auto trim_s = [](std::string s) {
+  const auto trim_low = [](std::string s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return s;
   };
-  const bool stages_active = a.has("stages") && !trim_s(st_s).empty() && trim_s(st_s) != "auto";
-  const bool device_active = !a.has("stages") && a.has("device") && !trim_s(dv_s).empty() && trim_s(dv_s) != "auto";
+  const bool stages_active = a.has("stages") && !trim_low(st_s).empty() && trim_low(st_s) != "auto";
+  const bool device_active = a.has("device") && !trim_low(dv_s).empty() && trim_low(dv_s) != "auto";
   if (!stages_active && !device_active) return {};
   probe::Result inv;
   probe::Options inv_o;
