@@ -143,11 +143,21 @@ struct PfGdnAmpereDevWs {
   std::mutex mu;
   void* base = nullptr;
   size_t bytes = 0;
+  void* ext_base = nullptr;
+  size_t ext_bytes = 0;
 };
 
 inline PfGdnAmpereDevWs& gdn_ws_dev(int dev) {
   static PfGdnAmpereDevWs ws[64]{};
   return ws[dev];
+}
+
+inline void bind_ext_gdn_ws(int dev, void* base, size_t bytes) {
+  if (dev < 0 || dev >= 64) return;
+  auto& W = gdn_ws_dev(dev);
+  std::lock_guard<std::mutex> lk(W.mu);
+  W.ext_base = base;
+  W.ext_bytes = base ? bytes : 0;
 }
 
 inline bool ensure_gdn_ws(int dev, int HK, int HV, int total_slots, int nch_max, PfGdnAmpereBufs& out,
@@ -168,27 +178,32 @@ inline bool ensure_gdn_ws(int dev, int HK, int HV, int total_slots, int nch_max,
 
   auto& W = gdn_ws_dev(dev);
   std::lock_guard<std::mutex> lk(W.mu);
-  if (need > W.bytes) {
-    size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
+  uint8_t* p = nullptr;
+  if (W.ext_base && need <= W.ext_bytes) {
+    p = reinterpret_cast<uint8_t*>(W.ext_base);
+  } else {
+    if (need > W.bytes) {
+      size_t free_b = 0, tot_b = 0;
+      if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      constexpr size_t kGuardB = (64ull << 20);
+      if (free_b + W.bytes < need + kGuardB) return false;
+      if (W.base) {
+        (void)cudaStreamSynchronize(s);
+        (void)cudaFree(W.base);
+        W.base = nullptr;
+        W.bytes = 0;
+      }
+      if (cudaMalloc(&W.base, need) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      W.bytes = need;
     }
-    constexpr size_t kGuardB = (64ull << 20);
-    if (free_b + W.bytes < need + kGuardB) return false;
-    if (W.base) {
-      (void)cudaStreamSynchronize(s);
-      (void)cudaFree(W.base);
-      W.base = nullptr;
-      W.bytes = 0;
-    }
-    if (cudaMalloc(&W.base, need) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
-    }
-    W.bytes = need;
+    p = reinterpret_cast<uint8_t*>(W.base);
   }
-  uint8_t* p = reinterpret_cast<uint8_t*>(W.base);
   out.W = reinterpret_cast<__half*>(p); p += sz_W;
   out.U0 = reinterpret_cast<__half*>(p); p += sz_U0;
   out.Pm = reinterpret_cast<__half*>(p); p += sz_Pm;

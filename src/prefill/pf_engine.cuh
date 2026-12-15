@@ -238,8 +238,13 @@ struct Prefiller::Impl {
   float *rlog = nullptr, *shl = nullptr, *wts = nullptr, *sg = nullptr;
   int32_t* chosen = nullptr;
   PrepBuf PA, PB, PG;  // PG: PA's rows gathered into expert order (one row per cell position)
-  // scratch union (GDN / QSA / MoE never live at once)
+  // scratch union (HC/PLE / GDN / QSA / MoE never live at once)
   uint8_t* scratch = nullptr;
+  uint8_t* q8_imma_ws = nullptr;
+  bool fitq_imma_ws_on = false;
+  PfFitqImmaExtWs ext_fitq_ws{};
+  PfGdnAmpereExtWs ext_gdn_ws{};
+  PfQ8ImmaExtWs ext_q8_ws{};
   float *qkvb, *zb, *ab_a, *ab_b, *conv_out, *ob, *ob2;
   float *qg, *kb, *vb, *iqb, *rkb, *q_out, *iq_out, *att;
   float *gbuf, *ubuf, *hbuf, *gs, *us, *hs, *ds;
@@ -596,6 +601,16 @@ struct Prefiller::Impl {
     }
     for (void* ptr : allocs) (void)cudaFree(ptr);
     allocs.clear();
+    if (!pf_tpep_device_shared(I.cfg.device)) {
+      pf_ampere_fitq_imma_bind_ext_ws(I.cfg.device, nullptr);
+      pf_ampere_gdn_bind_ext_ws(I.cfg.device, nullptr);
+      pf_ampere_q8_imma_bind_ext_ws(I.cfg.device, nullptr);
+    }
+    ext_fitq_ws = {};
+    ext_gdn_ws = {};
+    ext_q8_ws = {};
+    fitq_imma_ws_on = false;
+    q8_imma_ws = nullptr;
     if (d_in) (void)cudaFree(d_in);
     if (h_in) (void)cudaFreeHost(h_in);
     if (h_next) (void)cudaFreeHost(h_next);
@@ -920,13 +935,9 @@ struct Prefiller::Impl {
       VX_CK(preload_pf_kv_kernels(I.P.kv_mode));
       pf_preload_gemm_kernels();
     }
-    // sub-chunk buffers
+    // sub-chunk buffers (normed, mw, sigb always live inside scratch hc_ple union)
     const int ep_tw = std::max(1, I.cfg.ep_world);
     const bool tpep_sp_ws = I.tp_dense_active && pf_tpep_sp_enabled() && ep_tw >= 2 && (D.H % (4 * ep_tw) == 0);
-    if (!I.tp_dense_active) {
-      normed = alloc<float>(s * D.HCH);
-      mw = alloc<float>(s * D.HCH);
-    }
     t320 = alloc<float>(s * low);
     inj = alloc<float>(s * D.HC);
     mixed = alloc<float>(s * D.H);
@@ -959,45 +970,159 @@ struct Prefiller::Impl {
     n_ep_local = ep_local_ok ? (I.tp_ep_hi - I.tp_ep_lo) : D.n_expert;
     const size_t cpos = cells + 8 * static_cast<size_t>(n_ep_local);
     cpos_cap = cpos;
-    PB.h = alloc<__half>(pf_x_rows(cpos) * D.ff);
-    PB.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.ff) : nullptr;
-    PB.s = alloc<float>(cpos);
-    PB.sum = alloc<float>(cpos * D.ff / 32);
-    PG.h = alloc<__half>(pf_x_rows(cpos) * D.H);
-    PG.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.H) : nullptr;
-    PG.s = alloc<float>(cpos);
-    PG.sum = alloc<float>(cpos * D.H / 32);
-    // scratch union (in TP+EP, normed + mw + sigb have 100% disjoint lifetime from gdn/qsa/moe!)
+    auto all_layers_fitq = [&]() -> bool {
+      if (I.L.empty() || (D.H & 127) != 0 || (D.ff & 127) != 0 || D.n_expert <= 0 || D.n_expert > 512) return false;
+      for (const auto& lw : I.L) {
+        if (!quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || !quant::fitq::is_fitq(static_cast<int>(lw.t_down))) return false;
+        if (lw.slab_gu != static_cast<int64_t>(D.ff) * (lw.slab_gu / D.ff)) return false;
+      }
+      return true;
+    };
+    fitq_imma_ws_on = !use_hilo_ws && !pf_repro_or_exact() && I.cfg.card.cc_major >= 8 &&
+                      !pf_tpep_device_shared(I.cfg.device) && s <= 32767 &&
+                      pf_ampere_fitq_imma_env_enabled(I.cfg.device) && all_layers_fitq();
+    if (!fitq_imma_ws_on) {
+      PB.h = alloc<__half>(pf_x_rows(cpos) * D.ff);
+      PB.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.ff) : nullptr;
+      PB.s = alloc<float>(cpos);
+      PB.sum = alloc<float>(cpos * D.ff / 32);
+      PG.h = alloc<__half>(pf_x_rows(cpos) * D.H);
+      PG.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.H) : nullptr;
+      PG.s = alloc<float>(cpos);
+      PG.sum = alloc<float>(cpos * D.H / 32);
+    } else if (mtp_hdr != nullptr) {
+      const size_t pg_mtp_rows = 4 * s;
+      PG.h = alloc<__half>(pf_x_rows(pg_mtp_rows) * D.H);
+      PG.l = nullptr;
+      PG.s = alloc<float>(pg_mtp_rows);
+      PG.sum = alloc<float>(pg_mtp_rows * D.H / 32);
+    }
+    auto align256 = [](size_t b) -> size_t { return (b + 255ull) & ~255ull; };
+    if (!use_hilo_ws && !pf_repro_or_exact() && I.cfg.card.cc_major >= 8 && !pf_tpep_device_shared(I.cfg.device)) {
+      const size_t q8_x_bytes = align256(s * kmax) + align256(s * (kmax >> 5) * sizeof(float)) + 4096ull;
+      q8_imma_ws = alloc<uint8_t>(q8_x_bytes);
+      ext_q8_ws.base = q8_imma_ws;
+      ext_q8_ws.bytes = q8_x_bytes;
+    }
+    // scratch union: hc_ple (normed+mw+sigb), gdn (with Ampere GDN ws & ob2 alias), qsa, moe (with FITQ IMMA ws)
     size_t gdn = 0, qsa = 0, moe = 0, hc_ple = 0;
     auto carve = [&](size_t& tot, size_t n) {
       const size_t o = tot;
-      tot += (n * 4 + 255) / 256 * 256;
+      tot += align256(n * 4);
       return o;
     };
-    const size_t o_qkv = carve(gdn, s * D.conv_dim), o_z = carve(gdn, s * D.v_heads * D.vd), o_aa = carve(gdn, s * D.v_heads),
-                 o_ab = carve(gdn, s * D.v_heads), o_co = carve(gdn, s * D.conv_dim), o_ob = carve(gdn, s * D.v_heads * D.vd),
-                 o_ob2 = carve(gdn, s * D.v_heads * D.vd);
+    auto carve_bytes = [&](size_t& tot, size_t b) {
+      const size_t o = tot;
+      tot += align256(b);
+      return o;
+    };
+    const size_t o_normed = carve(hc_ple, s * D.HCH);
+    const size_t norm_end = hc_ple;
+    const size_t o_mw = carve(hc_ple, s * D.HCH);
+    const size_t o_sig = carve(hc_ple, s * D.HC);
+
+    // GDN scratch: zb/aa/ab stay live; conv_out dies after recurrence so ob2 aliases it;
+    // qkvb dies after conv+hist so Ampere GDN workspace + ob share the tail slot after conv_out.
+    const size_t o_z = carve(gdn, s * D.v_heads * D.vd);
+    const size_t o_aa = carve(gdn, s * D.v_heads);
+    const size_t o_ab = carve(gdn, s * D.v_heads);
+    const size_t o_co = carve(gdn, s * D.conv_dim);
+    const size_t o_ob2 = (static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd) <= static_cast<size_t>(D.conv_dim))
+                             ? o_co
+                             : carve(gdn, s * D.v_heads * D.vd);
+    const size_t gdn_tail = gdn;
+    const size_t o_qkv = gdn_tail;
+    const size_t qkv_end = gdn_tail + align256(s * D.conv_dim * 4);
+    size_t gdn_amp_off = gdn_tail;
+    size_t gdn_amp_sz = 0;
+    if (I.cfg.card.cc_major >= 8 && I.P.n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+        D.k_heads > 0 && D.v_heads > 0 && (D.v_heads % D.k_heads) == 0 && !pf_tpep_device_shared(I.cfg.device)) {
+      const size_t nch = (s + 31) / 32;
+      gdn_amp_sz = align256(static_cast<size_t>(D.v_heads) * nch * 4096ull * sizeof(__half)) +
+                   align256(static_cast<size_t>(D.v_heads) * nch * 4096ull * sizeof(__half)) +
+                   align256(static_cast<size_t>(D.v_heads) * nch * 1024ull * sizeof(__half)) +
+                   align256(static_cast<size_t>(D.k_heads) * nch * 4096ull * sizeof(__half)) +
+                   align256(static_cast<size_t>(D.k_heads) * nch * 4096ull * sizeof(__half)) +
+                   align256(static_cast<size_t>(D.v_heads) * nch * 68ull * sizeof(float));
+    }
+    const size_t o_ob = gdn_tail + align256(gdn_amp_sz);
+    const size_t rec_end = o_ob + align256(s * D.v_heads * D.vd * 4);
+    gdn = std::max(qkv_end, rec_end);
+
     const size_t o_qg = carve(qsa, s * qq * 2), o_kb = carve(qsa, s * D.kv_heads * D.hd), o_vb = carve(qsa, s * D.kv_heads * D.hd),
                  o_iq = carve(qsa, s * D.ix_heads * D.ix_dim), o_rk = carve(qsa, s * D.ix_dim), o_qo = carve(qsa, s * qq),
                  o_io = carve(qsa, s * D.ix_heads * D.ix_dim), o_att = carve(qsa, s * qq);
-    const size_t o_g = carve(moe, cpos * D.ff), o_u = carve(moe, cpos * D.ff),
-                 o_h = o_g,
-                 o_gs = carve(moe, s * fs), o_us = carve(moe, s * fs), o_hs = carve(moe, s * fs), o_ds = carve(moe, s * D.H);
-    const size_t o_normed = I.tp_dense_active ? carve(hc_ple, s * D.HCH) : 0;
-    const size_t o_mw = I.tp_dense_active ? carve(hc_ple, s * D.HCH) : 0;
-    const size_t o_sig = I.tp_dense_active ? carve(hc_ple, s * D.HC) : carve(moe, s * D.HC);
+
+    size_t o_g = 0, o_u = 0, o_h = 0, o_gs = 0, o_us = 0, o_hs = 0, o_ds = 0;
+    size_t o_imma_xq = 0, o_imma_hq = 0, o_imma_y = 0, o_imma_inv = 0, o_imma_ch = 0, o_imma_meta = 0;
+    size_t imma_xq_b = 0, imma_hq_b = 0, imma_y_e = 0, imma_inv_e = 0;
+    int imma_ch_cap = 0;
+    if (fitq_imma_ws_on) {
+      // Temp region [0 .. moe_tmp): FITQ IMMA (xq+hq) and Shared Expert (gs+us+hs) have disjoint lifetimes
+      // and both die before combine_hc_norm writes normed at [0 .. norm_end).
+      size_t t_imma = 0;
+      imma_xq_b = s * static_cast<size_t>(D.H >> 7) * 144ull;
+      imma_hq_b = cpos * static_cast<size_t>(D.ff >> 7) * 144ull;
+      o_imma_xq = carve_bytes(t_imma, imma_xq_b);
+      o_imma_hq = carve_bytes(t_imma, imma_hq_b);
+      size_t t_sh = 0;
+      o_gs = carve(t_sh, s * fs);
+      o_us = carve(t_sh, s * fs);
+      o_hs = carve(t_sh, s * fs);
+      moe = std::max({t_imma, t_sh, norm_end});
+      // Persistent-through-combine region (>= norm_end): y_f16, ds, inv_pos, chunks, meta never overlap normed!
+      imma_y_e = cpos * static_cast<size_t>(D.H);
+      imma_inv_e = cells;
+      imma_ch_cap = std::max(64, static_cast<int>((cpos + 63) / 64) + n_ep_local + 16);
+      o_imma_y = carve_bytes(moe, imma_y_e * sizeof(__half));
+      o_ds = carve(moe, s * D.H);
+      o_imma_inv = carve_bytes(moe, imma_inv_e * sizeof(int32_t));
+      o_imma_ch = carve_bytes(moe, static_cast<size_t>(imma_ch_cap) * 16ull);
+      o_imma_meta = carve_bytes(moe, 16ull * sizeof(int32_t));
+    } else {
+      o_g = carve(moe, cpos * D.ff);
+      o_u = carve(moe, cpos * D.ff);
+      o_h = o_g;
+      o_gs = carve(moe, s * fs);
+      o_us = carve(moe, s * fs);
+      o_hs = carve(moe, s * fs);
+      moe = std::max(moe, norm_end);  // ensure ds never overlaps normed during combine_hc_norm
+      o_ds = carve(moe, s * D.H);
+    }
+
     scratch = alloc<uint8_t>(std::max({gdn, qsa, moe, hc_ple}));
     auto at = [&](size_t o) { return reinterpret_cast<float*>(scratch + o); };
-    if (I.tp_dense_active) {
-      normed = at(o_normed);
-      mw = at(o_mw);
-    }
+    normed = at(o_normed);
+    mw = at(o_mw);
+    sigb = at(o_sig);
     qkvb = at(o_qkv), zb = at(o_z), ab_a = at(o_aa), ab_b = at(o_ab), conv_out = at(o_co), ob = at(o_ob), ob2 = at(o_ob2);
     qg = at(o_qg), kb = at(o_kb), vb = at(o_vb), iqb = at(o_iq), rkb = at(o_rk), q_out = at(o_qo), iq_out = at(o_io), att = at(o_att);
-    gbuf = at(o_g), ubuf = at(o_u), hbuf = at(o_h), gs = at(o_gs), us = at(o_us), hs = at(o_hs), ds = at(o_ds);
-    sigb = at(o_sig);
+    gbuf = fitq_imma_ws_on ? nullptr : at(o_g);
+    ubuf = fitq_imma_ws_on ? nullptr : at(o_u);
+    hbuf = fitq_imma_ws_on ? nullptr : at(o_h);
+    gs = at(o_gs), us = at(o_us), hs = at(o_hs), ds = at(o_ds);
+    if (gdn_amp_sz > 0) {
+      ext_gdn_ws.base = scratch + gdn_amp_off;
+      ext_gdn_ws.bytes = gdn_amp_sz;
+    }
+    if (fitq_imma_ws_on) {
+      ext_fitq_ws.xq = scratch + o_imma_xq;
+      ext_fitq_ws.xq_bytes = imma_xq_b;
+      ext_fitq_ws.hq = scratch + o_imma_hq;
+      ext_fitq_ws.hq_bytes = imma_hq_b;
+      ext_fitq_ws.y_f16 = reinterpret_cast<__half*>(scratch + o_imma_y);
+      ext_fitq_ws.y_elems = imma_y_e;
+      ext_fitq_ws.inv_pos = reinterpret_cast<int32_t*>(scratch + o_imma_inv);
+      ext_fitq_ws.inv_elems = imma_inv_e;
+      ext_fitq_ws.chunks = scratch + o_imma_ch;
+      ext_fitq_ws.chunks_cap = imma_ch_cap;
+      ext_fitq_ws.meta = reinterpret_cast<int32_t*>(scratch + o_imma_meta);
+    }
     // the fixed-point sums start at zero and every combine clears them, so they live outside the scratch union
-    yfx = alloc<unsigned long long>(s * D.H);
+    // (omitted on single-GPU FITQ IMMA where combine reads y_f16 directly)
+    if (!fitq_imma_ws_on || I.tp_dense_active || I.cfg.ep_world > 1) {
+      yfx = alloc<unsigned long long>(s * D.H);
+    }
     // indexer
     scores = alloc<float>(static_cast<size_t>(cfg.sel_rows) * D.max_blocks);
     sel = alloc<int32_t>(static_cast<size_t>(cfg.sel_rows) * I.sel_stride);
@@ -1192,18 +1317,13 @@ struct Prefiller::Impl {
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
     if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 7) != 0) return false;
     if (h.has_inject && !pf_tpep_cublas_fmt_supported(h.inject.type)) return false;
-    static const bool q8_imma_on = [] {
-      const char* e = std::getenv("VX_PF_Q8_IMMA");
-      return e && *e && std::atoi(e) != 0;
-    }();
-    if (h.has_inject && h.inject.type == T_Q8_0 && q8_imma_on) return false;
     if (pf_tpep_device_shared(I.cfg.device)) return false;
     if (!((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70())) return false;
     const size_t w_max = std::max({
         static_cast<size_t>(h.down.nrows) * static_cast<size_t>(h.down.ncols),
         static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols),
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0)});
-    return pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.HCH, w_max, true, cs);
+    return pf_tpep_can_hc_f16_io(I.cfg.device, n, D.HCH, h.up.ncols, w_max, h.has_inject ? h.inject.type : 0u, cs);
   }
   // HC mixing of rows [0, n) of `hy` (one sub-chunk) into `mixed` (and `inj` with an inject matrix)
   void hc_mix(const HcW& h, const exec::WindowHeader* hdr, const float* hy, int n,
@@ -1224,6 +1344,8 @@ struct Prefiller::Impl {
         hc_norm_kernel<<<dim3(D.HC, n), 256, 0, cs>>>(hdr, hy, h.norm, D, normed);
         VX_CK(cudaGetLastError());
       }
+    } else if (norm_is_f16 && want_xhi && (step == n)) {
+      pf_tpep_rebind_normed_f16(I.cfg.device, normed, D.HCH, n, cs);
     }
     for (int off = 0; off < n; off += step) {
       const int m = std::min(step, n - off);
@@ -1235,21 +1357,31 @@ struct Prefiller::Impl {
     const bool up_sup = (h.up.hc_q8s || pf_tpep_cublas_fmt_supported(h.up.type));
     prep_dense(t320, h.down.nrows, h.down.nrows, n, PA,
                static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_sup);
-    bool mw_is_f16 = false;
-    if (use_f16_io && h.up.hc_q8s) {
+    bool fused_up_mix = false;
+    if (fast_glue && use_f16_io && h.up.hc_q8s && D.HC == 4 && (D.H & 31) == 0) {
       PfGemmArgs a_up = args(h.up, PA);
       a_up.n_tok = n;
       a_up.ldy = D.HCH;
-      mw_is_f16 = pf_hc_up_q8s_f16_out(I.cfg.device, a_up, reinterpret_cast<__half*>(mw), cs);
-      if (!mw_is_f16) fail("prefill: hc_up_q8s_f16_out failed after can_hc_f16_io succeeded");
-    } else {
-      gemm(h.up, PA, n, mw, D.HCH);
+      fused_up_mix = pf_hc_up_mix_q8s_f16_fused(
+          I.cfg.device, hdr, a_up, reinterpret_cast<const __half*>(normed), D, mixed, cs);
     }
-    if (fast_glue) {
-      pf_hc_mix_f16_fused(I.cfg.device, hdr, mw, normed, D, n, mixed, want_xhi, cs, mw_is_f16 && use_f16_io);
-    } else {
-      hc_mix_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hdr, mw, normed, D, mixed);
-      VX_CK(cudaGetLastError());
+    if (!fused_up_mix) {
+      bool mw_is_f16 = false;
+      if (use_f16_io && h.up.hc_q8s) {
+        PfGemmArgs a_up = args(h.up, PA);
+        a_up.n_tok = n;
+        a_up.ldy = D.HCH;
+        mw_is_f16 = pf_hc_up_q8s_f16_out(I.cfg.device, a_up, reinterpret_cast<__half*>(mw), cs);
+        if (!mw_is_f16) fail("prefill: hc_up_q8s_f16_out failed after can_hc_f16_io succeeded");
+      } else {
+        gemm(h.up, PA, n, mw, D.HCH);
+      }
+      if (fast_glue) {
+        pf_hc_mix_f16_fused(I.cfg.device, hdr, mw, normed, D, n, mixed, want_xhi, cs, mw_is_f16 && use_f16_io);
+      } else {
+        hc_mix_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hdr, mw, normed, D, mixed);
+        VX_CK(cudaGetLastError());
+      }
     }
   }
   // Sequence-Parallel HC mixing for TP+EP rank slice [0, n_loc) -> wire_out (and optional fp32_loc_out)
@@ -2305,7 +2437,10 @@ struct Prefiller::Impl {
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
         gemm(w.alpha, PA, n, ab_a, D.v_heads);
         gemm(w.beta, PA, n, ab_b, D.v_heads);
-        if (n >= 16) {
+        if (n >= 16 && pf_tpep_try_gdn_conv_ampere(I.cfg.device, I.cfg.card.cc_major, hk, rk, gk, I.d_slots, I.P, w.gl,
+                                                   qkvb, w.conv_w, D, n, conv_out, cs)) {
+          // Stage A4 Ampere fast GDN conv launched
+        } else if (n >= 16) {
           pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
               hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
         } else {
@@ -2760,19 +2895,33 @@ struct Prefiller::Impl {
         VX_CK(cudaGetLastError());
       }
       stamp(R.stamp_i);
-      static const bool sh_before_wait = [] {
+      static const int sh_before_wait_env = [] {
         const char* s = std::getenv("VX_PF_SHARED_BEFORE_WAIT");
-        return s && *s && std::atoi(s) != 0;
+        return (s && *s) ? (std::atoi(s) != 0 ? 1 : 0) : -1;
       }();
+      const bool sh_before_wait = (sh_before_wait_env >= 0) ? (sh_before_wait_env != 0) : (!tpep && !pf_repro_or_exact());
       // Do not overwrite PA.raw_x before routed F32 exact GEMM reads it.
       const bool sh_early = sh_before_wait && !waited && !sbuf.empty() && !(w.t_gu == T_F32 && !pf_f32_tc_active());
       if (sh_early) {
         const int fs = w.gate_sh.nrows;
         gemm(w.gate_sh, PA, n_f, gs, fs);
         gemm(w.up_sh, PA, n_f, us, fs);
-        silu_mul_kernel<<<dim3((fs + 255) / 256, std::min(n_f, 65535)), 256, 0, cs>>>(hk_f, gs, us, fs, hs, n_f);
-        VX_CK(cudaGetLastError());
-        prep(hs, fs, fs, n_f, PA);
+        const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
+        const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
+        const bool w_dsh_sup = pf_tpep_cublas_fmt_supported(w.down_sh.type);
+        const bool skip_hs_f32 =
+            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup &&
+            !pf_tpep_device_shared(I.cfg.device) &&
+            ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
+            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
+        if (hs_fused_xhi) {
+          pf_silu_mul_f16_fused(I.cfg.device, hk_f, gs, us, fs, n_f, hs, !eff_hilo(), cs, skip_hs_f32);
+        } else {
+          silu_mul_kernel<<<dim3((fs + 255) / 256, std::min(n_f, 65535)), 256, 0, cs>>>(hk_f, gs, us, fs, hs, n_f);
+          VX_CK(cudaGetLastError());
+        }
+        prep_dense(hs, fs, fs, n_f, PA, w_dsh_e, w_dsh_sup, hs_fused_xhi && !eff_hilo());
+        ffn_pa_prepped_full = false;
         gemm(w.down_sh, PA, n_f, ds, D.H);
       }
       if (!waited) {  // the layer's streamed experts
@@ -2788,6 +2937,8 @@ struct Prefiller::Impl {
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs);
         if (!used_fitq_cublas_moe) {
+        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx)
+          fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
           if (!ffn_pa_prepped_full) {
             prep(mixed, D.H, D.H, n_f, PA);
             ffn_pa_prepped_full = true;
@@ -2803,6 +2954,8 @@ struct Prefiller::Impl {
         }
       }
       if (!used_fitq_cublas_moe) {
+        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx)
+          fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
         const unsigned gy = static_cast<unsigned>(std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + (tpep ? n_ep_local : D.n_expert)));
         PfGemmArgs a{};
         a.row_bytes = w.slab_gu / D.ff;
@@ -3482,6 +3635,28 @@ struct Prefiller::Impl {
         }
       }
     } cublas_active_guard(I.cfg.device, R.fast_cublas_on);
+    struct RunExtWsGuard {
+      int dev = -1;
+      bool bound = false;
+      RunExtWsGuard(int d, bool allow, const PfFitqImmaExtWs* fw, const PfGdnAmpereExtWs* gw, const PfQ8ImmaExtWs* qw)
+          : dev(d), bound(allow) {
+        if (bound) {
+          pf_ampere_fitq_imma_bind_ext_ws(dev, fw);
+          pf_ampere_gdn_bind_ext_ws(dev, gw);
+          pf_ampere_q8_imma_bind_ext_ws(dev, qw);
+        }
+      }
+      ~RunExtWsGuard() {
+        if (bound) {
+          pf_ampere_fitq_imma_bind_ext_ws(dev, nullptr);
+          pf_ampere_gdn_bind_ext_ws(dev, nullptr);
+          pf_ampere_q8_imma_bind_ext_ws(dev, nullptr);
+        }
+      }
+    } ext_ws_guard(I.cfg.device, !pf_tpep_device_shared(I.cfg.device),
+                   fitq_imma_ws_on ? &ext_fitq_ws : nullptr,
+                   ext_gdn_ws.base ? &ext_gdn_ws : nullptr,
+                   ext_q8_ws.base ? &ext_q8_ws : nullptr);
     try {
     R.ahead = prep_ahead && layers >= run_layers_left();  // P: only when this call runs every layer left
     for (int k = 0; k < layers && R.pi < R.passes.size(); ++k) {
@@ -3536,6 +3711,7 @@ struct Prefiller::Impl {
     VX_CK(cudaEventRecord(R.ev_gpu1, cs));
     VX_CK(cudaStreamSynchronize(cs));
     VX_CK(cudaStreamSynchronize(ks));
+    if (!tpep || tpep_view.rank == 0) pf_tpep_prof_dump("run_finish");
     if (tpep && tpep_timeout) {
       unsigned long long to = 0;
       VX_CK(cudaMemcpy(&to, tpep_timeout, sizeof(to), cudaMemcpyDeviceToHost));
@@ -4008,13 +4184,12 @@ struct Prefiller::Impl {
       VX_CK(cudaMemcpy(n_tiles, &ntl, 4, cudaMemcpyHostToDevice));
       VX_CK(cudaMemcpy(order, ord.data(), ord.size() * 4, cudaMemcpyHostToDevice));
       VX_CK(cudaMemcpy(wts, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice));
-      VX_CK(cudaMemset(yfx, 0, sizeof(unsigned long long) * ntk * M));
       // the model's down mapping: x row = cell, output row = cell / n_used (10 ranks of a token into one row)
       PfGemmArgs a = args(w, P1);
       a.w_off = 0;
       a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
       a.x_div = 1, a.o_div = D.n_used;  // the model's down mapping: the cell's h in, the token's row out
-      a.mode = PF_OUT_FX, a.yfx = yfx, a.wts = wts;
+      a.mode = PF_OUT_FX, a.wts = wts;
       unsigned long long* fx = nullptr;
       VX_CK(cudaMalloc(&fx, sizeof(unsigned long long) * ntk * M));
       VX_CK(cudaMemset(fx, 0, sizeof(unsigned long long) * ntk * M));
@@ -4923,7 +5098,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.chunk = c;
         tc.sub = s;
         tc.idx_tc = idx_tc_on;
-        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max);
+        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, e.cfg.card.cc_major);
       };
       auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
@@ -5083,13 +5258,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         const size_t gdn_b = 4u * s * (2u * static_cast<size_t>(D.conv_dim) + 3u * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd) + 2u * static_cast<size_t>(D.v_heads));
         const size_t qsa_b = 4u * s * (3u * qq + 2u * static_cast<size_t>(D.kv_heads) * static_cast<size_t>(D.hd) + 2u * static_cast<size_t>(D.ix_heads) * static_cast<size_t>(D.ix_dim) + static_cast<size_t>(D.ix_dim));
         const size_t moe_b = 4u * (2u * cpos * static_cast<size_t>(D.ff) + s * (3u * static_cast<size_t>(fs) + static_cast<size_t>(D.H) + static_cast<size_t>(D.HC)));
-        const size_t hc_b = e.tp_dense_active ? 4u * s * (2u * static_cast<size_t>(D.HCH) + static_cast<size_t>(D.HC)) : 0u;
+        const size_t hc_b = 4u * s * (2u * static_cast<size_t>(D.HCH) + static_cast<size_t>(D.HC));
         const size_t pa_b = (s + 8u) * kmax * 2u * hilo_mul + s * (kmax / 32u + 1u) * 4u;
         const size_t pb_b = (cpos + 8u) * static_cast<size_t>(D.ff) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.ff) / 32u + 1u) * 4u;
         const size_t pg_b = (cpos + 8u) * static_cast<size_t>(D.H) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.H) / 32u + 1u) * 4u;
         const size_t misc_s = 4u * s * (static_cast<size_t>(low) + static_cast<size_t>(D.HC) + 3u * static_cast<size_t>(D.H) + static_cast<size_t>(D.n_expert) + 2u * static_cast<size_t>(D.H / tw) + 4u) +
-                              8u * s * static_cast<size_t>(D.H) + 8u * cells + 4u * cpos +
-                              (!e.tp_dense_active ? 8u * s * static_cast<size_t>(D.HCH) : 0u);
+                              8u * s * static_cast<size_t>(D.H) + 8u * cells + 4u * cpos;
         return fixed_ws + chunk_b + pa_b + pb_b + pg_b + std::max({gdn_b, qsa_b, moe_b, hc_b}) + misc_s;
       };
       const int max_hyb_c = std::min(e.cfg.max_context, 8192);
@@ -5131,7 +5305,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
     }
     while (has_live_budget &&
-           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max) > reserve_budget_b) {
+           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, e.cfg.card.cc_major) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }

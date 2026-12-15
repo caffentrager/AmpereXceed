@@ -253,6 +253,10 @@ struct PfQ8ImmaDev {
   size_t xqs_cap = 0;
   float* x_sc = nullptr;
   size_t xsc_cap = 0;
+  void* ext_base = nullptr;
+  size_t ext_bytes = 0;
+  int32_t* act_x_qs = nullptr;
+  float* act_x_sc = nullptr;
   const float* last_raw_x = nullptr;
   int64_t last_ldx = 0;
   int last_n = 0;
@@ -269,6 +273,15 @@ inline void invalidate_x_cache(int dev) {
   if (dev < 0 || dev >= 64) return;
   auto& D = dev_state(dev);
   std::lock_guard<std::mutex> lk(D.mu);
+  D.last_raw_x = nullptr;
+}
+
+inline void bind_ext_ws(int dev, void* base, size_t bytes) {
+  if (dev < 0 || dev >= 64) return;
+  auto& D = dev_state(dev);
+  std::lock_guard<std::mutex> lk(D.mu);
+  D.ext_base = base;
+  D.ext_bytes = base ? bytes : 0;
   D.last_raw_x = nullptr;
 }
 
@@ -297,27 +310,44 @@ inline bool try_launch_dense_q8_imma(const vx::kern::PfGemmArgs& a, cudaStream_t
   std::lock_guard<std::mutex> lk(D.mu);
   const size_t xqs_need = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K >> 2);
   const size_t xsc_need = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K >> 5);
-  if (D.xqs_cap < xqs_need || D.xsc_cap < xsc_need) {
-    size_t free_b = 0, tot_b = 0;
-    const size_t need_b = xqs_need * sizeof(int32_t) + xsc_need * sizeof(float);
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < need_b + (32ULL << 20)) {
-      (void)cudaGetLastError();
-      return false;
-    }
-    auto grow = [&](auto*& ptr, size_t& cap, size_t need) -> bool {
-      if (cap >= need) return true;
-      using T = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
-      T* np = nullptr;
-      if (cudaMalloc(&np, need * sizeof(T)) != cudaSuccess) {
+  const size_t xqs_b = ((xqs_need * sizeof(int32_t)) + 255ull) & ~255ull;
+  const size_t xsc_b = ((xsc_need * sizeof(float)) + 255ull) & ~255ull;
+  int32_t* use_qs = nullptr;
+  float* use_sc = nullptr;
+  if (D.ext_base && xqs_b + xsc_b <= D.ext_bytes) {
+    uint8_t* ep = reinterpret_cast<uint8_t*>(D.ext_base);
+    use_qs = reinterpret_cast<int32_t*>(ep);
+    use_sc = reinterpret_cast<float*>(ep + xqs_b);
+  } else {
+    if (D.xqs_cap < xqs_need || D.xsc_cap < xsc_need) {
+      size_t free_b = 0, tot_b = 0;
+      const size_t need_b = xqs_need * sizeof(int32_t) + xsc_need * sizeof(float);
+      if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < need_b + (32ULL << 20)) {
         (void)cudaGetLastError();
         return false;
       }
-      if (ptr) (void)cudaFree(ptr);
-      ptr = np;
-      cap = need;
-      return true;
-    };
-    if (!grow(D.x_qs, D.xqs_cap, xqs_need) || !grow(D.x_sc, D.xsc_cap, xsc_need)) return false;
+      auto grow = [&](auto*& ptr, size_t& cap, size_t need) -> bool {
+        if (cap >= need) return true;
+        using T = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
+        T* np = nullptr;
+        if (cudaMalloc(&np, need * sizeof(T)) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+        if (ptr) (void)cudaFree(ptr);
+        ptr = np;
+        cap = need;
+        return true;
+      };
+      if (!grow(D.x_qs, D.xqs_cap, xqs_need) || !grow(D.x_sc, D.xsc_cap, xsc_need)) return false;
+      D.last_raw_x = nullptr;
+    }
+    use_qs = D.x_qs;
+    use_sc = D.x_sc;
+  }
+  if (use_qs != D.act_x_qs || use_sc != D.act_x_sc) {
+    D.act_x_qs = use_qs;
+    D.act_x_sc = use_sc;
     D.last_raw_x = nullptr;
   }
 
@@ -326,7 +356,7 @@ inline bool try_launch_dense_q8_imma(const vx::kern::PfGemmArgs& a, cudaStream_t
   if (!hit) {
     const int64_t total_b = static_cast<int64_t>(a.n_tok) * static_cast<int64_t>(a.K >> 5);
     const unsigned qg = static_cast<unsigned>((total_b + 7) / 8);
-    pf_q8_imma_quant_x_kernel<<<qg, 256, 0, s>>>(a.raw_x, a.raw_ldx, a.n_tok, a.K, D.x_qs, D.x_sc);
+    pf_q8_imma_quant_x_kernel<<<qg, 256, 0, s>>>(a.raw_x, a.raw_ldx, a.n_tok, a.K, use_qs, use_sc);
     D.last_raw_x = a.raw_x;
     D.last_ldx = a.raw_ldx;
     D.last_n = a.n_tok;
@@ -337,7 +367,7 @@ inline bool try_launch_dense_q8_imma(const vx::kern::PfGemmArgs& a, cudaStream_t
   const dim3 grid(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 31) / 32));
   pf_q8_imma_gemm_kernel<<<grid, 128, 0, s>>>(
       reinterpret_cast<const uint8_t*>(a.w) + a.w_off, a.row_bytes,
-      D.x_qs, D.x_sc, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+      use_qs, use_sc, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
   return true;
 }
 

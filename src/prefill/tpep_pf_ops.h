@@ -65,14 +65,54 @@ void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_clear_moe_ntiles(int dev);
 bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
 void pf_tpep_prof_set_dev(int dev);
+void pf_tpep_prof_dump(const char* tag);
 void pf_tpep_shared_device_enter(int dev);
 void pf_tpep_shared_device_leave(int dev);
 bool pf_tpep_device_shared(int dev);
+bool pf_tpep_can_hc_f16_io(int dev, int n_tok, int K, int up_k, size_t max_w_elems, uint32_t inject_type, cudaStream_t s);
+void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s);
+
+// Stage A1 unified external S4 workspace slices (eliminates 415 MB side-channel cudaMalloc fallback cliffs).
+struct PfFitqImmaExtWs {
+  void* xq = nullptr;
+  size_t xq_bytes = 0;
+  void* hq = nullptr;
+  size_t hq_bytes = 0;
+  __half* y_f16 = nullptr;
+  size_t y_elems = 0;
+  int32_t* inv_pos = nullptr;
+  size_t inv_elems = 0;
+  void* chunks = nullptr;
+  int chunks_cap = 0;
+  int32_t* meta = nullptr;  // >= 16 int32_t
+};
+void pf_ampere_fitq_imma_bind_ext_ws(int dev, const PfFitqImmaExtWs* ws);
+bool pf_ampere_fitq_imma_env_enabled(int dev);
+
+struct PfGdnAmpereExtWs {
+  void* base = nullptr;
+  size_t bytes = 0;
+};
+void pf_ampere_gdn_bind_ext_ws(int dev, const PfGdnAmpereExtWs* ws);
+
+struct PfQ8ImmaExtWs {
+  void* base = nullptr;
+  size_t bytes = 0;
+};
+void pf_ampere_q8_imma_bind_ext_ws(int dev, const PfQ8ImmaExtWs* ws);
+
+// Stage A4 hook: optional Ampere transposed head-major GDN conv (returns false -> default pf_gdn_conv_tiled_kernel).
+bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,
+                                 const int32_t* gfirst, const exec::RequestSlot* slots, kern::Pools p, int gl,
+                                 const float* qkv, const float* conv_w, kern::Dims d, int n_rows,
+                                 float* conv_out, cudaStream_t s);
 
 // Patch 15e 16B-aligned Split-Q8_0 (Q8S) Volta TC GEMM (bit-identical to pf_gemm_kernel<T_Q8_0>)
 void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);
 // FP16-output cuBLAS fast path for hc.up (writes __half[n * HCH] directly = half write BW + FP16 TC epilogue)
 bool pf_hc_up_q8s_f16_out(int dev, const kern::PfGemmArgs& a, __half* y_f16, cudaStream_t s);
+bool pf_hc_up_mix_q8s_f16_fused(int dev, const exec::WindowHeader* hdr, const kern::PfGemmArgs& a,
+                                const __half* normed_f16, kern::Dims d, float* mixed, cudaStream_t s);
 
 // TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560) and native Ampere 2-stage m16n8k16 GDN
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
@@ -152,6 +192,7 @@ void pf_silu_mul_f16_fused(int dev, const exec::WindowHeader* hdr, const float* 
 void pf_inject_v4_fused(const exec::WindowHeader* hdr, const float* y, const float* inj,
                         kern::Dims d, int n, float* hyper, cudaStream_t s);
 bool pf_ampere_q8_imma_try_dense(const kern::PfGemmArgs& a, cudaStream_t s, int cc);
+bool pf_ampere_dense_imma_try(uint32_t type, const kern::PfGemmArgs& a, cudaStream_t s, int cc);
 
 // Dynamic-row SiLU*mul (supports in-place h == g) and dynamic-row prep_x gated on n_tiles[1]
 void pf_tpep_silu_mul_dyn(const float* g, const float* u, int ff, float* h, int max_npos,

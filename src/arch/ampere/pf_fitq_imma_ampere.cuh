@@ -109,6 +109,12 @@ __device__ __forceinline__ void quant_act128_reg(float v0, float v1, float v2, f
   }
 }
 
+__device__ __forceinline__ float fast_i2f_s32_exact22(int32_t x) {
+  // Bit-exact int32 -> float for |x| <= 2^22 = 4,194,304 (max FITQ K=128 dot product even for T5 is 2,747,264).
+  // Emits 2-cycle IADD3 + 2-cycle FADD instead of 8-cycle XU-pipe I2FP on sm_86.
+  return __uint_as_float(static_cast<uint32_t>(x) + 0x4B400000u) - 12582912.0f;
+}
+
 __device__ __forceinline__ float smem_fitq_d(const uint32_t* sm_u32, bool odd) {
   const uint32_t w0 = sm_u32[0];
   return quant::fitq::f16_to_f32(static_cast<uint16_t>(odd ? (w0 >> 16) : (w0 & 0xFFFFu)));
@@ -338,7 +344,7 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_inv_pos_from_chunks_ke
 }
 
 // Step 2: 100% GPU-driven chunk builder (0 cudaStreamSynchronize!). Splits each active expert's tokens into N<=64 chunks
-// and resets persistent work cursors for both gate_up and down launches.
+// in 3-pass LPT order (>32, 17..32, 1..16) to eliminate persistent tail wave stalls, and resets work cursors.
 __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
     const int32_t* __restrict__ fill_cnt, const int32_t* __restrict__ off,
     const uint64_t* __restrict__ eptr, int ep_lo, int n_local, int max_chunks,
@@ -347,21 +353,27 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
   if (threadIdx.x == 0) {
     int nc = 0;
     bool any_missing = false;
-    for (int e = 0; e < n_local; ++e) {
-      const int c = fill_cnt[e];
-      if (c <= 0) continue;
-      const uint64_t ptr = eptr[ep_lo + e];
-      if (ptr == 0ull) {
-        any_missing = true;
-        continue;
-      }
-      const int base_pos = off[e];
-      for (int t0 = 0; t0 < c; t0 += kNTile) {
-        if (nc < max_chunks) {
-          chunks[nc].ptr = ptr;
-          chunks[nc].pos_start = base_pos + t0;
-          chunks[nc].ntok = min(kNTile, c - t0);
-          ++nc;
+#pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+      const int lo = (pass == 0) ? 33 : ((pass == 1) ? 17 : 1);
+      const int hi = (pass == 0) ? kNTile : ((pass == 1) ? 32 : 16);
+      for (int e = 0; e < n_local; ++e) {
+        const int c = fill_cnt[e];
+        if (c <= 0) continue;
+        const uint64_t ptr = eptr[ep_lo + e];
+        if (ptr == 0ull) {
+          if (pass == 0) any_missing = true;
+          continue;
+        }
+        const int base_pos = off[e];
+        for (int t0 = 0; t0 < c; t0 += kNTile) {
+          const int nt = min(kNTile, c - t0);
+          if (nt >= lo && nt <= hi && nc < max_chunks) {
+            chunks[nc].ptr = ptr;
+            chunks[nc].pos_start = base_pos + t0;
+            chunks[nc].ntok = nt;
+            ++nc;
+          }
         }
       }
     }
@@ -372,16 +384,32 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
   }
 }
 
+template <int BB>
+__host__ __device__ inline constexpr int fitq_dn_w_stride_u32() {
+  constexpr int kMaxN16 = (14 + BB + 15) >> 4;
+  // For T5 (BB=82, kMaxN16=6 -> 24 u32), omit the +4 bank-pad so layouts stay <= 46.5 KiB
+  // (2 CTAs/SM on sm_86 100 KiB SMEM instead of dropping to 1 CTA/SM).
+  if constexpr (BB >= 80) return kMaxN16 * 4;
+  return ((kMaxN16 & 1) == 0) ? (kMaxN16 * 4 + 4) : (kMaxN16 * 4);
+}
+
 template <int FTYPE>
 struct alignas(16) GuSmemLayout {
   static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
-  static constexpr int W_STRIDE = fitq_w_stride_u32<BB>();
+  static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB>();
   uint32_t w[2][8][16][W_STRIDE];
   uint32_t q[8][128];
-  __nv_bfloat16 h[kNTile][128];   // BF16 gate stash (exact FP32 exponent range) -> <=50.1 KiB = 2 CTAs/SM on sm_86
-  int32_t x_qs[kNTile][32];       // 16B-aligned XOR-swizzled rows (0 bank conflicts, saves 1 KiB SMEM)
-  float x_sc[kNTile];
-  float x_sum[kNTile];
+  union alignas(16) {
+    __nv_bfloat16 h[kNTile][128];     // 16,384 B: BF16 gate stash (Pass 0 end & Pass 1)
+    struct {
+      int32_t x_qs1[kNTile][32];      //  8,192 B: Pass 0 double-buffered x_qs (reuses h, 0 sync x-stalls!)
+      float x_sc1[kNTile];
+      float x_sum1[kNTile];
+    } xb1;
+  } m;
+  int32_t x_qs0[kNTile][32];          //  8,192 B: XOR-swizzled x_qs (0 bank conflicts, ldmatrix.x4!)
+  float x_sc0[kNTile];
+  float x_sum0[kNTile];
   uint8_t lead[2][8][16];
   int16_t tok[kNTile];
   int s_work;
@@ -393,7 +421,7 @@ static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T4>) <= 50176, "GuSmemLayou
 template <int FTYPE>
 struct alignas(16) DnSmemLayout {
   static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
-  static constexpr int W_STRIDE = fitq_w_stride_u32<BB>();
+  static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB>();
   union alignas(16) SmemD {
     struct alignas(16) {
       uint32_t w[2][8][16][W_STRIDE];
@@ -402,11 +430,13 @@ struct alignas(16) DnSmemLayout {
     } k;
     __half y[kNTile][136];  // 16B-aligned rows (272 B) for coalesced uint4 epilogue stores
   } u;
-  int32_t x_qs[2][kNTile][36];
+  int32_t x_qs[2][kNTile][32];  // 16B-aligned XOR-swizzled rows (0 bank conflicts, saves 2 KiB SMEM)
   float x_sc[2][kNTile];
   float x_sum[2][kNTile];
   int s_work;
 };
+static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T4>) <= 50176, "DnSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T5>) <= 50176, "DnSmemLayout<T5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 
 // Step 3: Persistent Fused Gate+Up -> SiLU*Mul -> FWHT128 -> FitqAct128 IMMA m16n8k32 kernel (624 TOPS).
 //   - 256 threads (8 warps): M_TILE = 128 (1 FWHT128 block of ff), N_TILE = 64 (8 N-tiles of 8 tokens).
@@ -454,6 +484,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     const uint8_t* base = reinterpret_cast<const uint8_t*>(ch.ptr);
     const int pos_start = ch.pos_start;
     const int ntok = ch.ntok;
+    const int np_lim = (ntok + 15) >> 4;
     const int m_base = b128 * 128;
     const int row_base = m_base + warp * 16;
 
@@ -477,27 +508,86 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
       }
     };
 
-    auto stage_x = [&](int blk) {
+    auto stage_x_buf = [&](int blk, int32_t (&xqs)[kNTile][32], float (&xsc)[kNTile], float (&xsm)[kNTile]) {
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
+        if (u == 1 && ntok <= 32) break;
         const int r = g8 + 32 * u;
         const int tok = sm.tok[r];
         const int sw_l8 = l8 ^ (r & 7);
         if (tok >= 0) {
           const PfFitqAct128* ax = xq + static_cast<int64_t>(tok) * nb_h + blk;
-          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[r]) + sw_l8,
+          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(xqs[r]) + sw_l8,
                                    reinterpret_cast<const uint4*>(ax->qs) + l8);
           if (l8 == 0) {
             const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
-            sm.x_sc[r] = ss.x;
-            sm.x_sum[r] = ss.y;
+            xsc[r] = ss.x;
+            xsm[r] = ss.y;
           }
         } else {
-          reinterpret_cast<uint4*>(sm.x_qs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
+          reinterpret_cast<uint4*>(xqs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
           if (l8 == 0) {
-            sm.x_sc[r] = 0.0f;
-            sm.x_sum[r] = 0.0f;
+            xsc[r] = 0.0f;
+            xsm[r] = 0.0f;
           }
+        }
+      }
+    };
+
+    auto run_imma_block = [&](int wcur, const int32_t (&xqs)[kNTile][32], const float (&xsc)[kNTile],
+                              const float (&xsm)[kNTile], float (&acc)[kNTiles8][4]) {
+      const uint8_t ld_dec = sm.lead[wcur][warp][dec_row];
+      const uint32_t* w_dec = sm.w[wcur][warp][dec_row] + (ld_dec >> 2);
+      const bool odd_dec = (ld_dec & 2u) != 0;
+      int32_t id[kNTiles8][4];
+#pragma unroll
+      for (int nt = 0; nt < kNTiles8; ++nt) {
+        id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
+      }
+#pragma unroll
+      for (int s32 = 0; s32 < 4; ++s32) {
+        uint32_t q[4];
+        decode_4steps_smem<FTYPE>(w_dec, odd_dec, 2 * s32 + dec_hi, q);
+        reinterpret_cast<uint4*>(sm.q[warp])[lane] = make_uint4(q[0], q[1], q[2], q[3]);
+        __syncwarp();
+        const uint32_t a0 = sm.q[warp][lane];
+        const uint32_t a1 = sm.q[warp][32 + lane];
+        const uint32_t a2 = sm.q[warp][64 + lane];
+        const uint32_t a3 = sm.q[warp][96 + lane];
+        __syncwarp();
+        const int half_c = (lane >> 3) & 1;
+        const int row_l = lane & 7;
+        const int c16_sw = (2 * s32 + half_c) ^ row_l;
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+          if (np < np_lim) {
+            const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
+            uint32_t xb[4];
+            vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(xqs[ldm_row]) + c16_sw);
+            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
+                                            a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
+            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
+                                            a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
+          }
+        }
+      }
+      const uint8_t ld_lo = sm.lead[wcur][warp][g_id];
+      const uint8_t ld_hi = sm.lead[wcur][warp][g_id + 8];
+      const float sc_lo = smem_fitq_d(sm.w[wcur][warp][g_id] + (ld_lo >> 2), (ld_lo & 2u) != 0);
+      const float sc_hi = smem_fitq_d(sm.w[wcur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles8; ++nt) {
+        if ((nt >> 1) < np_lim) {
+          const int c0 = 8 * nt + 2 * t_id;
+          const int c1 = c0 + 1;
+          const float as0 = xsc[c0];
+          const float am0 = xsm[c0];
+          const float as1 = xsc[c1];
+          const float am1 = xsm[c1];
+          acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
+          acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
+          acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
+          acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
         }
       }
     };
@@ -505,123 +595,101 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     const int r_lo = warp * 16 + g_id;
     const int r_hi = r_lo + 8;
 
-    // Two-pass Gate -> Up (single 32-reg accumulator -> 0 local spills on sm_80, 2 CTAs/SM in 74.5 KB SMEM!):
-    // Gate FP32 result is stashed in sm.h[64][129]; Up pass re-reads L2-hot xq and fuses SiLU(g)*u in-place.
-#pragma unroll 1
-    for (int pass = 0; pass < 2; ++pass) {
-      const int64_t mat_off = (pass == 0) ? 0 : up_off;
-      stage_w(0, mat_off, 0);
-      stage_x(0);
+    // Pass 0 (Gate): branchless compile-time double-buffered x_qs reusing m.h union + ldmatrix.x4 + fast_i2f (2 CTAs/SM!)
+    {
+      stage_w(0, 0, 0);
+      stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
       vx::gpu::cp_async_commit();
-      vx::gpu::cp_async_wait<0>();
-      __syncthreads();
-
       float acc[kNTiles8][4];
 #pragma unroll
       for (int nt = 0; nt < kNTiles8; ++nt) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) acc[nt][k] = 0.0f;
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
       }
+      for (int b = 0; b < nb_h; b += 2) {
+        if (b + 1 < nb_h) {
+          stage_w(b + 1, 0, 1);
+          stage_x_buf(b + 1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1);
+          vx::gpu::cp_async_commit();
+          vx::gpu::cp_async_wait<1>();
+        } else {
+          vx::gpu::cp_async_wait<0>();
+        }
+        __syncthreads();
+        run_imma_block(0, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
+        __syncthreads();
+        if (b + 1 < nb_h) {
+          if (b + 2 < nb_h) {
+            stage_w(b + 2, 0, 0);
+            stage_x_buf(b + 2, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<1>();
+          } else {
+            vx::gpu::cp_async_wait<0>();
+          }
+          __syncthreads();
+          run_imma_block(1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1, acc);
+          __syncthreads();
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < kNTiles8; ++nt) {
+        const int c0 = 8 * nt + 2 * t_id;
+        const int c1 = c0 + 1;
+        if (c0 < ntok) {
+          sm.m.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
+          sm.m.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
+        }
+        if (c1 < ntok) {
+          sm.m.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
+          sm.m.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
+        }
+      }
+      __syncthreads();
+    }
 
+    // Pass 1 (Up): L2-hot x_qs0 + double-buffered w + ldmatrix.x4 + fast_i2f -> fused SiLU(g)*u
+    {
+      stage_w(0, up_off, 0);
+      stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+      vx::gpu::cp_async_commit();
+      vx::gpu::cp_async_wait<0>();
+      __syncthreads();
+      float acc[kNTiles8][4];
+#pragma unroll
+      for (int nt = 0; nt < kNTiles8; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+      }
       for (int b = 0; b < nb_h; ++b) {
         const int cur = b & 1;
         const int nxt = cur ^ 1;
         if (b + 1 < nb_h) {
-          stage_w(b + 1, mat_off, nxt);
+          stage_w(b + 1, up_off, nxt);
           vx::gpu::cp_async_commit();
         }
-
-        const uint8_t ld_dec = sm.lead[cur][warp][dec_row];
-        const uint32_t* w_dec = sm.w[cur][warp][dec_row] + (ld_dec >> 2);
-        const bool odd_dec = (ld_dec & 2u) != 0;
-        int32_t id[kNTiles8][4];
-#pragma unroll
-        for (int nt = 0; nt < kNTiles8; ++nt) {
-          id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
-        }
-#pragma unroll
-        for (int s32 = 0; s32 < 4; ++s32) {
-          uint32_t q[4];
-          decode_4steps_smem<FTYPE>(w_dec, odd_dec, 2 * s32 + dec_hi, q);
-          reinterpret_cast<uint4*>(sm.q[warp])[lane] = make_uint4(q[0], q[1], q[2], q[3]);
-          __syncwarp();
-          const uint32_t a0 = sm.q[warp][lane];
-          const uint32_t a1 = sm.q[warp][32 + lane];
-          const uint32_t a2 = sm.q[warp][64 + lane];
-          const uint32_t a3 = sm.q[warp][96 + lane];
-          __syncwarp();
-          const int k0 = 8 * s32 + t_id;
-          const int k1 = k0 + 4;
-          const int sw_k = (g_id & 7) << 2;
-          const int k0_sw = k0 ^ sw_k;
-          const int k1_sw = k1 ^ sw_k;
-#pragma unroll
-          for (int nt = 0; nt < kNTiles8; ++nt) {
-            const int col_g = 8 * nt + g_id;
-            const int32_t b0 = sm.x_qs[col_g][k0_sw];
-            const int32_t b1 = sm.x_qs[col_g][k1_sw];
-            vx::gpu::mma_m16n8k32_s32_u8_s8(id[nt][0], id[nt][1], id[nt][2], id[nt][3], a0, a1, a2, a3, b0, b1);
-          }
-        }
-        const uint8_t ld_lo = sm.lead[cur][warp][g_id];
-        const uint8_t ld_hi = sm.lead[cur][warp][g_id + 8];
-        const float sc_lo = smem_fitq_d(sm.w[cur][warp][g_id] + (ld_lo >> 2), (ld_lo & 2u) != 0);
-        const float sc_hi = smem_fitq_d(sm.w[cur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
-#pragma unroll
-        for (int nt = 0; nt < kNTiles8; ++nt) {
-          const int c0 = 8 * nt + 2 * t_id;
-          const int c1 = c0 + 1;
-          const float as0 = sm.x_sc[c0];
-          const float am0 = sm.x_sum[c0];
-          const float as1 = sm.x_sc[c1];
-          const float am1 = sm.x_sum[c1];
-          acc[nt][0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][0])) * (sc_lo * as0);
-          acc[nt][1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][1])) * (sc_lo * as1);
-          acc[nt][2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][2])) * (sc_hi * as0);
-          acc[nt][3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][3])) * (sc_hi * as1);
-        }
-
+        run_imma_block(cur, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
         if (b + 1 < nb_h) {
           __syncthreads();
-          stage_x(b + 1);
+          stage_x_buf(b + 1, sm.x_qs0, sm.x_sc0, sm.x_sum0);
           vx::gpu::cp_async_commit();
           vx::gpu::cp_async_wait<0>();
           __syncthreads();
         }
       }
-
-      if (pass == 0) {
 #pragma unroll
-        for (int nt = 0; nt < kNTiles8; ++nt) {
-          const int c0 = 8 * nt + 2 * t_id;
-          const int c1 = c0 + 1;
-          if (c0 < ntok) {
-            sm.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
-            sm.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
-          }
-          if (c1 < ntok) {
-            sm.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
-            sm.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
-          }
+      for (int nt = 0; nt < kNTiles8; ++nt) {
+        const int c0 = 8 * nt + 2 * t_id;
+        const int c1 = c0 + 1;
+        if (c0 < ntok) {
+          const float g0 = __bfloat162float(sm.m.h[c0][r_lo]);
+          const float g2 = __bfloat162float(sm.m.h[c0][r_hi]);
+          sm.m.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
+          sm.m.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
         }
-        __syncthreads();
-      } else {
-#pragma unroll
-        for (int nt = 0; nt < kNTiles8; ++nt) {
-          const int c0 = 8 * nt + 2 * t_id;
-          const int c1 = c0 + 1;
-          if (c0 < ntok) {
-            const float g0 = __bfloat162float(sm.h[c0][r_lo]);
-            const float g2 = __bfloat162float(sm.h[c0][r_hi]);
-            sm.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
-            sm.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
-          }
-          if (c1 < ntok) {
-            const float g1 = __bfloat162float(sm.h[c1][r_lo]);
-            const float g3 = __bfloat162float(sm.h[c1][r_hi]);
-            sm.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
-            sm.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
-          }
+        if (c1 < ntok) {
+          const float g1 = __bfloat162float(sm.m.h[c1][r_lo]);
+          const float g3 = __bfloat162float(sm.m.h[c1][r_hi]);
+          sm.m.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
+          sm.m.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
         }
       }
     }
@@ -631,7 +699,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     for (int u = 0; u < 8; ++u) {
       const int t = warp + 8 * u;
       if (t < ntok) {
-        const __nv_bfloat16* hr = sm.h[t] + lane * 4;
+        const __nv_bfloat16* hr = sm.m.h[t] + lane * 4;
         quant_act128_reg(__bfloat162float(hr[0]), __bfloat162float(hr[1]),
                          __bfloat162float(hr[2]), __bfloat162float(hr[3]), lane,
                          hq + static_cast<int64_t>(pos_start + t) * nb_ff + b128);
@@ -688,6 +756,8 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
     const uint8_t* base_dn = reinterpret_cast<const uint8_t*>(ch.ptr) + down_off;
     const int pos_start = ch.pos_start;
     const int ntok = ch.ntok;
+    const int np_lim = (ntok + 15) >> 4;
+    const int nt_lim = (ntok + 7) >> 3;
     const int row_base = mt * 128 + warp * 16;
 
     auto stage_blk = [&](int blk, int stg) {
@@ -700,10 +770,12 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
       }
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
+        if (u == 1 && ntok <= 32) break;
         const int r = g8 + 32 * u;
+        const int sw_l8 = l8 ^ (r & 7);
         if (r < ntok) {
           const PfFitqAct128* ah = hq + static_cast<int64_t>(pos_start + r) * nb_ff + blk;
-          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[stg][r]) + l8,
+          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[stg][r]) + sw_l8,
                                    reinterpret_cast<const uint4*>(ah->qs) + l8);
           if (l8 == 0) {
             const float2 ss = __ldg(reinterpret_cast<const float2*>(&ah->scale));
@@ -711,7 +783,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
             sm.x_sum[stg][r] = ss.y;
           }
         } else {
-          reinterpret_cast<uint4*>(sm.x_qs[stg][r])[l8] = make_uint4(0u, 0u, 0u, 0u);
+          reinterpret_cast<uint4*>(sm.x_qs[stg][r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
           if (l8 == 0) {
             sm.x_sc[stg][r] = 0.0f;
             sm.x_sum[stg][r] = 0.0f;
@@ -758,14 +830,22 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
         const uint32_t a2 = sm.u.k.q[warp][64 + lane];
         const uint32_t a3 = sm.u.k.q[warp][96 + lane];
         __syncwarp();
-        const int k0 = 8 * s32 + t_id;
-        const int k1 = k0 + 4;
+        const int half_c = (lane >> 3) & 1;
+        const int row_l = lane & 7;
+        const int c16_sw = (2 * s32 + half_c) ^ row_l;
 #pragma unroll
-        for (int nt = 0; nt < kNTiles8; ++nt) {
-          const int col_g = 8 * nt + g_id;
-          const int32_t b0 = sm.x_qs[cur][col_g][k0];
-          const int32_t b1 = sm.x_qs[cur][col_g][k1];
-          vx::gpu::mma_m16n8k32_s32_u8_s8(id[nt][0], id[nt][1], id[nt][2], id[nt][3], a0, a1, a2, a3, b0, b1);
+        for (int np = 0; np < 4; ++np) {
+          if (np < np_lim) {
+            const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
+            uint32_t xb[4];
+            vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(sm.x_qs[cur][ldm_row]) + c16_sw);
+            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
+                                            a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
+            if (2 * np + 1 < nt_lim) {
+              vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
+                                              a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
+            }
+          }
         }
       }
 
@@ -775,16 +855,18 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
       const float sc_hi = smem_fitq_d(sm.u.k.w[cur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
 #pragma unroll
       for (int nt = 0; nt < kNTiles8; ++nt) {
-        const int c0 = 8 * nt + 2 * t_id;
-        const int c1 = c0 + 1;
-        const float as0 = sm.x_sc[cur][c0];
-        const float am0 = sm.x_sum[cur][c0];
-        const float as1 = sm.x_sc[cur][c1];
-        const float am1 = sm.x_sum[cur][c1];
-        acc[nt][0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][0])) * (sc_lo * as0);
-        acc[nt][1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][1])) * (sc_lo * as1);
-        acc[nt][2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][2])) * (sc_hi * as0);
-        acc[nt][3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][3])) * (sc_hi * as1);
+        if (nt < nt_lim) {
+          const int c0 = 8 * nt + 2 * t_id;
+          const int c1 = c0 + 1;
+          const float as0 = sm.x_sc[cur][c0];
+          const float am0 = sm.x_sum[cur][c0];
+          const float as1 = sm.x_sc[cur][c1];
+          const float am1 = sm.x_sum[cur][c1];
+          acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
+          acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
+          acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
+          acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
+        }
       }
       __syncthreads();
     }
@@ -827,6 +909,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
 
 struct PfFitqImmaDev {
   std::mutex mu;
+  // Owned fallback buffers (only allocated when no unified S4 scratch slice is bound)
   PfFitqAct128* xq = nullptr;
   size_t xq_cap = 0;
   PfFitqAct128* hq = nullptr;
@@ -838,6 +921,26 @@ struct PfFitqImmaDev {
   PfImmaChunk* chunks = nullptr;
   int chunks_cap = 0;
   int32_t* meta = nullptr;  // [3]: n_chunks, gu_cursor, dn_cursor
+  // Active pointers (point to either bound external S4 scratch slice or owned buffers above)
+  PfFitqAct128* act_xq = nullptr;
+  PfFitqAct128* act_hq = nullptr;
+  __half* act_y_f16 = nullptr;
+  int32_t* act_inv_pos = nullptr;
+  PfImmaChunk* act_chunks = nullptr;
+  int act_chunks_cap = 0;
+  int32_t* act_meta = nullptr;
+  // Optional caller-bound external S4 scratch slice (never cudaFree'd here)
+  PfFitqAct128* ext_xq = nullptr;
+  size_t ext_xq_cap = 0;
+  PfFitqAct128* ext_hq = nullptr;
+  size_t ext_hq_cap = 0;
+  __half* ext_y_f16 = nullptr;
+  size_t ext_y_cap = 0;
+  int32_t* ext_inv_pos = nullptr;
+  size_t ext_inv_cap = 0;
+  PfImmaChunk* ext_chunks = nullptr;
+  int ext_chunks_cap = 0;
+  int32_t* ext_meta = nullptr;
   int num_sms = 0;
 };
 
@@ -876,6 +979,19 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
     int sm = 0;
     if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm > 0) S.num_sms = sm;
     else S.num_sms = 80;
+  }
+  // Fast zero-malloc path: use unified S4 scratch slice bound by Prefiller when sufficient.
+  if (S.ext_xq && S.ext_hq && S.ext_y_f16 && S.ext_inv_pos && S.ext_chunks && S.ext_meta &&
+      S.ext_xq_cap >= xq_need && S.ext_hq_cap >= hq_need && S.ext_y_cap >= y_need &&
+      S.ext_inv_cap >= inv_need && S.ext_chunks_cap >= ch_need) {
+    S.act_xq = S.ext_xq;
+    S.act_hq = S.ext_hq;
+    S.act_y_f16 = S.ext_y_f16;
+    S.act_inv_pos = S.ext_inv_pos;
+    S.act_chunks = S.ext_chunks;
+    S.act_chunks_cap = S.ext_chunks_cap;
+    S.act_meta = S.ext_meta;
+    return true;
   }
   if (!S.meta) {
     if (cudaMalloc(&S.meta, 16 * sizeof(int32_t)) != cudaSuccess) {
@@ -928,6 +1044,13 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
       return false;
     }
   }
+  S.act_xq = S.xq;
+  S.act_hq = S.hq;
+  S.act_y_f16 = S.y_f16;
+  S.act_inv_pos = S.inv_pos;
+  S.act_chunks = S.chunks;
+  S.act_chunks_cap = S.chunks_cap;
+  S.act_meta = S.meta;
   return true;
 }
 

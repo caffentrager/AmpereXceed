@@ -5328,6 +5328,104 @@ int main(int argc, char** argv) {
       std::puts("PASS 41 PR #17 Round 3+4 regressions (explicit RQ savings, reproducible Tier 0, --disable kv_fp16 pin, --track-off s4, --prefill-ws-mb/--draft validation, unified effective VRAM, TP+EP/PP topology gating, DFlash2 engine2 DraftPlanOverride) verified");
     }
 
+    // PASS 42: Track A (sm_86 high-speed prefill) invariants:
+    //   42.1: Unified S4 FITQ IMMA + Ampere GDN scratch workspace savings on cc_major >= 8 (!hilo) vs cc_major=7 & hilo=true
+    //   42.2: Strict arch_traits_for isolation (prefer_imma_over_hmma_f32 true ONLY on sm_86/87/89/120, false on sm_80/90/100)
+    //   42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB with Track A unified pf_2buf_bytes
+    {
+      // 42.1: pf_workspace_bytes unified FITQ IMMA + Ampere GDN scratch reduction on cc_major >= 8 (!hilo)
+      {
+        ScopedEnv clear_imma("VX_PF_FITQ_IMMA", nullptr);
+        ScopedEnv clear_mtp("VX_S4_MTP_BATCH", nullptr);
+        vx::gguf::TensorInfo fitq_ti{};
+        fitq_ti.name = "blk.0.ffn_gate_exps.weight";
+        fitq_ti.type = static_cast<uint32_t>(vx::quant::fitq::kFITQ_T4);
+        fitq_ti.shape = {2048ULL, 512ULL, 256ULL};
+        fitq_ti.nbytes = 415'000'000ULL;
+
+        vx::model::ModelBinding mb{};
+        mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.expert_ff = 512;
+        mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.n_head = 16;
+        mb.hp.n_head_kv = 2; mb.hp.key_length = 256; mb.hp.ssm_group = 16;
+        mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_dt_rank = 32;
+        mb.hp.n_vocab = 248320; mb.hp.hc_low_rank = 64;
+        mb.hp.indexer_heads = 16; mb.hp.indexer_key_length = 64;
+        mb.hp.compress_ratios.assign(10, 4);
+        mb.bytes.routed_expert_per_layer = {415'000'000ULL};
+        mb.bytes.mtp = 0ULL;
+        mb.tensors.push_back(vx::model::BoundTensor{&fitq_ti, 0, "ffn_gate_exps", vx::model::Category::RoutedExpert});
+
+        vx::gpu::PfConfig p_hi{}, p_hilo{};
+        p_hi.chunk = 16384; p_hi.sub = 4096; p_hi.bufs = 2; p_hi.hilo = false;
+        p_hilo = p_hi; p_hilo.hilo = true;
+
+        const double ws_sm70_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 7);
+        const double ws_sm86_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8);
+        const double ws_sm86_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hilo, 16896, 1, -1.0, 8);
+
+        check(ws_sm70_hi - ws_sm86_hi > 150'000'000.0,
+              "PASS 42.1: unified FITQ IMMA scratch on cc_major>=8 (!hilo) must save >150 MB net vs cc_major=7 (after budgeting gdn_amp_ws + q8_imma_ws)");
+        check(ws_sm86_hilo > ws_sm70_hi,
+              "PASS 42.1: hilo=true (Repro/Exact) must keep full 2-limb PB/PG workspace and never activate unified !hilo scratch");
+
+        // Verify VX_PF_FITQ_IMMA=0 cleanly disables unified FITQ IMMA scratch savings (~257 MB PB/PG/yfx delta)
+        ScopedEnv disable_imma("VX_PF_FITQ_IMMA", "0");
+        const double ws_sm86_no_imma = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8);
+        check(ws_sm86_no_imma > ws_sm86_hi + 240'000'000.0,
+              "PASS 42.1: VX_PF_FITQ_IMMA=0 must revert pf_workspace_bytes to legacy non-IMMA PB/PG/yfx sizing (>240 MB delta)");
+      }
+
+      // 42.2: Strict arch_traits_for branch isolation for sm_80 (A100 / CMP 170HX) vs sm_86/87/89/120
+      {
+        const auto t_sm70 = vx::gpu::arch_traits_for(700);
+        const auto t_sm80 = vx::gpu::arch_traits_for(800);
+        const auto t_sm86 = vx::gpu::arch_traits_for(860);
+        const auto t_sm87 = vx::gpu::arch_traits_for(870);
+        const auto t_sm89 = vx::gpu::arch_traits_for(890);
+        const auto t_sm90 = vx::gpu::arch_traits_for(900);
+        const auto t_sm100 = vx::gpu::arch_traits_for(1000);
+        const auto t_sm120 = vx::gpu::arch_traits_for(1200);
+        check(!t_sm70.prefer_imma_over_hmma_f32 &&
+                  !t_sm80.prefer_imma_over_hmma_f32 &&
+                  !t_sm90.prefer_imma_over_hmma_f32 &&
+                  !t_sm100.prefer_imma_over_hmma_f32,
+              "PASS 42.2: datacenter sm_80/90/100 (A100/CMP 170HX/H100/B200) and sm_70 must keep prefer_imma_over_hmma_f32 == false");
+        check(t_sm86.prefer_imma_over_hmma_f32 &&
+                  t_sm87.prefer_imma_over_hmma_f32 &&
+                  t_sm89.prefer_imma_over_hmma_f32 &&
+                  t_sm120.prefer_imma_over_hmma_f32,
+              "PASS 42.2: consumer/workstation sm_86/87/89/120 must enable prefer_imma_over_hmma_f32 == true");
+      }
+
+      // 42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB with Stage A1 unified pf_2buf_bytes
+      {
+        auto make_dc_in = [](uint64_t avail_vram) {
+          VramBudgetInput v{};
+          v.vram_avail_bytes = avail_vram;
+          v.dense_bytes = 3'380'000'000ULL;
+          v.dense_rq_eligible_bytes = 1'490'000'000ULL;
+          v.head_rq_eligible_bytes = 540'000'000ULL;
+          v.routed_expert_bytes = 16'650'000'000ULL;
+          v.kv_fp16_bytes = 600'000'000ULL;
+          v.gdn_state_fp32_bytes = 236'000'000ULL;
+          v.runtime_fixed_bytes = 800'000'000ULL;
+          v.pf_2buf_bytes = 2'110'000'000ULL;  // Stage A1 unified 16K workspace
+          v.pf_1buf_bytes = 1'695'000'000ULL;
+          v.draft_full_bytes = 1'250'000'000ULL;
+          v.draft_emb_savings = 680'000'000ULL;
+          v.draft_cb_savings = 310'000'000ULL;
+          return v;
+        };
+        const auto p_a100 = compute_vram_budget_plan(make_dc_in(80'000'000'000ULL));
+        const auto p_cmp = compute_vram_budget_plan(make_dc_in(64'000'000'000ULL));
+        check(p_a100.max_rung_applied == 0 && !p_a100.pf_1buf && p_a100.kv_mode == vx::KvMode::F16 &&
+                  p_cmp.max_rung_applied == 0 && !p_cmp.pf_1buf && p_cmp.kv_mode == vx::KvMode::F16,
+              "PASS 42.3: A100 80GB and CMP 170HX 64GB must remain Tier 0 (max_rung=0, F16 KV, 2-buf) with Stage A1 pf_2buf_bytes");
+      }
+
+      std::puts("PASS 42 Track A sm_86 prefill invariants (unified FITQ IMMA workspace savings, sm_80/sm_86 arch_traits isolation, Tier 0 invariance) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

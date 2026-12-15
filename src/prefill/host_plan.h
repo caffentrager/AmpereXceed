@@ -13,6 +13,7 @@
 
 #include "model/qwen4exp.h"
 #include "prefill/prefill.h"
+#include "quant/fitq.h"
 
 namespace vx::gpu::pf_host {
 
@@ -32,20 +33,79 @@ inline bool pf_should_auto_1buf(double stage_layer_max, uint64_t card_vram) {
 // layer_max_bytes > 0: the largest layer stream measured on the loaded engine (else every routed expert of the largest
 // layer).
 inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfConfig& p, int max_context, int max_requests,
-                          double layer_max_bytes = -1) {
+                          double layer_max_bytes = -1, int cc_major = 0) {
   const auto& h = mb.hp;
   const double H = h.n_embd, HCH = static_cast<double>(h.n_embd) * h.hc_count, ff = h.expert_ff, used = h.n_expert_used;
   const int C = std::min(p.chunk, max_context), S = std::min(p.sub, C);
+  const double Sd = static_cast<double>(S);
   const double qq = static_cast<double>(h.n_head) * h.key_length, conv = 2.0 * h.ssm_group * h.ssm_state + h.ssm_inner;
   const double kmax = std::max({HCH, qq, static_cast<double>(h.ssm_inner), H});
-  const double gdn = 4 * (2 * conv + 3.0 * h.ssm_inner + 2.0 * h.ssm_dt_rank);
-  const double qsa = 4 * (3 * qq + 2.0 * h.n_head_kv * h.key_length + 2.0 * h.indexer_heads * h.indexer_key_length + h.indexer_key_length);
-  const double moe = 4 * (3 * used * ff + 3 * ff + H + h.hc_count);
   const double limb_b = p.hilo ? 4.0 : 2.0;  // PA/PB/PG allocate .l only when hilo=true
-  const double per_row = 4 * (2 * HCH + h.hc_low_rank + h.hc_count + 2 * H + h.n_expert + 2) +
-                         (limb_b * kmax + 4 * kmax / 32 + 4) +
-                         used * (limb_b * ff + 4 * ff / 32 + 4) + used * (limb_b * H + 4 * H / 32 + 4) /* PG: x in expert order */ +
-                         std::max({gdn, qsa, moe}) + 8 * H + used * 12;
+
+  // Detect whether Ampere+ FITQ IMMA runs with unified scratch (omitting PB/PG/yfx/gbuf/ubuf).
+  bool all_routed_fitq = false;
+  bool seen_routed = false;
+  for (const auto& bt : mb.tensors) {
+    if (!bt.info || bt.category != model::Category::RoutedExpert) continue;
+    seen_routed = true;
+    if (!quant::fitq::is_fitq(static_cast<int>(bt.info->type))) {
+      all_routed_fitq = false;
+      break;
+    }
+    all_routed_fitq = true;
+  }
+  const char* env_imma = std::getenv("VX_PF_FITQ_IMMA");
+  const bool imma_env_on = (!env_imma || !*env_imma) ? true : (std::atoi(env_imma) != 0);
+  const bool fitq_imma = !p.hilo && cc_major >= 8 && imma_env_on && seen_routed && all_routed_fitq &&
+                         ((h.n_embd & 127) == 0) && ((h.expert_ff & 127) == 0) &&
+                         h.n_expert > 0 && h.n_expert <= 512 && S <= 32767;
+
+  // Unified scratch union: hc_ple (normed + mw + sigb), gdn (with Ampere GDN ws & ob2 alias), qsa, moe (with FITQ IMMA ws).
+  const double hc_ple_b = Sd * 4.0 * (2.0 * HCH + h.hc_count);
+  const double nch = std::ceil(Sd / 32.0);
+  const double gdn_amp_ws_b =
+      (cc_major >= 8 && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
+       (h.ssm_dt_rank % h.ssm_group) == 0)
+          ? (nch * (static_cast<double>(h.ssm_dt_rank) * (2.0 * 8192.0 + 2048.0 + 272.0) +
+                    static_cast<double>(h.ssm_group) * (2.0 * 8192.0)) + 4096.0)
+          : 0.0;
+  const double gdn_b = Sd * 4.0 * (static_cast<double>(h.ssm_inner) + 2.0 * h.ssm_dt_rank + conv) +
+                       std::max(Sd * 4.0 * conv, gdn_amp_ws_b + Sd * 4.0 * h.ssm_inner);
+  const double qsa_b = Sd * 4.0 * (3.0 * qq + 2.0 * h.n_head_kv * h.key_length +
+                                   2.0 * h.indexer_heads * h.indexer_key_length + h.indexer_key_length);
+  const double cells = Sd * used;
+  const double cpos = cells + 8.0 * h.n_expert;
+  const double norm_end_b = Sd * 4.0 * HCH;
+  double moe_b = 0.0;
+  if (fitq_imma) {
+    const double imma_tmp = Sd * (H / 128.0) * 144.0 + cpos * (ff / 128.0) * 144.0 + 4096.0;
+    const double sh_tmp = Sd * 4.0 * (3.0 * ff);
+    const double persist_off = std::max({norm_end_b, imma_tmp, sh_tmp});
+    moe_b = persist_off + cpos * H * 2.0 + Sd * H * 4.0 + cells * 4.0 +
+            (std::ceil(cpos / 64.0) + h.n_expert + 32.0) * 16.0 + 4096.0;
+  } else {
+    const double moe_tmp = 4.0 * (2.0 * cpos * ff + Sd * 3.0 * ff);
+    moe_b = std::max(norm_end_b, moe_tmp) + Sd * 4.0 * H + 4096.0;
+  }
+  const double scratch_b = std::max({hc_ple_b, gdn_b, qsa_b, moe_b});
+
+  // Persistent sub-chunk buffers (normed & mw now live inside scratch_b).
+  const double fixed_sub = Sd * (4.0 * (h.hc_low_rank + h.hc_count + 2.0 * H + h.n_expert + 2.0) +
+                                 (limb_b * kmax + 4.0 * kmax / 32.0 + 4.0) + used * 8.0);
+  const double q8_imma_b = (!p.hilo && cc_major >= 8)
+                               ? (Sd * (kmax + 4.0 * kmax / 32.0) + 4096.0)
+                               : 0.0;
+  const char* env_mtp = std::getenv("VX_S4_MTP_BATCH");
+  const bool mtp_batch_on = (!env_mtp || !*env_mtp || std::atoi(env_mtp) > 0) && (mb.bytes.mtp > 0);
+  double moe_prep_b = 0.0;
+  if (fitq_imma) {
+    const double pg_mtp = mtp_batch_on ? (4.0 * Sd * (limb_b * H + 4.0 * H / 32.0 + 4.0)) : 0.0;
+    moe_prep_b = pg_mtp + cpos * 4.0 + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
+  } else {
+    moe_prep_b = cpos * (limb_b * ff + 4.0 * ff / 32.0 + 4.0 + limb_b * H + 4.0 * H / 32.0 + 4.0 + 4.0) +
+                 Sd * 8.0 * H + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
+  }
+
   double layer_max = layer_max_bytes;
   if (layer_max < 0)
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
@@ -57,8 +117,6 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const double idx = p.idx_tc ? static_cast<double>(max_requests) * n_qsa * (max_context / 4.0) * 260 +
                                     p.sel_rows * (1024.0 + 16 + (max_context / 64.0 + 32) * 4 + 2048.0 * 16)
                               : 0;
-  // expert runs padded to 8 positions: up to 8 x n_expert more position rows (gate / up / h, PB, PG, order)
-  const double pads = 8.0 * h.n_expert * ((12.0 + limb_b) * ff + 4 * ff / 32 + limb_b * H + 4 * H / 32 + 12);
   double embd_row_b = 0.0, ple_row_b = 0.0;
   for (const auto& bt : mb.tensors) {
     if (!bt.info || bt.info->shape.size() < 2 || bt.info->shape[1] == 0) continue;
@@ -79,7 +137,8 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const int nsub_max = std::max(1, (C + std::max(1, S) - 1) / std::max(1, S));
   const double pass_in = static_cast<double>(C) * (embd_stride + ple_stride + 32.0) + nsub_max * 4096.0 + 65536.0;
   const double gdn_bak = static_cast<double>(std::max(1, max_requests)) * h.ssm_inner * h.ssm_state * 4.0;
-  return static_cast<double>(C) * HCH * 4 + pass_in + S * per_row + p.bufs * layer_max + sel + head + idx + pads + gdn_bak + 96e6;
+  return static_cast<double>(C) * HCH * 4 + pass_in + fixed_sub + q8_imma_b + moe_prep_b + scratch_b +
+         p.bufs * layer_max + sel + head + idx + gdn_bak + 64e6;
 }
 
 
