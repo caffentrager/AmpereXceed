@@ -179,6 +179,7 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
       a.pos.push_back(s);
     }
   }
+  plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
 }
 

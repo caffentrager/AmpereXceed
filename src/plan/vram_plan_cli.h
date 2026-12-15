@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,6 +113,39 @@ struct StageTokenSplit {
   std::string dev_tok;
   std::string layer_suffix;  // e.g. ":20" (empty when no :layers suffix is present)
 };
+
+// Canonical normalization of --device / --stages options right after CLI arg parsing (and inside GpuBackend):
+// - erases "device" when empty or case-insensitive "auto" so replica/stage auto-selection treats it as unpinned;
+// - normalizes case-insensitive "auto" in "stages" to lowercase "auto";
+// - preserves explicit GPU indices/UUIDs/PCI bus IDs and :layers suffixes verbatim.
+inline void normalize_cli_gpu_selection_opts(std::map<std::string, std::string>& opt) {
+  auto trim_s = [](std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+  };
+  auto is_auto_ci = [](const std::string& s) {
+    if (s.size() != 4) return false;
+    return (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+           (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O');
+  };
+  if (auto it = opt.find("device"); it != opt.end()) {
+    std::string dv = trim_s(it->second);
+    if (dv.empty() || is_auto_ci(dv)) {
+      opt.erase(it);
+    } else {
+      it->second = std::move(dv);
+    }
+  }
+  if (auto it = opt.find("stages"); it != opt.end()) {
+    std::string st = trim_s(it->second);
+    if (is_auto_ci(st)) {
+      it->second = "auto";
+    } else {
+      it->second = std::move(st);
+    }
+  }
+}
 
 // Split a single --stages token into (device_spec, optional :layers suffix), preserving PCI bus IDs (e.g. 0000:01:00.0).
 inline StageTokenSplit split_stage_token(std::string_view raw) {

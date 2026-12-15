@@ -273,19 +273,8 @@ class GpuBackend final : public Backend {
  public:
   GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
     Opt eff_opts = o;
+    plan::normalize_cli_gpu_selection_opts(eff_opts);
     gpu::Config c;
-    if (eff_opts.count("device")) {
-      std::string dv = eff_opts.at("device");
-      while (!dv.empty() && (dv.front() == ' ' || dv.front() == '\t')) dv.erase(dv.begin());
-      while (!dv.empty() && (dv.back() == ' ' || dv.back() == '\t')) dv.pop_back();
-      std::string dvl = dv;
-      for (char& ch : dvl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      if (dvl.empty() || dvl == "auto") {
-        eff_opts.erase("device");
-      } else {
-        eff_opts["device"] = dv;
-      }
-    }
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
     const bool pin_ctx = eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0;
     const bool pin_device = eff_opts.count("device") > 0;

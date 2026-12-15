@@ -5301,6 +5301,14 @@ int main(int argc, char** argv) {
                     bad_dev_threw && bad_dev_with_stages_auto_threw && bad_dev_with_stages_0_threw &&
                     bad_stage_threw && bad_uuid_threw,
                 "PASS 41.5: resolve_cli_selected_gpu_indices must allow --device auto, validate --device alongside --stages, preserve :layers/PCI IDs, and reject missing GPUs");
+
+          std::map<std::string, std::string> opt_auto{{"device", " Auto "}, {"stages", " AUTO "}};
+          normalize_cli_gpu_selection_opts(opt_auto);
+          std::map<std::string, std::string> opt_pin{{"device", " GPU-bbbbbbbb "}, {"stages", " 0:20,1:20 "}};
+          normalize_cli_gpu_selection_opts(opt_pin);
+          check(opt_auto.count("device") == 0 && opt_auto["stages"] == "auto" &&
+                    opt_pin["device"] == "GPU-bbbbbbbb" && opt_pin["stages"] == "0:20,1:20",
+                "PASS 41.5: normalize_cli_gpu_selection_opts must erase device=auto, lowercase stages=Auto, and preserve explicit GPU specs");
         }
 
         // --parallel tp_ep normalization & PP topology_allows_attach gating
