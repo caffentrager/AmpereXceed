@@ -4306,8 +4306,11 @@ int main(int argc, char** argv) {
         uint64_t kv_b = 0, init_peak_b = 0, steady_fixed_b = 0;
         const uint64_t req_b = vx::spec::dflash2::estimate_engine_vram_bytes(
             s_fn, vp_q8, &kv_b, &init_peak_b, &steady_fixed_b);
-        check(init_peak_b > steady_fixed_b + kv_b && req_b == init_peak_b,
-              "PASS 38.13: 1-slot full-vocab Q8 head packing init peak (+1212.5 MiB FP16 tmp) must dominate steady state");
+        const uint64_t expected_chunk_fp16 = static_cast<uint64_t>(vx::spec::dflash2::kHeadInitChunkRows) * 2560ULL * 2ULL;
+        const uint64_t expected_chunk_q8 = static_cast<uint64_t>(vx::spec::dflash2::kHeadInitChunkRows) * (2560ULL / 32ULL) * 34ULL;
+        check(init_peak_b < steady_fixed_b + kv_b && req_b == steady_fixed_b + kv_b &&
+                  init_peak_b < steady_fixed_b + expected_chunk_fp16 + expected_chunk_q8,
+              "PASS 38.13: chunked 4096-row head streaming must eliminate full-head init spike so steady state dominates");
 
         // Short-context --slots 8 --ctx 512 with 8-KV-head DFlash2 must charge 8*4096 = 640 MiB, NOT 8*512 = 80 MiB!
         vx::plan::ExtraKvCurve cv{};
@@ -4342,7 +4345,7 @@ int main(int argc, char** argv) {
         s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
         s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
         s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
-        // Q8_0 output.weight + Q4 head: raw Q8_0 (644.14 MiB) > Q4 head (378.91 MiB), delta = +265.23 MiB!
+        // Streamed 4096-row chunked head dequant+pack: raw Q8_0 chunk adds exact chunk_raw_q8_b (~11.14 MB), not +644 MiB!
         vx::spec::dflash2::EngineVramParams vp_q4_q8;
         vp_q4_q8.max_req_slots = 1; vp_q4_q8.max_ctx = 4096;
         vp_q4_q8.use_q8 = true; vp_q4_q8.q4_mode = 1;
@@ -4353,11 +4356,10 @@ int main(int argc, char** argv) {
         uint64_t pk_q8 = 0, pk_f16 = 0;
         (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_q8, nullptr, &pk_q8);
         (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_f16, nullptr, &pk_f16);
-        const uint64_t raw_q8_b = 248320ULL * (2560ULL / 32ULL) * 34ULL;
-        const uint64_t q4_head_b = (248320ULL * 2560ULL / 2ULL) + (248320ULL * 2560ULL / 32ULL) * 4ULL;
-        check(pk_q8 > pk_f16 && (pk_q8 - pk_f16) == (raw_q8_b - q4_head_b),
-              "PASS 38.14: Q8_0 output head dequant peak must exceed Q4 pack peak by exact (raw_q8 - q4_head) = 265.23 MiB");
-        // Unquantized FP16 head with Q8_0 output.weight must still include raw_q8_b in init_peak!
+        const uint64_t chunk_raw_q8_b = static_cast<uint64_t>(vx::spec::dflash2::kHeadInitChunkRows) * (2560ULL / 32ULL) * 34ULL;
+        check(pk_q8 > pk_f16 && (pk_q8 - pk_f16) == chunk_raw_q8_b,
+              "PASS 38.14: chunked Q8_0 output head dequant peak must exceed F16 by exact 4096-row chunk_raw_q8_b");
+        // Unquantized FP16 head with Q8_0 output.weight must still include exact 4096-row chunk_raw_q8_b in init_peak!
         vx::spec::dflash2::EngineVramParams vp_fp16_q8 = vp_q4_q8;
         vp_fp16_q8.use_q8 = false; vp_fp16_q8.q4_mode = 0;
         vx::spec::dflash2::EngineVramParams vp_fp16_f16 = vp_fp16_q8;
@@ -4365,8 +4367,8 @@ int main(int argc, char** argv) {
         uint64_t pk_fp16_q8 = 0, pk_fp16_f16 = 0;
         (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_q8, nullptr, &pk_fp16_q8);
         (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_f16, nullptr, &pk_fp16_f16);
-        check(pk_fp16_q8 > pk_fp16_f16 && (pk_fp16_q8 - pk_fp16_f16) == raw_q8_b,
-              "PASS 38.14: FP16 head path with Q8_0 output.weight must include exact raw_q8_b in init_peak");
+        check(pk_fp16_q8 > pk_fp16_f16 && (pk_fp16_q8 - pk_fp16_f16) == chunk_raw_q8_b,
+              "PASS 38.14: FP16 head path with Q8_0 output.weight must include exact 4096-row chunk_raw_q8_b in init_peak");
 
         // P1-2: Hetero [16 GiB (dev 0), 8 GiB (dev 1)] with cached 128K vs 64K(full) estimates:
         // order {0, 1} puts 8 GiB dev 1 last -> prefer_128k=false -> charges dflash2_bytes_64k;
@@ -4566,7 +4568,101 @@ int main(int argc, char** argv) {
         }
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10) verified");
+      // 38.16: Low-VRAM DFlash2 optimizations (8 GiB auto Q4=2, <=13.5 GB auto host_emb, VX_SIM_VRAM_GB parity, 3-tier split_plan)
+      {
+        ScopedEnv unset_q4("VX_DFLASH2_Q4", nullptr);
+        ScopedEnv unset_he("VX_DFLASH2_HOST_EMB", nullptr);
+        ScopedEnv unset_sim("VX_SIM_VRAM_GB", nullptr);
+        ScopedEnv unset_sims("VX_SIM_STAGE_VRAM_GB", nullptr);
+
+        // Auto host_emb thresholds: 8 GiB & 12 GiB ON, 16 GiB & 0 OFF
+        check(vx::spec::dflash2::env_host_emb(8ULL << 30) &&
+                  vx::spec::dflash2::env_host_emb(12ULL << 30) &&
+                  !vx::spec::dflash2::env_host_emb(16ULL << 30) &&
+                  !vx::spec::dflash2::env_host_emb(0ULL),
+              "PASS 38.16: VX_DFLASH2_HOST_EMB auto must enable on <=13.5 GB (8/12 GiB) and disable on >=16 GiB / 0");
+        {
+          ScopedEnv force_off("VX_DFLASH2_HOST_EMB", "0");
+          check(!vx::spec::dflash2::env_host_emb(8ULL << 30),
+                "PASS 38.16: explicit VX_DFLASH2_HOST_EMB=0 must override auto on 8 GiB");
+        }
+        {
+          ScopedEnv force_on("VX_DFLASH2_HOST_EMB", "1");
+          check(vx::spec::dflash2::env_host_emb(24ULL << 30),
+                "PASS 38.16: explicit VX_DFLASH2_HOST_EMB=1 must override auto on 24 GiB");
+        }
+
+        // Auto Q4=2 on < 10 GiB Volta+, disabled on >= 10 GiB / Pascal / Q8=0, overridden by explicit VX_DFLASH2_Q4
+        check(vx::spec::dflash2::env_q4_mode(8, 8ULL << 30, true) == 2 &&
+                  vx::spec::dflash2::env_q4_mode(6, 8ULL << 30, true) == 0 &&
+                  vx::spec::dflash2::env_q4_mode(8, 8ULL << 30, false) == 0 &&
+                  vx::spec::dflash2::env_q4_mode(8, 10ULL << 30, true) == 0 &&
+                  vx::spec::dflash2::env_q4_mode(8, 12ULL << 30, true) == 0 &&
+                  vx::spec::dflash2::env_q4_mode(8, 16ULL << 30, true) == 0,
+              "PASS 38.16: auto Q4=2 must trigger strictly on <10 GiB Volta+ with Q8 enabled");
+        {
+          ScopedEnv exp_q4_off("VX_DFLASH2_Q4", "0");
+          check(vx::spec::dflash2::env_q4_mode(8, 8ULL << 30, true) == 0,
+                "PASS 38.16: explicit VX_DFLASH2_Q4=0 must override auto Q4 on 8 GiB");
+        }
+        {
+          ScopedEnv exp_q4_on("VX_DFLASH2_Q4", "2");
+          check(vx::spec::dflash2::env_q4_mode(8, 24ULL << 30, false) == 2,
+                "PASS 38.16: explicit VX_DFLASH2_Q4=2 must override on 24 GiB even when Q8=0");
+        }
+
+        // VX_SIM_VRAM_GB=8 parity in effective_draft_vram_bytes()
+        {
+          ScopedEnv sim8("VX_SIM_VRAM_GB", "8");
+          const uint64_t eff = vx::spec::dflash2::effective_draft_vram_bytes(0, 12ULL << 30);
+          check(eff == (8ULL << 30),
+                "PASS 38.16: effective_draft_vram_bytes must clamp 12 GiB -> 8 GiB under VX_SIM_VRAM_GB=8");
+        }
+
+        // Exact Qwen4-35B (H=2048) 8 GiB & 12 GiB VRAM footprint checks
+        vx::spec::dflash2::CheckpointShape s_q4;
+        s_q4.layers = 5; s_q4.hidden_size = 2048; s_q4.intermediate_size = 6144;
+        s_q4.q_heads = 32; s_q4.kv_heads = 8; s_q4.head_dim = 128;
+        s_q4.conv_group_size = 16; s_q4.sel_rank = 256; s_q4.vocab = 248320; s_q4.block_size = 16;
+
+        vx::spec::dflash2::EngineVramParams vp_8g;
+        vp_8g.max_req_slots = 1; vp_8g.max_ctx = 4096; vp_8g.use_q8 = true;
+        vp_8g.cc_major = 8; vp_8g.q4_mode = 2; vp_8g.host_emb = true;
+        vp_8g.emb_ggml_type = 8; vp_8g.out_ggml_type = 8;
+        vp_8g.target_vocab = 248320; vp_8g.head_vocab_rows = 65536;
+        uint64_t pk_8g = 0, fix_8g = 0, kv_8g = 0;
+        const uint64_t tot_8g = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_8g, &kv_8g, &pk_8g, &fix_8g);
+        check(tot_8g < 800'000'000ULL && pk_8g < 700'000'000ULL,
+              "PASS 38.16: 8 GiB Qwen4 DFlash2 (64K + Q4=2 + host_emb + chunked head) must fit under 0.80 GB total and 0.70 GB peak");
+
+        vx::spec::dflash2::EngineVramParams vp_8g_vram_emb = vp_8g;
+        vp_8g_vram_emb.host_emb = false;
+        const uint64_t tot_8g_vram = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_8g_vram_emb);
+        const uint64_t emb_q8_bytes = 248320ULL * (2048ULL / 32ULL) * 34ULL;  // 540,344,320 B
+        check(tot_8g_vram - tot_8g == emb_q8_bytes,
+              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd size (540.34 MB) on Qwen4");
+
+        vx::spec::dflash2::EngineVramParams vp_12g = vp_8g;
+        vp_12g.q4_mode = 0; vp_12g.head_vocab_rows = 131072;
+        const uint64_t tot_12g = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_12g);
+        check(tot_12g < 1'150'000'000ULL,
+              "PASS 38.16: 12 GiB Qwen4 DFlash2 (128K + Q8 + host_emb + chunked head) must fit under 1.15 GB");
+
+        // 3-tier split_plan cache selection: hetero [16 GiB (dev 0), 12 GiB (dev 1)] picks 128k_low on 12 GiB vs 128k on 16 GiB
+        auto in_3t = make_qwen4_pcie_in(2, 16ULL << 30, 12ULL << 30, 24.0, true, 180'000'000ull);
+        in_3t.cards[0].phys_vram = 16ULL << 30;
+        in_3t.cards[1].phys_vram = 12ULL << 30;
+        in_3t.dflash2_bytes_128k = 1'600'000'000ull;
+        in_3t.dflash2_bytes_128k_low = 1'060'000'000ull;
+        const auto tp_01_12g = vx::multi::plan_tp_ep(in_3t, {0, 1});
+        const auto tp_10_16g = vx::multi::plan_tp_ep(in_3t, {1, 0});
+        check(tp_01_12g.fits && tp_10_16g.fits &&
+                  tp_01_12g.stages.back().mtp < 1'500'000'000ull &&
+                  tp_10_16g.stages.back().mtp >= 1'600'000'000ull,
+              "PASS 38.16: plan_tp_ep must select dflash2_bytes_128k_low on 12 GiB terminal rank vs dflash2_bytes_128k on 16 GiB");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10/low-vram) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

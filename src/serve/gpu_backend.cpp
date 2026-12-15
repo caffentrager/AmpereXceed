@@ -580,7 +580,8 @@ class GpuBackend final : public Backend {
       const auto d2_shape_bgt = spec::dflash2::read_checkpoint_shape(*d2_env, mb.hp.n_embd, mb.hp.n_vocab);
       const int d1_phys_dev = da.resolved_dev1(target_dev);
       const auto itp = phys_vram_by_dev.find(d1_phys_dev);
-      const uint64_t d1_phys_vram = (itp != phys_vram_by_dev.end()) ? itp->second : 0ULL;
+      const uint64_t d1_phys_vram = spec::dflash2::effective_draft_vram_bytes(
+          d1_phys_dev, (itp != phys_vram_by_dev.end()) ? itp->second : 0ULL);
       const int cc1 = cc_major_for_dev(primary_dev >= 0 ? primary_dev : d1_phys_dev, c.card.cc_major);
       const auto vp1 = spec::dflash2::make_env_engine_vram_params(
           *d2_env, d2_shape_bgt, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, cur_slots, cur_ctx,
@@ -613,7 +614,11 @@ class GpuBackend final : public Backend {
         auto vp2 = vp1;
         vp2.max_req_slots = 1;
         vp2.cc_major = cc_major_for_dev(secondary_dev, cc1);
-        vp2.q4_mode = spec::dflash2::env_q4_mode(vp2.cc_major);
+        const auto itp2 = phys_vram_by_dev.find(secondary_dev);
+        const uint64_t d2_eff_vram = spec::dflash2::effective_draft_vram_bytes(
+            secondary_dev, (itp2 != phys_vram_by_dev.end()) ? itp2->second : d1_phys_vram);
+        vp2.q4_mode = spec::dflash2::env_q4_mode(vp2.cc_major, d2_eff_vram, vp2.use_q8);
+        vp2.host_emb = spec::dflash2::env_host_emb(d2_eff_vram);
         return vp2;
       };
       if (secondary_dev >= 0 && primary_dev < 0) {
@@ -1376,13 +1381,20 @@ class GpuBackend final : public Backend {
       const auto d2_shape_res = spec::dflash2::read_checkpoint_shape(*d2_env, mb.hp.n_embd, mb.hp.n_vocab);
       const int d1_phys_dev = da_single.resolved_dev1(target_c.device);
       const auto itp_s = phys_vram_by_dev.find(d1_phys_dev);
-      const uint64_t dev_phys =
+      const uint64_t d1_raw_phys =
           (itp_s != phys_vram_by_dev.end()) ? itp_s->second : (d1_phys_dev == target_c.device ? target_c.card.vram : 0ULL);
+      const uint64_t d1_eff_vram = spec::dflash2::effective_draft_vram_bytes(d1_phys_dev, d1_raw_phys);
+      const auto itp_exec = phys_vram_by_dev.find(target_c.device);
+      const uint64_t exec_raw_phys =
+          (itp_exec != phys_vram_by_dev.end()) ? itp_exec->second : target_c.card.vram;
+      const uint64_t exec_eff_vram = on_secondary
+          ? spec::dflash2::effective_draft_vram_bytes(target_c.device, exec_raw_phys)
+          : d1_eff_vram;
       const int cc_maj = cc_major_for_dev(target_c.device, target_c.card.cc_major);
       const int eff_slots = on_secondary ? 1 : target_slots;
       const auto vp_res = spec::dflash2::make_env_engine_vram_params(
           *d2_env, d2_shape_res, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, eff_slots, target_ctx,
-          dev_phys, {}, out_type_d2, cc_maj, emb_rows_d2, out_rows_d2);
+          d1_eff_vram, {}, out_type_d2, cc_maj, emb_rows_d2, out_rows_d2, exec_eff_vram);
       target_c.dflash2_reserve_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape_res, vp_res);
     };
     if (!has_multi_stages) {

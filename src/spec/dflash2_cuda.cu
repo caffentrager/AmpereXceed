@@ -1983,9 +1983,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Auto-discover EN+KO 128K compact vocab (>=10 GB physical VRAM on draft_device) or 64K fallback,
       // deferred into DFlash2Engine::init() once effective kActiveVocab is finalized (matching split_plan.cpp).
       cudaDeviceProp dprop{};
-      prefer_128k = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
-                        ? (dprop.totalGlobalMem >= (10ULL << 30))
-                        : true;
+      const uint64_t phys_b = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
+                                  ? static_cast<uint64_t>(dprop.totalGlobalMem)
+                                  : 0ULL;
+      const uint64_t eff_vram_b = effective_draft_vram_bytes(s->draft_device, phys_b);
+      prefer_128k = (eff_vram_b == 0 || eff_vram_b >= kPrefer128kVramBytes);
       gdir = mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     }
     auto resolve_unique_gguf_tensor_name = [](const gguf::ModelFiles& f, const std::string& base) -> std::string {
@@ -2115,7 +2117,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const auto& tl = s->tap_cfg.layers;
     std::fprintf(stderr,
-                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
+                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d q4=%d host_emb=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
                  s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(),
                  s->tap_cfg.attn_mix ? "attn_mix" : "hc4_mean",
                  tl[0], tl[1], tl[2], tl[3], tl[4],
@@ -2124,7 +2126,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                  s->dmtp_p2p_ok ? 1 : 0, s->dmtp_early_kick ? 1 : 0, s->dmtp_bucket_cost ? 1 : 0,
                  s->dmtp_min_t1_p, s->dmtp_min_t1_p_relax,
                  s->engine->vocab_head,
-                 s->use_q8 ? 1 : 0, s->block_size, s->cutoff_mode, s->gamma, s->gamma_relax,
+                 s->use_q8 ? 1 : 0, s->engine->quant_q4_mode, s->engine->emb_is_host_mapped ? 1 : 0,
+                 s->block_size, s->cutoff_mode, s->gamma, s->gamma_relax,
                  s->gamma_hyb, s->gamma_hyb_relax, s->gamma_dmtp, s->gamma_dmtp_relax, s->dmtp_full ? 1 : 0,
                  s->t0_ms, s->trow_ms, s->legacy_cost ? 1 : 0,
                  s->async_prefetch ? 1 : 0, s->worker_on ? 1 : 0,

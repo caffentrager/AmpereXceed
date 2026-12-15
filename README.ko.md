@@ -88,7 +88,7 @@
 
 | GPU 구성 | 추천 모델 (`vx pull`) | 병렬 모드 | 추천 드래프터 | 실전 운영 팁 |
 |---|---|---|---|---|
-| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(8 GB는 `qwen4-2.2bpw`)* | 단일 GPU `VR` 오프로드 | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(코드/구조화)*; 또는 Native MTP (`VX_DFLASH2_MODEL` 미설정, `--drafter @embedded`) *(산문)* | 8–10 GB는 `VX_DFLASH2_Q4=2` 권장; AVX2 FITQ CPU 레인 자동 동작 |
+| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(8 GB는 `qwen4-2.2bpw` 선택 가능)* | 단일 GPU `VR` 오프로드 | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(코드/구조화)*; 또는 Native MTP (`VX_DFLASH2_MODEL` 미설정, `--drafter @embedded`) *(산문)* | 저VRAM 자동 최적화(`<= 13.5 GB` `VX_DFLASH2_HOST_EMB=auto` 제로카피 RAM 임베딩, `< 10 GiB` `VX_DFLASH2_Q4=2` + `64K` 헤드 자동 적용 → 8 GB에서 `~0.69 GB` VRAM 무설정 구동); AVX2 FITQ CPU 레인 자동 동작 |
 | **1× 24 GB** (`RTX 3090/3090 Ti/A5000`) | `qwen4-4.2bpw` / `qwen4-3.4bpw` | 단일 GPU All-VRAM | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(또는 `T=0.7`용 `qwen4-dmtp-b16`)* | 단일 GPU Zero-Copy; 긴 컨텍스트·`mmproj` 병행 시 `qwen4-3.4bpw` 권장 |
 | **2× 12 GB PCIe** (`2× RTX 3060 / 3080 Ti`, NVLink 없음) | **`qwen4-3.4bpw`** *(Linux: `qwen4-4.2bpw` 타이트)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(DMTP 대비 `~0.8 GB` 절약)* | `2× 12 GB` `TP-2`+`DFlash2` 추천 시작 조합 (Windows WDDM 여유 부족 시 `VX_DFLASH2_Q4=2` 권장) |
 | **2× 16–24 GB PCIe** (`2× RTX 3090 / A4000 / A5000`, NVLink 없음) | **`qwen4-5.1bpw`** *(또는 `qwen4-4.5bpw`; 48 GB는 `qwen4-q8` 가능)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(T=0/C8)* / **`qwen4-dmtp-b16`** *(T=0.7)* | 고정밀 All-VRAM `TP-2` + `B=16` 드래프터 권장 조합 |

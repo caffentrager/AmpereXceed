@@ -186,20 +186,29 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
   const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
   const int exec_dev = (for_engine2 && in.dflash2_device2 >= 0) ? in.dflash2_device2 : d1_dev;
   uint64_t d1_phys_vram = 0ull;
+  uint64_t exec_phys_vram = 0ull;
   int exec_cc_major = 0;
   for (const auto& card : in.cards) {
     if (card.device == d1_dev) {
-      d1_phys_vram = (card.phys_vram > 0) ? card.phys_vram : card.vram;
+      d1_phys_vram = spec::dflash2::effective_draft_vram_bytes(
+          card.device, (card.phys_vram > 0) ? card.phys_vram : card.vram);
     }
-    if (card.device == exec_dev && card.arch_cc > 0) {
-      exec_cc_major = card.arch_cc / 10;
+    if (card.device == exec_dev) {
+      exec_phys_vram = spec::dflash2::effective_draft_vram_bytes(
+          card.device, (card.phys_vram > 0) ? card.phys_vram : card.vram);
+      if (card.arch_cc > 0) exec_cc_major = card.arch_cc / 10;
     }
   }
   if (d1_phys_vram == 0 && in.dflash2_device >= 0) d1_phys_vram = in.dflash2_dev1_phys_vram;
+  if (exec_phys_vram == 0) {
+    exec_phys_vram = (for_engine2 && in.dflash2_device2 >= 0) ? in.dflash2_dev2_phys_vram : d1_phys_vram;
+  }
   if (exec_cc_major <= 0) {
     exec_cc_major = (for_engine2 && in.dflash2_device2 >= 0) ? in.dflash2_dev2_cc_major : in.dflash2_dev1_cc_major;
   }
-  const bool prefer_128k = (d1_phys_vram == 0 || d1_phys_vram >= (10ULL << 30));
+  const bool prefer_128k = (d1_phys_vram == 0 || d1_phys_vram >= spec::dflash2::kPrefer128kVramBytes);
+  const bool low_vram_128k =
+      prefer_128k && d1_phys_vram > 0 && d1_phys_vram <= spec::dflash2::kAutoHostEmbMaxVramBytes;
   const bool q4_ok = (exec_cc_major <= 0 || exec_cc_major >= 7);
   if (for_engine2) {
     const uint64_t cached2 = q4_ok ? (prefer_128k ? in.dflash2_bytes2_128k : in.dflash2_bytes2_64k)
@@ -207,8 +216,11 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
     if (cached2 > 0) return cached2;
     if (in.dflash2_bytes2 > 0) return in.dflash2_bytes2;
   }
-  const uint64_t cached1 = q4_ok ? (prefer_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k)
-                                 : (prefer_128k ? in.dflash2_bytes_128k_noq4 : in.dflash2_bytes_64k_noq4);
+  const uint64_t cached1 = q4_ok
+      ? (prefer_128k ? ((low_vram_128k && in.dflash2_bytes_128k_low > 0) ? in.dflash2_bytes_128k_low : in.dflash2_bytes_128k)
+                     : in.dflash2_bytes_64k)
+      : (prefer_128k ? ((low_vram_128k && in.dflash2_bytes_128k_low_noq4 > 0) ? in.dflash2_bytes_128k_low_noq4 : in.dflash2_bytes_128k_noq4)
+                     : in.dflash2_bytes_64k_noq4);
   if (cached1 > 0) return cached1;
   if (in.dflash2_bytes > 0) return in.dflash2_bytes;
   spec::dflash2::CheckpointShape shape;
@@ -220,7 +232,8 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
   vp.use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) vp.use_q8 = (std::atoi(q8) != 0);
   vp.cc_major = exec_cc_major > 0 ? exec_cc_major : 8;
-  vp.q4_mode = spec::dflash2::env_q4_mode(vp.cc_major);
+  vp.q4_mode = spec::dflash2::env_q4_mode(vp.cc_major, exec_phys_vram, vp.use_q8);
+  vp.host_emb = spec::dflash2::env_host_emb(exec_phys_vram);
   return spec::dflash2::estimate_engine_vram_bytes(shape, vp);
 }
 
@@ -2787,7 +2800,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (da.dev1 >= 0) {
           for (const auto& g : pr.gpus) {
             if (g.index == da.dev1 && g.error.empty()) {
-              in.dflash2_dev1_phys_vram = g.vram_total;
+              in.dflash2_dev1_phys_vram = spec::dflash2::effective_draft_vram_bytes(da.dev1, g.vram_total);
               in.dflash2_dev1_cc_major = g.cc_major;
               break;
             }
@@ -2796,48 +2809,70 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (da.dev2 >= 0) {
           for (const auto& g : pr.gpus) {
             if (g.index == da.dev2 && g.error.empty()) {
+              in.dflash2_dev2_phys_vram = spec::dflash2::effective_draft_vram_bytes(da.dev2, g.vram_total);
               in.dflash2_dev2_cc_major = g.cc_major;
               break;
             }
           }
         }
-        // Cache BOTH prefer_128k={true,false} x cc_q4={cc>=7, cc<7} estimates so each candidate order evaluates
-        // exact head vocabulary from resolved_dev1(order.back()) physical VRAM AND exact Q4 eligibility from
-        // the execution card's compute capability (matching dflash2_engine.cuh:4889 and dflash2_cuda.cu:1969,2165).
+        // Cache all 3 VRAM tiers ({>13.5 GB VRAM emb, 10-12 GiB host emb, <10 GiB 64K+host emb+auto Q4})
+        // x cc_q4={cc>=7, cc<7} estimates so each candidate order evaluates exact head vocab, host_emb,
+        // and Q4 mode matching dflash2_engine.cuh:init() and dflash2_cuda.cu.
         const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
             16ULL << 30, {}, out_type, 8, emb_rows, out_rows);
+        const auto vp1_128k_low = spec::dflash2::make_env_engine_vram_params(
+            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            12ULL << 30, {}, out_type, 8, emb_rows, out_rows);
         const auto vp1_64k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
             8ULL << 30, {}, out_type, 8, emb_rows, out_rows);
         auto vp1_128k_noq4 = vp1_128k;
         vp1_128k_noq4.cc_major = 6;
         vp1_128k_noq4.q4_mode = 0;
+        auto vp1_128k_low_noq4 = vp1_128k_low;
+        vp1_128k_low_noq4.cc_major = 6;
+        vp1_128k_low_noq4.q4_mode = 0;
         auto vp1_64k_noq4 = vp1_64k;
         vp1_64k_noq4.cc_major = 6;
         vp1_64k_noq4.q4_mode = 0;
         in.dflash2_bytes_128k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_128k);
+        in.dflash2_bytes_128k_low = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_128k_low);
         in.dflash2_bytes_64k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_64k);
         in.dflash2_bytes_128k_noq4 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_128k_noq4);
+        in.dflash2_bytes_128k_low_noq4 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_128k_low_noq4);
         in.dflash2_bytes_64k_noq4 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_64k_noq4);
-        const uint64_t dflt_phys = (da.dev1 >= 0) ? in.dflash2_dev1_phys_vram
-                                                  : (cards.empty() ? 0ULL : cards.back().phys_vram);
+        const uint64_t dflt_phys = (da.dev1 >= 0)
+                                       ? in.dflash2_dev1_phys_vram
+                                       : (cards.empty() ? 0ULL
+                                                        : spec::dflash2::effective_draft_vram_bytes(
+                                                              cards.back().device,
+                                                              cards.back().phys_vram > 0 ? cards.back().phys_vram : cards.back().vram));
         const int dflt_cc1 = (da.dev1 >= 0 && in.dflash2_dev1_cc_major > 0)
                                  ? in.dflash2_dev1_cc_major
                                  : (cards.empty() ? 8 : (cards.back().arch_cc / 10));
-        const bool dflt_128k = (dflt_phys == 0 || dflt_phys >= (10ULL << 30));
+        const bool dflt_128k = (dflt_phys == 0 || dflt_phys >= spec::dflash2::kPrefer128kVramBytes);
+        const bool dflt_low_128k =
+            dflt_128k && dflt_phys > 0 && dflt_phys <= spec::dflash2::kAutoHostEmbMaxVramBytes;
         const bool dflt_q4_1 = (dflt_cc1 <= 0 || dflt_cc1 >= 7);
-        in.dflash2_bytes = dflt_q4_1 ? (dflt_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k)
-                                     : (dflt_128k ? in.dflash2_bytes_128k_noq4 : in.dflash2_bytes_64k_noq4);
+        in.dflash2_bytes = dflt_q4_1
+            ? (dflt_128k ? (dflt_low_128k ? in.dflash2_bytes_128k_low : in.dflash2_bytes_128k) : in.dflash2_bytes_64k)
+            : (dflt_128k ? (dflt_low_128k ? in.dflash2_bytes_128k_low_noq4 : in.dflash2_bytes_128k_noq4) : in.dflash2_bytes_64k_noq4);
         if (da.dev2 >= 0) {
-          auto vp2_128k = vp1_128k;
-          vp2_128k.max_req_slots = 1;
-          auto vp2_64k = vp1_64k;
-          vp2_64k.max_req_slots = 1;
-          auto vp2_128k_noq4 = vp1_128k_noq4;
-          vp2_128k_noq4.max_req_slots = 1;
-          auto vp2_64k_noq4 = vp1_64k_noq4;
-          vp2_64k_noq4.max_req_slots = 1;
+          const uint64_t d2_vram = in.dflash2_dev2_phys_vram;
+          const int d2_cc = (in.dflash2_dev2_cc_major > 0) ? in.dflash2_dev2_cc_major : 8;
+          auto vp2_128k = spec::dflash2::make_env_engine_vram_params(
+              *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
+              16ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram);
+          auto vp2_64k = spec::dflash2::make_env_engine_vram_params(
+              *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
+              8ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram);
+          auto vp2_128k_noq4 = vp2_128k;
+          vp2_128k_noq4.cc_major = 6;
+          vp2_128k_noq4.q4_mode = 0;
+          auto vp2_64k_noq4 = vp2_64k;
+          vp2_64k_noq4.cc_major = 6;
+          vp2_64k_noq4.q4_mode = 0;
           in.dflash2_bytes2_128k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2_128k);
           in.dflash2_bytes2_64k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2_64k);
           in.dflash2_bytes2_128k_noq4 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2_128k_noq4);
