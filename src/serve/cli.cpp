@@ -328,18 +328,10 @@ kern::Selection parse_selection(const Args& a) {
 }
 
 bool cli_prefill_allowed(const Args& a) {
-  if (a.get("no-prefill", "0") != "0") return false;
-  const std::string track_off = a.get("track-off", "none");
-  if (track_off != "none" && !track_off.empty()) {
-    std::stringstream ss(track_off);
-    std::string t;
-    while (std::getline(ss, t, ','))
-      if (t == "s4") return false;
-  }
-  return true;
+  return plan::prefill_allowed_from_flags(a.get("no-prefill", "0") != "0", a.get("track-off", "none"));
 }
 
-KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
+plan::ResolvedCliKv resolve_cli_kv(const Args& a, std::string_view mode_str) {
   std::optional<KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
@@ -359,14 +351,11 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
     const std::string dis = a.get("disable");
     if (dis != "none") sel.disable = kern::split_selection_csv(dis, "--disable");
   }
-  if (!explicit_kv.has_value() && sel.mode != kern::Mode::Exact) {
-    const bool has_kv_opt = (sel.has_opt_in("kv_q4") && !sel.has_disable("kv_q4")) ||
-                            (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
-                            (sel.has_opt_in("kv_k32") && !sel.has_disable("kv_k32"));
-    const bool dis_fp16 = sel.has_disable("kv_fp16");
-    if (!has_kv_opt && dis_fp16) explicit_kv = KvMode::F32;
-  }
-  return gpu::resolve_kv_mode(sel, explicit_kv);
+  return plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
+}
+
+KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
+  return resolve_cli_kv(a, mode_str).mode;
 }
 
 int resolve_gpu_index(const std::string& raw, const std::vector<probe::GpuInfo>& gpus) {
@@ -2063,12 +2052,14 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   int min_cc_major = 8, min_cc_minor = 0;
   bool have_cc = false;
   std::vector<plan::Card> plan_cards;
+  std::vector<int> plan_devs;
   for (const auto& g : pr.gpus) {
     if (g.error.empty()) {
       const uint64_t ev = effective_card_vram_for_plan(g, g.index);
       eff_vram += ev;
       tier_vram += tier_card_vram_for_plan(g, g.index);
       plan_cards.push_back({ev, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+      plan_devs.push_back(g.index);
       if (g.cc_major > 0 && (!have_cc || g.cc_major < min_cc_major || (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor))) {
         min_cc_major = g.cc_major;
         min_cc_minor = g.cc_minor;
@@ -2088,14 +2079,18 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
     }
   }
-  KvMode km = resolve_cli_kv_mode(a, bi.mode);
+  const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
+  KvMode km = rkv.mode;
   const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
   const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
-  const auto mvp = plan::evaluate_model_vram_plan(*m.mf, *m.mb, plan_cards, req_slots_hint, req_ctx_hint, sel,
-                                                  explicit_kv, cli_prefill_allowed(a), min_cc_major, min_cc_minor);
+  const bool allow_d2_notice = !a.has("no-drafter") && a.get("draft", "auto") != "0";
+  const auto mvp = plan::evaluate_model_vram_plan(
+      *m.mf, *m.mb, plan_cards, req_slots_hint, req_ctx_hint, sel,
+      explicit_kv, explicit_kv.has_value(), cli_prefill_allowed(a), allow_d2_notice,
+      min_cc_major, min_cc_minor, plan_devs);
+  bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {
     if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
-    bi.dense_rq_savings_bytes = mvp.dense_rq_savings;
     ni.backend_notes += "[VRAM-PLAN] " + mvp.plan.summary + "\n";
   }
   bi.kv_mode = km;
@@ -2103,10 +2098,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
   else if (km == KvMode::Int8) bi.lossy.push_back("kv-int8");
   else if (km == KvMode::Q4) bi.lossy.push_back("kv-q4");
-  if (mvp.active && mvp.plan.dense_rq != plan::DenseRqAuto::None && !mvp.dense_rq_explicit) {
+  if (mvp.plan.dense_rq != plan::DenseRqAuto::None) {
     bi.lossy.push_back(std::string("dense_rq:") + plan::dense_rq_env_str(mvp.plan.dense_rq));
   }
-  if (mvp.active && mvp.plan.head_rq != plan::DenseRqAuto::None && !mvp.head_rq_explicit) {
+  if (mvp.plan.head_rq != plan::DenseRqAuto::None) {
     bi.lossy.push_back(std::string("head_rq:") + plan::dense_rq_env_str(mvp.plan.head_rq));
   }
   {
@@ -2131,7 +2126,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     const plan::StateBytes sb_pre = plan::state_bytes(plan::state_shape(*m.mb), kc_pre);
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
-    const bool no_prefill = a.get("no-prefill", "0") != "0";
+    const bool no_prefill = !cli_prefill_allowed(a);
     const uint64_t s4_min_b = no_prefill ? 0ULL : ((mvp.active && mvp.plan.pf_1buf) ? 1'100'000'000ULL : 1'570'000'000ULL);
     const uint64_t rt_fixed_b = plan::is_small_vram_card(tier_vram > 0 ? tier_vram : eff_vram) ? 500'000'000ULL : 1'100'000'000ULL;
     const uint64_t eff_dense_pre =

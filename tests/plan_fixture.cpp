@@ -5106,6 +5106,106 @@ int main(int argc, char** argv) {
       std::puts("PASS 40 PR #17 Round 2 regressions (Q4 kv_slice_bytes, kv_auto_selected, --disable all, VX_PF_BUFS=1/K32V16, split DFlash2 + DraftPlanOverride) verified");
     }
 
+    // PASS 41: PR #17 Round 3 regressions (explicit VX_DENSE_RQ/VX_HEAD_RQ savings, --disable kv_fp16 pinning,
+    // --track-off s4 prefill_allowed_from_flags, and DFlash2 engine2 DraftPlanOverride propagation).
+    {
+      using namespace vx::plan;
+      // 41.1: parse_dense_rq_env + explicit dense_rq/head_rq upfront savings prevent spurious kv=i8 downgrade
+      {
+        check(parse_dense_rq_env("q4k") == DenseRqAuto::Q4_K &&
+                  parse_dense_rq_env("Q5_K") == DenseRqAuto::Q5_K &&
+                  parse_dense_rq_env("6") == DenseRqAuto::Q6_K &&
+                  parse_dense_rq_env("invalid") == DenseRqAuto::None &&
+                  parse_dense_rq_env(nullptr) == DenseRqAuto::None,
+              "PASS 41.1: parse_dense_rq_env must match kern::dense::parse_requant_fmt");
+
+        VramBudgetInput vbi_base{};
+        vbi_base.vram_avail_bytes = 7'730'941'132ULL;  // 7.2 GiB
+        vbi_base.dense_bytes = 2'960'000'000ULL;
+        vbi_base.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        vbi_base.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi_base.routed_expert_bytes = 16'600'000'000ULL;
+        vbi_base.kv_fp16_bytes = 178'000'000ULL;
+        vbi_base.kv_int8_bytes = 97'000'000ULL;
+        vbi_base.kv_q4_bytes = 58'000'000ULL;
+        vbi_base.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi_base.runtime_fixed_bytes = 650'000'000ULL;
+        vbi_base.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi_base.pf_1buf_bytes = 1'015'000'000ULL;
+        const auto p_no_rq = compute_vram_budget_plan(vbi_base);
+
+        auto vbi_exp_rq = vbi_base;
+        vbi_exp_rq.dense_rq_explicit = true;
+        vbi_exp_rq.explicit_dense_rq = DenseRqAuto::Q5_K;
+        vbi_exp_rq.head_rq_explicit = true;
+        vbi_exp_rq.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_exp_rq = compute_vram_budget_plan(vbi_exp_rq);
+
+        check(p_no_rq.kv_mode == vx::KvMode::Int8 && p_no_rq.planned_expert_coverage < 0.25,
+              "PASS 41.1: without explicit RQ at 7.2 GiB, baseline coverage < 25% selects kv=i8");
+        check(p_exp_rq.dense_rq == DenseRqAuto::Q5_K && p_exp_rq.head_rq == DenseRqAuto::Q6_K &&
+                  p_exp_rq.kv_mode == vx::KvMode::F16 && p_exp_rq.planned_expert_coverage >= 0.25,
+              "PASS 41.1: explicit VX_DENSE_RQ=q5k + VX_HEAD_RQ=q6k savings must apply upfront, keeping kv=f16 and exp_cov >= 25%");
+      }
+
+      // 41.2: resolve_cli_kv_policy must pin F32 when --disable kv_fp16 is active
+      {
+        ScopedEnv clear_kv_env("VX_KV_DTYPE", nullptr);
+        vx::kern::Selection sel_dis_f16{};
+        sel_dis_f16.mode = vx::kern::Mode::Default;
+        sel_dis_f16.disable = {"kv_fp16"};
+        const auto r_dis = resolve_cli_kv_policy(sel_dis_f16, std::nullopt, false);
+        check(r_dis.mode == vx::KvMode::F32 && r_dis.is_explicit,
+              "PASS 41.2: --disable kv_fp16 must resolve to pinned F32 so planner cannot overwrite with F16");
+
+        vx::kern::Selection sel_def{};
+        sel_def.mode = vx::kern::Mode::Default;
+        const auto r_def = resolve_cli_kv_policy(sel_def, std::nullopt, false);
+        check(r_def.mode == vx::KvMode::F16 && !r_def.is_explicit,
+              "PASS 41.2: unset --kv in default mode must remain unpinned F16 for dynamic planner");
+
+        const auto r_pin = resolve_cli_kv_policy(sel_def, vx::KvMode::F16, true);
+        check(r_pin.mode == vx::KvMode::F16 && r_pin.is_explicit,
+              "PASS 41.2: explicit --kv f16 must mark is_explicit=true");
+      }
+
+      // 41.3: prefill_allowed_from_flags must honor both --no-prefill and --track-off s4
+      {
+        check(prefill_allowed_from_flags(false, "none") &&
+                  prefill_allowed_from_flags(false, "") &&
+                  prefill_allowed_from_flags(false, "s3") &&
+                  !prefill_allowed_from_flags(true, "none") &&
+                  !prefill_allowed_from_flags(false, "s4") &&
+                  !prefill_allowed_from_flags(false, "s3, s4") &&
+                  !prefill_allowed_from_flags(false, "s2,s4,s3"),
+              "PASS 41.3: prefill_allowed_from_flags must consistently recognize --no-prefill and --track-off s4");
+      }
+
+      // 41.4: DFlash2 engine2 DraftPlanOverride must override static <=12 GiB host-table heuristic
+      {
+        ScopedEnv clear_he("VX_DFLASH2_HOST_EMB", nullptr);
+        ScopedEnv clear_hcb("VX_DFLASH2_HOST_CB", nullptr);
+        ScopedEnv clear_q4("VX_DFLASH2_Q4", nullptr);
+        vx::spec::dflash2::CheckpointShape sh{};
+        sh.hidden_size = 2048;
+        sh.intermediate_size = 6144;
+        sh.layers = 5;
+        sh.vocab = 248320;
+        const vx::spec::dflash2::ModelFootprintHint hint_surplus{5'000'000'000ULL, 1'500'000'000ULL, 3'500'000'000ULL, 0ULL};
+        const vx::spec::dflash2::DraftPlanOverride ov_vram{true, false, false, 0, true};
+        const auto vp_static = vx::spec::dflash2::make_env_engine_vram_params(
+            "", sh, {}, 8, 248320, 1, 4096, 16ULL << 30, {}, 8, 8, 248320, 248320, 12ULL << 30);
+        const auto vp_ov = vx::spec::dflash2::make_env_engine_vram_params(
+            "", sh, {}, 8, 248320, 1, 4096, 16ULL << 30, {}, 8, 8, 248320, 248320, 12ULL << 30, hint_surplus, ov_vram);
+        check(vp_static.host_emb && vp_static.host_cb && !vp_ov.host_emb && !vp_ov.host_cb && vp_ov.q4_mode == 0 &&
+                  vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_ov) >
+                      vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_static),
+              "PASS 41.4: DFlash2 engine2 with active DraftPlanOverride(host_emb=0,host_cb=0) must charge full VRAM tables on 12 GiB card");
+      }
+
+      std::puts("PASS 41 PR #17 Round 3 regressions (explicit RQ savings, --disable kv_fp16 pin, --track-off s4 prefill flag, DFlash2 engine2 DraftPlanOverride) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

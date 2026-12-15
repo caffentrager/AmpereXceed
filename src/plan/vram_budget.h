@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/kv_mode.h"
+#include "spec/dmtp_policy.h"
 
 namespace vx::gguf { class ModelFiles; }
 namespace vx::model { struct ModelBinding; }
@@ -70,7 +72,9 @@ struct VramBudgetInput {
   bool gdn_fp16_explicit = false;
   bool explicit_gdn_fp16 = false;
   bool dense_rq_explicit = false;
+  DenseRqAuto explicit_dense_rq = DenseRqAuto::None;
   bool head_rq_explicit = false;
+  DenseRqAuto explicit_head_rq = DenseRqAuto::None;
   bool dflash2_host_emb_explicit = false;
   bool explicit_dflash2_host_emb = false;
   bool dflash2_host_cb_explicit = false;
@@ -112,6 +116,7 @@ struct VramBudgetPlan {
 // Bytes saved when requantizing Q8_0 (34 B / 32 elems = 8.5 bpw) to target K-quant format.
 uint64_t dense_rq_savings_bytes(uint64_t q8_0_bytes, DenseRqAuto target);
 const char* dense_rq_env_str(DenseRqAuto target);
+DenseRqAuto parse_dense_rq_env(const char* env_val);
 VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in);
 
 // Shared Q8_0 requantization-eligible tensor counter (shared by gpu_backend, vx plan, and vx plan --notice).
@@ -128,26 +133,74 @@ struct PfBufEnv {
 };
 PfBufEnv resolve_pf_buf_env(double stage_layer_max, uint64_t card_vram);
 
-// Shared model-level automatic VRAM budget evaluation for `vx plan` and `vx plan --notice`
-// so CLI planning, startup notice, and live GPU execution select the exact same KV & dense-RQ policy.
+// Shared CLI prefill-allowed predicate matching --no-prefill and --track-off s4 across vx plan, notice, and serve.
+bool prefill_allowed_from_flags(bool no_prefill, std::string_view track_off);
+
+// Single source of truth for CLI KV mode resolution + explicit-pin detection
+// (handles --kv, VX_KV_DTYPE, --opt-in kv_*, and --disable kv_fp16 -> pinned F32 identically everywhere).
+struct ResolvedCliKv {
+  KvMode mode = KvMode::F16;
+  bool is_explicit = false;
+};
+ResolvedCliKv resolve_cli_kv_policy(const kern::Selection& sel,
+                                    std::optional<KvMode> cli_kv,
+                                    bool cli_kv_was_set = false);
+
+// Unified input options for model-level VramBudgetPlan construction (shared by gpu_backend, vx plan, and vx plan --notice).
+struct ModelVramPlanOptions {
+  uint64_t avail_vram_bytes = 0;
+  size_t n_stages = 1;
+  double min_stage_share = 1.0;
+  bool tp_ep = false;
+  int slots = 1;
+  int ctx = 4096;
+  bool prefill_allowed = true;
+  int64_t prefill_workspace_bytes = -1;
+  bool has_tier_ssd = false;
+  int cc_major = 8;
+  int cc_minor = 0;
+  KvMode explicit_kv_mode = KvMode::F16;
+  bool kv_explicit = false;
+  bool allow_dflash2 = false;
+  std::string dflash2_model_dir{};
+  std::vector<int> planned_stage_devs{};
+  uint64_t stage_dense_for_hint = 0;
+  uint64_t stage_exp_for_hint = 0;
+};
+
 struct ModelVramPlanResult {
   VramBudgetPlan plan{};
-  RqEligibleBytes rq_eligible{};
-  uint64_t dense_rq_savings = 0;
+  spec::dflash2::DraftPlanOverride dflash2_plan{};
+  spec::dflash2::ModelFootprintHint stage_d2_hint{};
+  RqEligibleBytes rq_eligible{};          // stage-scaled eligible bytes
+  uint64_t stage_dense_rq_savings = 0;    // stage-scaled savings (both auto & explicit VX_DENSE_RQ / VX_HEAD_RQ)
+  uint64_t total_dense_rq_savings = 0;    // full-model savings (for plan::Inputs::dense / BackendInfo)
   bool active = false;
   bool kv_explicit = false;
+  bool pf_bufs_explicit = false;
   bool dense_rq_explicit = false;
   bool head_rq_explicit = false;
 };
+
+// Core unified model-level planner used directly by gpu_backend and via the cards overload by vx plan / vx plan --notice.
+ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
+                                             const model::ModelBinding& mb,
+                                             const kern::Selection& sel,
+                                             const ModelVramPlanOptions& opts);
+
+// Convenience overload for `vx plan` and `vx plan --notice` (derives stage share, KV policy, and co-resident DFlash2).
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              const model::ModelBinding& mb,
                                              const std::vector<Card>& cards,
                                              int slots, int ctx,
                                              const kern::Selection& sel,
-                                             std::optional<KvMode> explicit_kv,
+                                             std::optional<KvMode> cli_kv,
+                                             bool cli_kv_was_set = false,
                                              bool prefill_allowed = true,
+                                             bool allow_dflash2 = true,
                                              int cc_major = 8,
-                                             int cc_minor = 0);
+                                             int cc_minor = 0,
+                                             const std::vector<int>& card_devs = {});
 
 // Query real physical GPU free VRAM (bytes) via dynamic NVML by CUDA PCI bus ID (e.g. "0000:01:00.0").
 // Used on Windows WDDM to bound `cudaMemGetInfo` against desktop/browser physical VRAM occupancy.

@@ -656,6 +656,7 @@ class GpuBackend final : public Backend {
       return curve;
     };
     uint64_t vram_plan_dense_savings = 0ULL;
+    uint64_t vram_plan_total_dense_savings = 0ULL;
     plan::VramBudgetPlan vram_plan{};
     spec::dflash2::DraftPlanOverride vram_d2_plan{};
     spec::dflash2::ModelFootprintHint stage_d2_hint = make_d2_hint(mb.bytes.dense, mb.bytes.routed_expert);
@@ -986,8 +987,6 @@ class GpuBackend final : public Backend {
       c.card_integrated = card_integrated;
       const char* auto_kv_env = std::getenv("VX_AUTO_KV_BUDGET");
       const bool auto_kv_on = auto_kv_env ? (std::atoi(auto_kv_env) != 0) : true;
-      const char* auto_vp_env = std::getenv("VX_AUTO_VRAM_PLAN");
-      const bool auto_vp_on = auto_vp_env ? (std::atoi(auto_vp_env) != 0) : true;
       const uint64_t bgt_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
       const uint64_t bgt_tier_vram = has_multi_stages ? min_stage_tier_vram : card_tier_vram;
       bool tp_ep_all_resident_est = false;
@@ -1025,192 +1024,65 @@ class GpuBackend final : public Backend {
           const uint64_t kv_only_tok = sb_q.kv_per_token > ix_tok ? (sb_q.kv_per_token - ix_tok) : 0ULL;
           return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
         };
-        if (auto_vp_on) {
-          plan::VramBudgetInput vbi{};
-          vbi.vram_avail_bytes = bgt_vram;
-          vbi.dense_bytes = raw_stg_dense;
-          vbi.routed_expert_bytes = stg_exp;
-          {
-            const plan::RqEligibleBytes rq_el = plan::count_rq_eligible_bytes(mf);
-            vbi.dense_rq_eligible_bytes = has_multi_stages
-                ? static_cast<uint64_t>(static_cast<double>(rq_el.dense) * min_stage_share)
-                : rq_el.dense;
-            vbi.head_rq_eligible_bytes = has_multi_stages ? 0ULL : rq_el.head;
-          }
+        {
           const uint64_t tier_v = bgt_tier_vram > 0 ? bgt_tier_vram : bgt_vram;
           const int plan_slots =
               pin_slots ? slots : (auto_kv_on ? std::min(slots, plan::recommended_serve_slots(tier_v)) : slots);
           const int plan_ctx =
               pin_ctx ? c.max_context : (auto_kv_on ? std::min(c.max_context, plan::recommended_serve_context(tier_v)) : c.max_context);
-          vbi.slots = plan_slots;
-          vbi.ctx = plan_ctx;
-          const uint64_t tot_toks = static_cast<uint64_t>(std::max(1, plan_slots)) * static_cast<uint64_t>(std::max(512, plan_ctx));
-          vbi.kv_fp16_bytes = tot_toks * kv_tok_for_mode(KvMode::F16);
-          vbi.kv_k32_bytes = tot_toks * kv_tok_for_mode(KvMode::K32V16);
-          vbi.kv_f32_bytes = tot_toks * kv_tok_for_mode(KvMode::F32);
-          vbi.kv_int8_bytes = tot_toks * kv_tok_for_mode(KvMode::Int8);
-          vbi.kv_q4_bytes = tot_toks * kv_tok_for_mode(KvMode::Q4);
-          {
-            plan::StateConfig kc_s;
-            kc_s.set_kv(KvMode::F16);
-            const plan::StateBytes sb_s = plan::state_bytes(st_shape, kc_s);
-            const uint64_t K = static_cast<uint64_t>(std::max<size_t>(1, n_planned_stages));
-            const uint64_t per_sl_st = tp_ep_cliff
-                ? ((sb_s.gdn_per_request + K - 1) / K + (sb_s.conv_per_request + K - 1) / K +
-                   sb_s.ple_per_request + sb_s.ring_per_request)
-                : (sb_s.gdn_per_request + sb_s.conv_per_request + sb_s.ple_per_request + sb_s.ring_per_request);
-            vbi.gdn_state_fp32_bytes = static_cast<uint64_t>(std::max(1, plan_slots)) * per_sl_st;
-          }
-          vbi.runtime_fixed_bytes = tp_ep_cliff ? std::min<uint64_t>(bgt_vram / 4, 1'680'000'000ULL)
-                                                : (has_multi_stages ? 900'000'000ULL : 650'000'000ULL);
-          if (!s4_disabled_early && !planned_tp_ep) {
-            if (c.prefill_workspace_bytes >= 0) {
-              vbi.pf_2buf_bytes = static_cast<uint64_t>(c.prefill_workspace_bytes);
-              vbi.pf_1buf_bytes = vbi.pf_2buf_bytes;
-              vbi.pf_bufs_explicit = true;
-              vbi.explicit_pf_1buf = false;
-            } else {
-              gpu::PfConfig p2{};
-              p2.hilo = (c.sel.mode == kern::Mode::Exact || !c.sel.has_opt_in("pf_hi"));
-              if (const char* env_chunk = std::getenv("VX_PF_CHUNK"); env_chunk && std::atoi(env_chunk) > 0) {
-                p2.chunk = std::atoi(env_chunk);
-              }
-              p2.bufs = 2;
-              gpu::PfConfig p1 = p2;
-              p1.bufs = 1;
-              vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p2, plan_ctx, plan_slots));
-              vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p1, plan_ctx, plan_slots));
-              double layer_max = 0.0;
-              for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
-              const plan::PfBufEnv pbe = plan::resolve_pf_buf_env(layer_max, bgt_vram);
-              vbi.pf_bufs_explicit = pbe.explicit_set;
-              vbi.explicit_pf_1buf = pbe.is_1buf;
-            }
-          }
-          vbi.cc_major = c.card.cc_major > 0 ? c.card.cc_major : 8;
-          vbi.cc_minor = c.card.cc_minor;
-          vbi.exact_mode = (c.sel.mode == kern::Mode::Exact);
-          vbi.reproducible = (c.sel.mode == kern::Mode::Reproducible || c.sel.require_batch_invariance || c.sel.verify);
-          vbi.has_tier_ssd = (c.track_opts.count("s3") > 0 && c.track_opts["s3"].find("tier=") != std::string::npos);
-          vbi.allow_kv_int8 = !c.sel.has_disable("kv_int8");
-          vbi.allow_kv_q4 = !c.sel.has_disable("kv_q4");
-          vbi.allow_dense_rq = !c.sel.has_disable("dense_rq");
-          vbi.allow_head_rq = !c.sel.has_disable("head_rq");
-          bool d2_use_q8 = true;
-          if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) d2_use_q8 = (std::atoi(q8) != 0);
-          vbi.allow_draft_q4 = d2_use_q8 && (vbi.cc_major >= 7);
-          const char* kv_env_raw = std::getenv("VX_KV_DTYPE");
-          const bool kv_env_explicit = kv_env_raw && *kv_env_raw && std::string_view(kv_env_raw) != "auto";
           const bool kv_cli_explicit = eff_opts.count("kv") > 0 && get(eff_opts, "kv", "") != "auto";
-          vbi.kv_explicit = c.kv_mode.has_value() || kv_env_explicit || kv_cli_explicit ||
-                            c.sel.has_opt_in("kv_int8") || c.sel.has_opt_in("kv_q4") || c.sel.has_opt_in("kv_k32");
-          vbi.explicit_kv_mode = gpu::resolve_kv_mode(c);
-          vbi.dense_rq_explicit = (std::getenv("VX_DENSE_RQ") && *std::getenv("VX_DENSE_RQ"));
-          vbi.head_rq_explicit = (std::getenv("VX_HEAD_RQ") && *std::getenv("VX_HEAD_RQ"));
-          auto env_non_auto = [](const char* k) -> bool {
-            const char* v = std::getenv(k);
-            return v && *v && !spec::dflash2::iequals_ascii(v, "auto");
-          };
-          vbi.dflash2_host_emb_explicit = env_non_auto("VX_DFLASH2_HOST_EMB");
-          if (vbi.dflash2_host_emb_explicit) vbi.explicit_dflash2_host_emb = spec::dflash2::env_host_emb(bgt_vram, stage_d2_hint);
-          vbi.dflash2_host_cb_explicit = env_non_auto("VX_DFLASH2_HOST_CB");
-          if (vbi.dflash2_host_cb_explicit) vbi.explicit_dflash2_host_cb = spec::dflash2::env_host_cb(bgt_vram, stage_d2_hint);
-          vbi.dflash2_q4_explicit = env_non_auto("VX_DFLASH2_Q4");
-          if (vbi.dflash2_q4_explicit) vbi.explicit_dflash2_q4 = spec::dflash2::env_q4_mode(vbi.cc_major, bgt_vram, d2_use_q8, stage_d2_hint);
-          vbi.dflash2_vocab_explicit = (std::getenv("VX_DFLASH2_VOCAB") && *std::getenv("VX_DFLASH2_VOCAB"));
-          if (allow_d2_env && d2_env && !d2_env->empty()) {
-            const std::vector<int> chk_devs = has_multi_stages ? planned_stage_devs : std::vector<int>{c.device};
-            const auto da_vp = spec::dflash2::resolve_env_device_assignment();
-            bool co_res = false;
-            if (!chk_devs.empty()) {
-              const int tdev = chk_devs.back();
-              for (int d : chk_devs) {
-                if (da_vp.primary_on(d, tdev) || da_vp.secondary_on(d, tdev)) co_res = true;
-              }
-            }
-            if (co_res) {
-              const auto d2_sh = spec::dflash2::read_checkpoint_shape(*d2_env, mb.hp.n_embd, mb.hp.n_vocab);
-              const int active_v = spec::dflash2::resolve_active_vocab(d2_sh.vocab, mb.hp.n_vocab, emb_rows_d2, out_rows_d2);
-              const int head_rows_128k =
-                  spec::dflash2::resolve_vocab_head_rows(*d2_env, gguf_dir_d2, d2_sh.hidden_size, active_v, true);
-              const int head_rows_64k =
-                  spec::dflash2::resolve_vocab_head_rows(*d2_env, gguf_dir_d2, d2_sh.hidden_size, active_v, false);
-              auto vp_full = spec::dflash2::make_env_engine_vram_params(
-                  *d2_env, d2_sh, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, plan_slots, plan_ctx,
-                  64ULL << 30, {}, out_type_d2, vbi.cc_major, emb_rows_d2, out_rows_d2);
-              vp_full.host_emb = false;
-              vp_full.host_cb = false;
-              vp_full.q4_mode = 0;
-              vp_full.head_vocab_rows = head_rows_128k;
-              auto vp_he = vp_full; vp_he.host_emb = true;
-              auto vp_hcb = vp_he; vp_hcb.host_cb = true;
-              auto vp_q4 = vp_hcb;
-              vp_q4.q4_mode = vbi.allow_draft_q4 ? spec::dflash2::resolve_q4_mode(2, vbi.cc_major) : 0;
-              auto vp_h64_ref = vp_hcb;
-              vp_h64_ref.q4_mode = vbi.dflash2_q4_explicit
-                                       ? spec::dflash2::resolve_q4_mode(vbi.explicit_dflash2_q4, vbi.cc_major)
-                                       : vp_q4.q4_mode;
-              auto vp_h64_cmp = vp_h64_ref;
-              vp_h64_cmp.head_vocab_rows = head_rows_64k;
-              const uint64_t b_full = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_full);
-              const uint64_t b_he = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_he);
-              const uint64_t b_hcb = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_hcb);
-              const uint64_t b_q4 = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_q4);
-              const uint64_t b_h64_ref = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_h64_ref);
-              const uint64_t b_h64_cmp = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_h64_cmp);
-              vbi.draft_full_bytes = b_full;
-              vbi.draft_emb_savings = b_full > b_he ? (b_full - b_he) : 0ULL;
-              vbi.draft_cb_savings = b_he > b_hcb ? (b_he - b_hcb) : 0ULL;
-              vbi.draft_q4_savings = b_hcb > b_q4 ? (b_hcb - b_q4) : 0ULL;
-              vbi.draft_head64k_savings = b_h64_ref > b_h64_cmp ? (b_h64_ref - b_h64_cmp) : 0ULL;
-              if (vbi.dflash2_q4_explicit) {
-                auto vp_eq4 = vp_hcb;
-                vp_eq4.q4_mode = spec::dflash2::resolve_q4_mode(vbi.explicit_dflash2_q4, vbi.cc_major);
-                const uint64_t b_eq4 = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_eq4);
-                vbi.explicit_draft_q4_savings = b_hcb > b_eq4 ? (b_hcb - b_eq4) : 0ULL;
-              }
-            }
-          }
+          const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(c.sel, c.kv_mode, kv_cli_explicit);
+          plan::ModelVramPlanOptions vp_opts{};
+          vp_opts.avail_vram_bytes = bgt_vram;
+          vp_opts.n_stages = std::max<size_t>(1, n_planned_stages);
+          vp_opts.min_stage_share = min_stage_share;
+          vp_opts.tp_ep = planned_tp_ep;
+          vp_opts.slots = plan_slots;
+          vp_opts.ctx = plan_ctx;
+          vp_opts.prefill_allowed = !s4_disabled_early;
+          vp_opts.prefill_workspace_bytes = c.prefill_workspace_bytes;
+          vp_opts.has_tier_ssd = (c.track_opts.count("s3") > 0 && c.track_opts["s3"].find("tier=") != std::string::npos);
+          vp_opts.cc_major = c.card.cc_major > 0 ? c.card.cc_major : 8;
+          vp_opts.cc_minor = c.card.cc_minor;
+          vp_opts.explicit_kv_mode = rkv.mode;
+          vp_opts.kv_explicit = rkv.is_explicit;
+          vp_opts.allow_dflash2 = allow_d2_env && d2_env && !d2_env->empty();
+          if (vp_opts.allow_dflash2) vp_opts.dflash2_model_dir = *d2_env;
+          vp_opts.planned_stage_devs = has_multi_stages ? planned_stage_devs : std::vector<int>{c.device};
+          vp_opts.stage_dense_for_hint = stage_dense_for_hint;
+          vp_opts.stage_exp_for_hint = stg_exp;
 
-          vram_plan = plan::compute_vram_budget_plan(vbi);
-          if (vbi.draft_full_bytes > 0) {
-            vram_d2_plan.active = true;
-            vram_d2_plan.host_emb = vram_plan.dflash2_host_emb;
-            vram_d2_plan.host_cb = vram_plan.dflash2_host_cb;
-            vram_d2_plan.q4_mode = vram_plan.dflash2_q4;
-            vram_d2_plan.prefer_128k = vram_plan.dflash2_prefer_128k;
-          }
-          if (vram_plan.max_rung_applied > 0) {
-            if (!vbi.kv_explicit && vram_plan.kv_mode != gpu::resolve_kv_mode(c)) {
-              c.kv_mode = vram_plan.kv_mode;
-              c.kv_auto_selected = true;
-              plan::StateConfig kc_new;
-              kc_new.set_kv(vram_plan.kv_mode);
-              const plan::StateBytes sb_new = plan::state_bytes(st_shape, kc_new);
-              if (sb_new.kv_per_token > 0) kv_b_per_tok = sb_new.kv_per_token;
+          const plan::ModelVramPlanResult mvp = plan::evaluate_model_vram_plan(mf, mb, c.sel, vp_opts);
+          vram_plan_dense_savings = mvp.stage_dense_rq_savings;
+          vram_plan_total_dense_savings = mvp.total_dense_rq_savings;
+          if (mvp.stage_d2_hint.total_model_vram_bytes > 0) stage_d2_hint = mvp.stage_d2_hint;
+          if (mvp.active) {
+            vram_plan = mvp.plan;
+            vram_d2_plan = mvp.dflash2_plan;
+            if (vram_plan.max_rung_applied > 0) {
+              if (!mvp.kv_explicit && vram_plan.kv_mode != gpu::resolve_kv_mode(c)) {
+                c.kv_mode = vram_plan.kv_mode;
+                c.kv_auto_selected = true;
+                plan::StateConfig kc_new;
+                kc_new.set_kv(vram_plan.kv_mode);
+                const plan::StateBytes sb_new = plan::state_bytes(st_shape, kc_new);
+                if (sb_new.kv_per_token > 0) kv_b_per_tok = sb_new.kv_per_token;
+              }
+              if (vram_plan.pf_1buf && !mvp.pf_bufs_explicit) {
+                c.auto_prefill_bufs = 1;
+              }
+              if (vram_plan.dense_rq != plan::DenseRqAuto::None && !mvp.dense_rq_explicit) {
+                c.auto_dense_rq = plan::dense_rq_env_str(vram_plan.dense_rq);
+              }
+              if (vram_plan.head_rq != plan::DenseRqAuto::None && !mvp.head_rq_explicit) {
+                c.auto_head_rq = plan::dense_rq_env_str(vram_plan.head_rq);
+              }
+              std::printf("serve: [VRAM-PLAN] %s (avail=%.2f GB non_exp=%.2f GB exp_vram=%.2f GB)\n",
+                          vram_plan.summary.c_str(),
+                          static_cast<double>(bgt_vram) / 1e9,
+                          static_cast<double>(vram_plan.planned_non_expert_bytes) / 1e9,
+                          static_cast<double>(vram_plan.planned_expert_vram_bytes) / 1e9);
             }
-            if (vram_plan.pf_1buf && !vbi.pf_bufs_explicit) {
-              c.auto_prefill_bufs = 1;
-            }
-            if (vram_plan.dense_rq != plan::DenseRqAuto::None && !vbi.dense_rq_explicit) {
-              c.auto_dense_rq = plan::dense_rq_env_str(vram_plan.dense_rq);
-              vram_plan_dense_savings += plan::dense_rq_savings_bytes(vbi.dense_rq_eligible_bytes, vram_plan.dense_rq);
-            }
-            if (vram_plan.head_rq != plan::DenseRqAuto::None && !vbi.head_rq_explicit) {
-              c.auto_head_rq = plan::dense_rq_env_str(vram_plan.head_rq);
-              vram_plan_dense_savings += plan::dense_rq_savings_bytes(vbi.head_rq_eligible_bytes, vram_plan.head_rq);
-            }
-            if (vram_plan_dense_savings > 0) {
-              const uint64_t adj_d = stage_dense_for_hint > vram_plan_dense_savings
-                                         ? (stage_dense_for_hint - vram_plan_dense_savings)
-                                         : 0ULL;
-              stage_d2_hint = make_d2_hint(adj_d, stg_exp);
-            }
-            std::printf("serve: [VRAM-PLAN] %s (avail=%.2f GB non_exp=%.2f GB exp_vram=%.2f GB)\n",
-                        vram_plan.summary.c_str(),
-                        static_cast<double>(bgt_vram) / 1e9,
-                        static_cast<double>(vram_plan.planned_non_expert_bytes) / 1e9,
-                        static_cast<double>(vram_plan.planned_expert_vram_bytes) / 1e9);
           }
         }
         if (auto_kv_on) {
@@ -2023,7 +1895,7 @@ class GpuBackend final : public Backend {
     info_.snapshot_bytes = !pp ? eng::dense_bytes(*se_) : (has_gdn_fp16 ? (state_b_per_slot / 2u) : state_b_per_slot);
     info_.kv_bytes_per_token = !pp ? eng::kv_bytes_per_token(*se_) : 0;
     info_.kv_mode = gpu::resolve_kv_mode(cfg_);
-    info_.dense_rq_savings_bytes = vram_plan_dense_savings;
+    info_.dense_rq_savings_bytes = vram_plan_total_dense_savings;
     eff_link_gbs_ = eff_link_gbs;
     measured_short_cap_ = resolve_short_prefill_cap(*se_);
     sc.pf_short_max = measured_short_cap_;

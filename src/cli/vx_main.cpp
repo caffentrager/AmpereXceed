@@ -98,7 +98,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -111,7 +111,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel"};
+    "stages", "split", "parallel", "draft", "prefill-ws-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -460,7 +460,9 @@ int cmd_plan(const Args& a) {
   sel.mode = mode_str == "exact" ? kern::Mode::Exact
            : mode_str == "reproducible" ? kern::Mode::Reproducible
            : kern::Mode::Default;
-  sel.require_batch_invariance = (sel.mode == kern::Mode::Reproducible);
+  sel.verify = a.has("verify") && a.get("verify", "0") != "0";
+  sel.require_batch_invariance =
+      (sel.mode == kern::Mode::Reproducible) || (a.has("reproducible") && a.get("reproducible", "0") != "0");
   kern::validate_selection_csv(a.get("opt-in"), a.has("opt-in"), a.get("disable"), a.has("disable"));
   if (a.has("opt-in")) {
     sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
@@ -472,13 +474,9 @@ int cmd_plan(const Args& a) {
     }
   }
   kern::validate_selection_options(sel);
-  if (!explicit_kv.has_value() && sel.mode != kern::Mode::Exact) {
-    const bool has_kv_opt = (sel.has_opt_in("kv_q4") && !sel.has_disable("kv_q4")) ||
-                            (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
-                            (sel.has_opt_in("kv_k32") && !sel.has_disable("kv_k32"));
-    if (!has_kv_opt && sel.has_disable("kv_fp16")) explicit_kv = vx::KvMode::F32;
-  }
-  vx::KvMode km = gpu::resolve_kv_mode(sel, explicit_kv);
+  const bool kv_cli_set = explicit_kv.has_value();
+  const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, kv_cli_set);
+  vx::KvMode km = rkv.mode;
   auto in = plan::inputs_from_model(mb, km);
   {
     plan::StateConfig kc;
@@ -533,6 +531,7 @@ int cmd_plan(const Args& a) {
     }
   }
   int min_cc_major = 8, min_cc_minor = 0;
+  std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
     const auto r = run_probe(a);
     double est_hbm = 0.0;
@@ -551,12 +550,14 @@ int cmd_plan(const Args& a) {
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
         if (g.error.empty()) {
-          const uint64_t raw_free = g.vram_free > 0 ? g.vram_free : g.vram_total;
-          const uint64_t eff_vram =
-              g.driver_model == "WDDM"
-                  ? std::min<uint64_t>(raw_free, static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(g.vram_total)))
-                  : raw_free;
+          const uint64_t sim_v = gpu::sim_vram_bytes_for_device(g.index, g.vram_total);
+          const bool sim_applied = (sim_v > 0 && sim_v != g.vram_total);
+          uint64_t eff_vram = sim_applied ? sim_v : (g.vram_free > 0 ? g.vram_free : g.vram_total);
+          if (!sim_applied && g.driver_model == "WDDM") {
+            eff_vram = std::min<uint64_t>(eff_vram, static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(g.vram_total)));
+          }
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+          probed_card_devs.push_back(g.index);
         }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
       const auto rp = platform::ram_probe();
@@ -580,9 +581,16 @@ int cmd_plan(const Args& a) {
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
   {
-    const bool prefill_ok = !a.has("no-prefill") || a.get("no-prefill", "0") == "0";
-    const auto mvp = plan::evaluate_model_vram_plan(mf, mb, in.cards, in.requests, in.ctx, sel, explicit_kv,
-                                                    prefill_ok, min_cc_major, min_cc_minor);
+    const bool prefill_ok = plan::prefill_allowed_from_flags(
+        a.has("no-prefill") && a.get("no-prefill", "0") != "0", a.get("track-off", "none"));
+    const bool allow_d2 =
+        !(a.has("no-drafter") && a.get("no-drafter", "0") != "0") && a.get("draft", "auto") != "0";
+    const auto mvp = plan::evaluate_model_vram_plan(
+        mf, mb, in.cards, in.requests, in.ctx, sel, explicit_kv, kv_cli_set,
+        prefill_ok, allow_d2, min_cc_major, min_cc_minor, probed_card_devs);
+    if (mvp.total_dense_rq_savings > 0) {
+      in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
+    }
     if (mvp.active && mvp.plan.max_rung_applied > 0) {
       if (!mvp.kv_explicit && mvp.plan.kv_mode != km) {
         km = mvp.plan.kv_mode;
@@ -590,9 +598,6 @@ int cmd_plan(const Args& a) {
         kc_new.set_kv(km);
         const plan::StateBytes sb_new = plan::state_bytes(plan::state_shape(mb), kc_new);
         if (sb_new.kv_per_token > 0) in.kv_bytes_per_token = sb_new.kv_per_token;
-      }
-      if (mvp.dense_rq_savings > 0) {
-        in.dense = (in.dense > mvp.dense_rq_savings) ? (in.dense - mvp.dense_rq_savings) : 0ULL;
       }
       std::printf("plan: [VRAM-PLAN] %s\n", mvp.plan.summary.c_str());
     }

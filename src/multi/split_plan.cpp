@@ -2863,12 +2863,22 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (da.dev2 >= 0) {
           const uint64_t d2_vram = in.dflash2_dev2_phys_vram;
           const int d2_cc = (in.dflash2_dev2_cc_major > 0) ? in.dflash2_dev2_cc_major : 8;
+          const bool d2_is_aux =
+              std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev2; });
+          const spec::dflash2::DraftPlanOverride sp_plan_ov2 =
+              (spec_cfg && spec_cfg->dflash2_plan.active && !d2_is_aux) ? spec_cfg->dflash2_plan
+                                                                        : spec::dflash2::DraftPlanOverride{};
+          const spec::dflash2::ModelFootprintHint sp_model_hint2 =
+              (spec_cfg && !d2_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
           auto vp2_128k = spec::dflash2::make_env_engine_vram_params(
               *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
-              16ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram);
+              16ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram, sp_model_hint2, sp_plan_ov2);
           auto vp2_64k = spec::dflash2::make_env_engine_vram_params(
               *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
-              8ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram);
+              8ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram, sp_model_hint2, sp_plan_ov2);
+          // engine2 shares engine1's resolved vocab file (dflash2_cuda.cu:2077,2158).
+          vp2_128k.head_vocab_rows = vp1_128k.head_vocab_rows;
+          vp2_64k.head_vocab_rows = vp1_64k.head_vocab_rows;
           auto vp2_128k_noq4 = vp2_128k;
           vp2_128k_noq4.cc_major = 6;
           vp2_128k_noq4.q4_mode = 0;

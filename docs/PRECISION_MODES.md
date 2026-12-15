@@ -34,7 +34,10 @@ All default-on approximations below were measured against the CPU FP32 reference
     - **Rung 1–2 (Zero-loss)**: DFlash2/DMTP `host_emb` + `host_cb` zero-copy pinned RAM, compact S3 staging (`<= 48`), `s3:grow`, and async `ws_lend`.
     - **Rung 3–4 (KV compression)**: automatic `kv_int8` (`-45.6%` KV) and `kv_q4` (NVFP4 + 256-pt Hadamard, `-67.7%` KV) plus 1-buffer S4 prefill (`pf_1buf`).
     - **Rung 5 (Severe squeeze)**: DFlash2 Q4 + 64K vocab head (target verification stays lossless) and load-time `Q8_0` dense/head K-quant requantization (`dense_rq` `Q5_K`/`Q4_K`, `head_rq` `Q6_K`/`Q5_K`).
-  - **How to opt out**: pin `--kv f16`, pass `--disable kv_int8,kv_q4,dense_rq,head_rq` or `--disable all`, use `--mode reproducible`/`--mode exact`, or set `VX_AUTO_VRAM_PLAN=0`.
+  - **How to opt out (three distinct scopes)**:
+    - **Pin KV precision only**: `--kv f16` (locks KV cache to FP16 while keeping non-KV rungs such as `pf_1buf`, DFlash2 host tables/Q4, or `dense_rq`/`head_rq` under `VX_AUTO_VRAM_PLAN=1`).
+    - **Block automatic lossy compression (KV + weight RQ)**: `--disable kv_int8,kv_q4,dense_rq,head_rq` or `--disable all` (keeps FP16 KV and original `Q8_0` dense/head weights; lossless rungs such as DFlash2 `host_emb`/`host_cb` or `pf_1buf` remain eligible).
+    - **Disable the entire dynamic planner (all rungs 1–5)**: set `VX_AUTO_VRAM_PLAN=0`, or run with `--mode reproducible` / `--mode exact`.
 - **Short-Prefill `CertainChain` Routing**:
   - Active only in non-reproducible `--mode default` (bypassed in `reproducible`/`exact` whenever S4 is available). Non-SSD RAM offload auto-calibrates in `32..256` (override via `VX_PF_SHORT_MAX`); SSD-tier defaults to `32`; all-VRAM `TP+EP`/`Hybrid` uses `VX_PF_TPEP_SHORT_MAX` (default `256`).
 
