@@ -5039,29 +5039,41 @@ class DFlash2Engine {
     }
     {
       const auto& loc = emb_loc;
-      auto try_alloc_host_emb = [&](size_t nbytes) -> uint8_t* {
-        if (!want_host_emb) return nullptr;
+      // When `want_host_emb` is true, host planners (split_plan / gpu_backend / spec_env_config) reserved
+      // 0 GPU VRAM bytes for token_embd before S3/S4 placement. Never silently fall back to unreserved
+      // cudaMalloc() into S3/S4 VRAM; fail cleanly with actionable remediation (`VX_DFLASH2_HOST_EMB=0`).
+      auto alloc_host_emb_or_throw = [&](size_t nbytes) -> uint8_t* {
         int can_map = 0;
-        if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) == cudaSuccess && can_map != 0) {
-          void* hp = nullptr;
-          cudaError_t ce = cudaHostAlloc(&hp, nbytes, cudaHostAllocMapped);
-          if (ce == cudaSuccess && hp != nullptr) {
-            void* dp = nullptr;
-            ce = cudaHostGetDevicePointer(&dp, hp, 0);
-            if (ce == cudaSuccess && dp != nullptr) {
-              h_emb_raw = static_cast<uint8_t*>(hp);
-              d_emb_raw = static_cast<uint8_t*>(dp);
-              emb_is_host_mapped = true;
-              return h_emb_raw;
-            }
-            (void)cudaFreeHost(hp);
-          }
-          (void)cudaGetLastError();
-        } else {
-          (void)cudaGetLastError();
+        const cudaError_t attr_ce = cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev);
+        if (attr_ce != cudaSuccess || can_map == 0) {
+          if (attr_ce != cudaSuccess) (void)cudaGetLastError();
+          throw std::runtime_error(
+              "dflash2: zero-copy mapped host token_embd is unsupported on dev=" + std::to_string(dev) +
+              " (cudaDevAttrCanMapHostMemory=" + std::to_string(can_map) +
+              "); set VX_DFLASH2_HOST_EMB=0 to reserve and place token_embd in GPU VRAM");
         }
-        std::fprintf(stderr, "dflash2: [WARN] zero-copy mapped host token_embd unavailable on dev=%d; falling back to VRAM\n", dev);
-        return nullptr;
+        void* hp = nullptr;
+        cudaError_t ce = cudaHostAlloc(&hp, nbytes, cudaHostAllocMapped);
+        if (ce != cudaSuccess || hp == nullptr) {
+          (void)cudaGetLastError();
+          throw std::runtime_error(
+              "dflash2: failed to allocate zero-copy mapped host token_embd (" + std::to_string(nbytes) +
+              " bytes) on dev=" + std::to_string(dev) + ": " + cudaGetErrorString(ce) +
+              " (set VX_DFLASH2_HOST_EMB=0 to reserve and place token_embd in GPU VRAM)");
+        }
+        void* dp = nullptr;
+        ce = cudaHostGetDevicePointer(&dp, hp, 0);
+        if (ce != cudaSuccess || dp == nullptr) {
+          (void)cudaFreeHost(hp);
+          (void)cudaGetLastError();
+          throw std::runtime_error(
+              "dflash2: cudaHostGetDevicePointer failed for token_embd on dev=" + std::to_string(dev) + ": " +
+              cudaGetErrorString(ce) + " (set VX_DFLASH2_HOST_EMB=0 to reserve and place token_embd in GPU VRAM)");
+        }
+        h_emb_raw = static_cast<uint8_t*>(hp);
+        d_emb_raw = static_cast<uint8_t*>(dp);
+        emb_is_host_mapped = true;
+        return h_emb_raw;
       };
       if (loc.ggml_type == 23 || loc.ggml_type == 8) {
         emb_ggml_type = loc.ggml_type;
@@ -5071,7 +5083,8 @@ class DFlash2Engine {
           throw std::runtime_error("dflash2: token_embd byte span " + std::to_string(nbytes) +
                                    " exceeds verified tensor size " + std::to_string(loc.nbytes));
         }
-        if (uint8_t* hdst = try_alloc_host_emb(nbytes)) {
+        if (want_host_emb) {
+          uint8_t* hdst = alloc_host_emb_or_throw(nbytes);
           read_loc_into(loc, nbytes, "token_embd", hdst);
         } else {
           std::vector<uint8_t> hbuf;
@@ -5103,9 +5116,11 @@ class DFlash2Engine {
           read_loc_bytes(loc, src_nbytes, "token_embd", src_all);
           src_base = src_all.data();
         }
-        uint8_t* hdst = try_alloc_host_emb(q8_nbytes);
+        uint8_t* hdst = nullptr;
         std::vector<uint8_t> q8_all;
-        if (!hdst) {
+        if (want_host_emb) {
+          hdst = alloc_host_emb_or_throw(q8_nbytes);
+        } else {
           q8_all.resize(q8_nbytes);
           hdst = q8_all.data();
         }
@@ -5269,18 +5284,25 @@ class DFlash2Engine {
     kv_slots = 1;
     if (max_kv_slots > 1) {
       size_t free_b = 0, tot_b = 0;
-      (void)cudaMemGetInfo(&free_b, &tot_b);
-      if (eff_vram_b > 0 && tot_b > 0 && eff_vram_b < tot_b) {
-        const uint64_t used_b = (tot_b > free_b) ? static_cast<uint64_t>(tot_b - free_b) : 0ULL;
-        free_b = (eff_vram_b > used_b) ? static_cast<size_t>(eff_vram_b - used_b) : 0;
+      const bool got_mem = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
+      if (!got_mem) (void)cudaGetLastError();
+      std::optional<uint64_t> measured_free;
+      if (got_mem) {
+        uint64_t fb = static_cast<uint64_t>(free_b);
+        if (eff_vram_b > 0 && tot_b > 0 && eff_vram_b < tot_b) {
+          const uint64_t used_b = (tot_b > free_b) ? static_cast<uint64_t>(tot_b - free_b) : 0ULL;
+          fb = (eff_vram_b > used_b) ? (eff_vram_b - used_b) : 0ULL;
+        }
+        measured_free = fb;
       }
       const size_t per_slot_kv = static_cast<size_t>(kv_bytes_per_slot(kLayers, kKVHeads, kHeadDim, max_ctx));
-      kv_slots = effective_kv_slots(max_kv_slots, static_cast<uint64_t>(per_slot_kv), static_cast<uint64_t>(free_b));
+      kv_slots = effective_kv_slots(max_kv_slots, static_cast<uint64_t>(per_slot_kv), measured_free);
       if (kv_slots < max_kv_slots) {
         std::fprintf(stderr,
                      "dflash2: [WARN] clamped kv_slots %d -> %d (max_ctx=%d, per_slot_kv=%.1f MB, free=%.2f GB, cap=%.2f GB)\n",
                      max_kv_slots, kv_slots, max_ctx, static_cast<double>(per_slot_kv) / 1e6,
-                     static_cast<double>(free_b) / 1e9, static_cast<double>(kMaxKvCacheBudgetBytes) / 1e9);
+                     measured_free ? (static_cast<double>(*measured_free) / 1e9) : -1.0,
+                     static_cast<double>(kMaxKvCacheBudgetBytes) / 1e9);
       }
     }
     max_batch_rows = (kv_slots > 1) ? std::max(max_block, std::min(kMaxBatchRows, kv_slots * 8)) : max_block;

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,20 +62,29 @@ inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int ma
   return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * max_ctx * kv_dim * sizeof(fp16)
 }
 
-// Shared effective KV slot count under the loader's 4 GiB KV cache cap (and optional runtime free VRAM).
-// Used by both dflash2_engine.cuh:init and estimate_engine_vram_bytes so long-context multi-slot plans match runtime.
-inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+// Shared effective KV slot count under the loader's 4 GiB KV cache cap and optional measured live free VRAM.
+// Pass `std::nullopt` when live free VRAM is not yet measured (planner side -> 4 GiB cap);
+// pass a measured value (including `0`, e.g. exhausted VRAM or simulated cap reached) to enforce live headroom.
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv,
+                              std::optional<uint64_t> free_vram_b) {
   if (requested_slots <= 1) return 1;
   uint64_t budget_b = kMaxKvCacheBudgetBytes;
-  if (free_vram_b > 0) {
-    const uint64_t safe_free = (free_vram_b > (1024ULL << 20))
-                                   ? (free_vram_b - (1024ULL << 20))
-                                   : ((free_vram_b > (768ULL << 20)) ? (free_vram_b / 3) : 0ULL);
-    const uint64_t third_free = (free_vram_b > (1ULL << 30)) ? (free_vram_b / 3) : 0ULL;
+  if (free_vram_b.has_value()) {
+    const uint64_t fv = *free_vram_b;
+    const uint64_t safe_free = (fv > (1024ULL << 20))
+                                   ? (fv - (1024ULL << 20))
+                                   : ((fv > (768ULL << 20)) ? (fv / 3) : 0ULL);
+    const uint64_t third_free = (fv > (1ULL << 30)) ? (fv / 3) : 0ULL;
     budget_b = std::min<uint64_t>(kMaxKvCacheBudgetBytes, std::max<uint64_t>(third_free, safe_free));
   }
   const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
   return std::clamp(requested_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+}
+
+// Planner convenience overload (0 = unmeasured -> 4 GiB cap; positive = measured live free VRAM).
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+  return effective_kv_slots(requested_slots, per_slot_kv,
+                            free_vram_b > 0 ? std::optional<uint64_t>(free_vram_b) : std::nullopt);
 }
 
 // Shared ASCII case-insensitive equality helper for env parsing.
@@ -274,7 +284,7 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
   const int eff_ctx = std::max(4096, p.max_ctx);
   const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx);
-  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, 0);
+  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, std::nullopt);
   const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
 
   // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh:5289-5339`).

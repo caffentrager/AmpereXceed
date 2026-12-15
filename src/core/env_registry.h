@@ -50,7 +50,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_DFLASH2_VOCAB", "", "dmtp", "64K-128K compact vocab token-ID list for auxiliary DFlash2/DMTP drafter."},
     {"VX_DFLASH2_DEVICE", "", "dmtp", "GPU device index for auxiliary or same-GPU co-resident DFlash2/DMTP drafting."},
     {"VX_DFLASH2_DEVICE2", "", "dmtp", "Optional second auxiliary GPU index for dual-device async DFlash2/DMTP drafting."},
-    {"VX_DFLASH2_Q4", "auto", "dmtp", "Runtime Q4_1 compression for DFlash2/DMTP drafter (auto=2 on <10 GiB Volta+, 0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)."},
+    {"VX_DFLASH2_Q4", "auto", "dmtp", "Runtime Q4_1 compression for DFlash2/DMTP drafter (auto=2 on <10 GiB Volta+ when VX_DFLASH2_Q8!=0, 0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)."},
     {"VX_DFLASH2_Q8", "1", "dmtp", "Runtime Q8_0 quantization for DFlash2/DMTP drafter weights (1=on, 0=BF16/FP16)."},
     {"VX_DFLASH2_HOST_EMB", "auto", "dmtp", "Keep DFlash2/DMTP token_embd table in zero-copy mapped host RAM (auto=1 on <=13.5 GB GPUs, 0=VRAM, 1=host)."},
     {"VX_DFLASH2_BLOCK", "auto", "dmtp", "Override DFlash2/DMTP block horizon up to checkpoint block_size (e.g. 8 or 16)."},

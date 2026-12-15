@@ -4660,6 +4660,16 @@ int main(int argc, char** argv) {
                   tp_01_12g.stages.back().mtp < 1'500'000'000ull &&
                   tp_10_16g.stages.back().mtp >= 1'600'000'000ull,
               "PASS 38.16: plan_tp_ep must select dflash2_bytes_128k_low on 12 GiB terminal rank vs dflash2_bytes_128k on 16 GiB");
+
+        // Codex R1 P1-2 regression: effective_kv_slots must distinguish measured free_vram_b==0 (exhausted -> 1 slot)
+        // from unmeasured std::nullopt (planner 4 GiB cap -> 4 slots) at 4x8192 (41,943,040 B/slot).
+        const uint64_t q4_8k_slot = vx::spec::dflash2::kv_bytes_per_slot(5, 2, 128, 8192);
+        check(q4_8k_slot == 41'943'040ULL, "PASS 38.16: 2-KV-head 8K per-slot KV must be 41,943,040 B");
+        check(vx::spec::dflash2::effective_kv_slots(4, q4_8k_slot, std::optional<uint64_t>{320'000'000ULL}) == 1 &&
+                  vx::spec::dflash2::effective_kv_slots(4, q4_8k_slot, std::optional<uint64_t>{1ULL}) == 1 &&
+                  vx::spec::dflash2::effective_kv_slots(4, q4_8k_slot, std::optional<uint64_t>{0ULL}) == 1 &&
+                  vx::spec::dflash2::effective_kv_slots(4, q4_8k_slot, std::optional<uint64_t>{std::nullopt}) == 4,
+              "PASS 38.16: measured free_vram_b==0 must clamp kv_slots to 1 while std::nullopt retains 4 GiB planner cap");
       }
 
       std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10/low-vram) verified");

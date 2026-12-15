@@ -190,12 +190,10 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
   int exec_cc_major = 0;
   for (const auto& card : in.cards) {
     if (card.device == d1_dev) {
-      d1_phys_vram = spec::dflash2::effective_draft_vram_bytes(
-          card.device, (card.phys_vram > 0) ? card.phys_vram : card.vram);
+      d1_phys_vram = (card.phys_vram > 0) ? card.phys_vram : card.vram;
     }
     if (card.device == exec_dev) {
-      exec_phys_vram = spec::dflash2::effective_draft_vram_bytes(
-          card.device, (card.phys_vram > 0) ? card.phys_vram : card.vram);
+      exec_phys_vram = (card.phys_vram > 0) ? card.phys_vram : card.vram;
       if (card.arch_cc > 0) exec_cc_major = card.arch_cc / 10;
     }
   }
@@ -2638,7 +2636,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (g.index == d) {
           c.label = g.name;
           c.vram = card_vram_by_idx[static_cast<size_t>(idx)];
-          c.phys_vram = g.vram_total;
+          c.phys_vram = sim_vram_by_idx[static_cast<size_t>(idx)] ? card_vram_by_idx[static_cast<size_t>(idx)] : g.vram_total;
           c.numa_node = g.numa_node;
           c.socket_id = pkg_of_node(g.numa_node);
           c.arch_cc = g.cc_major * 10 + g.cc_minor;
@@ -2845,9 +2843,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         const uint64_t dflt_phys = (da.dev1 >= 0)
                                        ? in.dflash2_dev1_phys_vram
                                        : (cards.empty() ? 0ULL
-                                                        : spec::dflash2::effective_draft_vram_bytes(
-                                                              cards.back().device,
-                                                              cards.back().phys_vram > 0 ? cards.back().phys_vram : cards.back().vram));
+                                                        : (cards.back().phys_vram > 0 ? cards.back().phys_vram : cards.back().vram));
         const int dflt_cc1 = (da.dev1 >= 0 && in.dflash2_dev1_cc_major > 0)
                                  ? in.dflash2_dev1_cc_major
                                  : (cards.empty() ? 8 : (cards.back().arch_cc / 10));
