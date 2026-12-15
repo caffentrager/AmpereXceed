@@ -72,9 +72,10 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
   p.dflash2_host_cb = in.dflash2_host_cb_explicit ? in.explicit_dflash2_host_cb : false;
   p.dflash2_q4 = in.dflash2_q4_explicit ? ((in.cc_major > 0 && in.cc_major < 7) ? 0 : in.explicit_dflash2_q4) : 0;
   p.dflash2_prefer_128k = true;
-  const bool allow_rq_mode = !in.exact_mode && !in.reproducible;
-  if (in.dense_rq_explicit && in.allow_dense_rq && allow_rq_mode) p.dense_rq = in.explicit_dense_rq;
-  if (in.head_rq_explicit && in.allow_head_rq && allow_rq_mode) p.head_rq = in.explicit_head_rq;
+  // Explicit VX_DENSE_RQ / VX_HEAD_RQ match engine_impl.cuh:540 (allowed whenever !exact_mode && allow_*_rq,
+  // where evaluate_model_vram_plan gates allow_*_rq on !require_batch_invariance && !has_disable).
+  if (in.dense_rq_explicit && in.allow_dense_rq && !in.exact_mode) p.dense_rq = in.explicit_dense_rq;
+  if (in.head_rq_explicit && in.allow_head_rq && !in.exact_mode) p.head_rq = in.explicit_head_rq;
 
   auto cur_kv_bytes = [&]() -> uint64_t {
     if (p.kv_mode == KvMode::Q4 && in.kv_q4_bytes > 0) return in.kv_q4_bytes;
@@ -159,9 +160,9 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     return p;
   };
 
-  // Tier 0 (Surplus / Exact / Unmeasured): zero automatic compression or precision change.
+  // Tier 0 (Surplus / Exact / Reproducible / Unmeasured): zero automatic compression or dynamic budget mutation.
   const uint64_t full_need = cur_non_expert() + in.routed_expert_bytes;
-  if (in.vram_avail_bytes == 0 || in.exact_mode || in.vram_avail_bytes >= full_need) {
+  if (in.vram_avail_bytes == 0 || in.exact_mode || in.reproducible || in.vram_avail_bytes >= full_need) {
     p.surplus_all_resident = (in.vram_avail_bytes > 0 && in.vram_avail_bytes >= full_need);
     return finalize();
   }
@@ -390,27 +391,42 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   res.head_rq_explicit = (env_head_rq && *env_head_rq);
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
-  const bool allow_dense_rq = !sel.has_disable("dense_rq");
-  const bool allow_head_rq = !sel.has_disable("head_rq");
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
+  // Explicit RQ matches engine_impl.cuh:540: allowed whenever !Exact && !require_batch_invariance && !disabled.
+  // Automatic dynamic rungs (1-5) are disabled in Exact, Reproducible, require_batch_invariance, and --verify.
+  const bool explicit_rq_mode = (!exact_mode && !sel.require_batch_invariance);
+  const bool allow_dense_rq = explicit_rq_mode && !sel.has_disable("dense_rq");
+  const bool allow_head_rq = explicit_rq_mode && !sel.has_disable("head_rq");
   const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance || sel.verify);
+  auto finalize_rq_savings_and_hint = [&](DenseRqAuto dq, DenseRqAuto hq) {
+    if (dq != DenseRqAuto::None) {
+      res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.dense, dq);
+      res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.dense, dq);
+    }
+    if (hq != DenseRqAuto::None) {
+      res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.head, hq);
+      res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.head, hq);
+    }
+    if (res.stage_dense_rq_savings > 0) {
+      const uint64_t adj_d = stage_dense_for_hint > res.stage_dense_rq_savings
+                                 ? (stage_dense_for_hint - res.stage_dense_rq_savings)
+                                 : 0ULL;
+      res.stage_d2_hint.dense_bytes = adj_d;
+      res.stage_d2_hint.total_model_vram_bytes = adj_d + stage_exp_for_hint;
+    }
+  };
 
   const char* auto_vp_env = std::getenv("VX_AUTO_VRAM_PLAN");
   const bool auto_vp_on = auto_vp_env ? (std::atoi(auto_vp_env) != 0) : true;
   if (!auto_vp_on || opts.avail_vram_bytes == 0) {
-    // Still report explicit VX_DENSE_RQ / VX_HEAD_RQ savings for downstream KV budget & BackendInfo.
-    if (!exact_mode && !reproducible) {
-      if (res.dense_rq_explicit && allow_dense_rq && exp_dense_rq != DenseRqAuto::None) {
-        res.plan.dense_rq = exp_dense_rq;
-        res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.dense, exp_dense_rq);
-        res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.dense, exp_dense_rq);
-      }
-      if (res.head_rq_explicit && allow_head_rq && exp_head_rq != DenseRqAuto::None) {
-        res.plan.head_rq = exp_head_rq;
-        res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.head, exp_head_rq);
-        res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.head, exp_head_rq);
-      }
+    // Still report explicit VX_DENSE_RQ / VX_HEAD_RQ savings & adjusted stage_d2_hint for KV budget, S3 reserve, and BackendInfo.
+    if (res.dense_rq_explicit && allow_dense_rq && exp_dense_rq != DenseRqAuto::None) {
+      res.plan.dense_rq = exp_dense_rq;
     }
+    if (res.head_rq_explicit && allow_head_rq && exp_head_rq != DenseRqAuto::None) {
+      res.plan.head_rq = exp_head_rq;
+    }
+    finalize_rq_savings_and_hint(res.plan.dense_rq, res.plan.head_rq);
     return res;
   }
 
@@ -533,7 +549,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       d2_dir = *d2_env;
     }
   }
-  if (opts.allow_dflash2 && !d2_dir.empty() && !exact_mode && !reproducible) {
+  const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
+  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible) {
     std::vector<int> chk_devs = opts.planned_stage_devs;
     if (chk_devs.empty()) {
       for (size_t i = 0; i < n_stages; ++i) chk_devs.push_back(static_cast<int>(i));
@@ -608,21 +625,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
     res.dflash2_plan.q4_mode = res.plan.dflash2_q4;
     res.dflash2_plan.prefer_128k = res.plan.dflash2_prefer_128k;
   }
-  if (res.plan.dense_rq != DenseRqAuto::None) {
-    res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.dense, res.plan.dense_rq);
-    res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.dense, res.plan.dense_rq);
-  }
-  if (res.plan.head_rq != DenseRqAuto::None) {
-    res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.head, res.plan.head_rq);
-    res.total_dense_rq_savings += dense_rq_savings_bytes(full_rq.head, res.plan.head_rq);
-  }
-  if (res.stage_dense_rq_savings > 0) {
-    const uint64_t adj_d = stage_dense_for_hint > res.stage_dense_rq_savings
-                               ? (stage_dense_for_hint - res.stage_dense_rq_savings)
-                               : 0ULL;
-    res.stage_d2_hint.dense_bytes = adj_d;
-    res.stage_d2_hint.total_model_vram_bytes = adj_d + stage_exp_for_hint;
-  }
+  finalize_rq_savings_and_hint(res.plan.dense_rq, res.plan.head_rq);
   return res;
 }
 

@@ -54,6 +54,7 @@ extern char** environ;
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "probe/probe.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -748,22 +749,7 @@ uint64_t tier_card_vram_for_plan(const probe::GpuInfo& g, int sim_idx) {
 }
 
 uint64_t effective_card_vram_for_plan(const probe::GpuInfo& g, int sim_idx) {
-  const uint64_t sim_v = gpu::sim_vram_bytes_for_device(sim_idx, g.vram_total);
-  const bool sim_applied = (sim_v > 0 && sim_v != g.vram_total);
-  if (sim_applied) return sim_v;
-  constexpr uint64_t kPreCtxMargin = 250'000'000ULL;
-  uint64_t budget = g.vram_total;
-  if (g.vram_free > 0) {
-    const uint64_t after_ctx = g.vram_free > kPreCtxMargin ? (g.vram_free - kPreCtxMargin) : g.vram_free;
-    budget = std::min(budget, after_ctx);
-  }
-#if defined(_WIN32)
-  if (g.driver_model != "TCC") {
-    const uint64_t wddm_cap = static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(static_cast<size_t>(g.vram_total), false));
-    budget = std::min(budget, wddm_cap);
-  }
-#endif
-  return budget;
+  return plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, sim_idx);
 }
 
 ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHooks* gpu, int par_override = -1) {
@@ -2083,11 +2069,25 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   KvMode km = rkv.mode;
   const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
   const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
-  const bool allow_d2_notice = !a.has("no-drafter") && a.get("draft", "auto") != "0";
-  const auto mvp = plan::evaluate_model_vram_plan(
-      *m.mf, *m.mb, plan_cards, req_slots_hint, req_ctx_hint, sel,
-      explicit_kv, explicit_kv.has_value(), cli_prefill_allowed(a), allow_d2_notice,
-      min_cc_major, min_cc_minor, plan_devs);
+  const std::string track_off_s = a.get("track-off", "none");
+  const std::string pf_ws_s = a.get("prefill-ws-mb", "");
+  const std::string draft_s = a.get("draft", "");
+  const std::string par_s = a.get("parallel", "");
+  plan::CliVramPlanInputs cli_vp{};
+  cli_vp.slots = req_slots_hint;
+  cli_vp.ctx = req_ctx_hint;
+  cli_vp.cli_kv = explicit_kv;
+  cli_vp.cli_kv_was_set = explicit_kv.has_value();
+  cli_vp.no_prefill = a.get("no-prefill", "0") != "0";
+  cli_vp.track_off = track_off_s;
+  if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
+  cli_vp.no_drafter = a.has("no-drafter");
+  if (a.has("draft")) cli_vp.draft_opt = draft_s;
+  cli_vp.parallel_opt = par_s;
+  cli_vp.cc_major = min_cc_major;
+  cli_vp.cc_minor = min_cc_minor;
+  cli_vp.card_devs = plan_devs;
+  const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {
     if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
@@ -2127,7 +2127,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
     const bool no_prefill = !cli_prefill_allowed(a);
-    const uint64_t s4_min_b = no_prefill ? 0ULL : ((mvp.active && mvp.plan.pf_1buf) ? 1'100'000'000ULL : 1'570'000'000ULL);
+    const uint64_t s4_min_b = no_prefill ? 0ULL
+                                         : (a.has("prefill-ws-mb")
+                                                ? static_cast<uint64_t>(plan::parse_cli_prefill_ws_mb_bytes(pf_ws_s))
+                                                : ((mvp.active && mvp.plan.pf_1buf) ? 1'100'000'000ULL : 1'570'000'000ULL));
     const uint64_t rt_fixed_b = plan::is_small_vram_card(tier_vram > 0 ? tier_vram : eff_vram) ? 500'000'000ULL : 1'100'000'000ULL;
     const uint64_t eff_dense_pre =
         m.mb->bytes.dense > bi.dense_rq_savings_bytes ? (m.mb->bytes.dense - bi.dense_rq_savings_bytes) : 0ULL;

@@ -5,6 +5,7 @@
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
 #include "offload/s3_registry.h"
@@ -4846,8 +4847,9 @@ int main(int argc, char** argv) {
         auto vbi_rep = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
         vbi_rep.reproducible = true;
         const auto p_rep = compute_vram_budget_plan(vbi_rep);
-        check(p_rep.kv_mode == vx::KvMode::F16 && p_rep.dense_rq == DenseRqAuto::None,
-              "PASS 39.10: Reproducible mode must never auto-enable lossy KV or dense_rq");
+        check(p_rep.max_rung_applied == 0 && !p_rep.pf_1buf && p_rep.kv_mode == vx::KvMode::F16 &&
+                  p_rep.dense_rq == DenseRqAuto::None,
+              "PASS 39.10: Reproducible mode must disable all dynamic budget rungs (1-5)");
 
         auto vbi_noq4 = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
         vbi_noq4.allow_kv_q4 = false;
@@ -5203,7 +5205,80 @@ int main(int argc, char** argv) {
               "PASS 41.4: DFlash2 engine2 with active DraftPlanOverride(host_emb=0,host_cb=0) must charge full VRAM tables on 12 GiB card");
       }
 
-      std::puts("PASS 41 PR #17 Round 3 regressions (explicit RQ savings, --disable kv_fp16 pin, --track-off s4 prefill flag, DFlash2 engine2 DraftPlanOverride) verified");
+      // 41.5: Round 4 regressions (reproducible/verify explicit RQ matching loader, effective_card_vram_budget,
+      // --prefill-ws-mb & --draft strict validation, --parallel tp_ep normalization, PP DFlash2 attach gating).
+      {
+        // Reproducible mode disables all dynamic rungs (Tier 0, pf_1buf=0) while still honoring explicit RQ when allow_*_rq=true.
+        VramBudgetInput vbi_rep_rq{};
+        vbi_rep_rq.vram_avail_bytes = 7'730'941'132ULL;
+        vbi_rep_rq.dense_bytes = 2'960'000'000ULL;
+        vbi_rep_rq.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        vbi_rep_rq.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi_rep_rq.routed_expert_bytes = 16'600'000'000ULL;
+        vbi_rep_rq.kv_fp16_bytes = 178'000'000ULL;
+        vbi_rep_rq.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi_rep_rq.runtime_fixed_bytes = 650'000'000ULL;
+        vbi_rep_rq.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi_rep_rq.pf_1buf_bytes = 1'015'000'000ULL;
+        vbi_rep_rq.reproducible = true;
+        vbi_rep_rq.dense_rq_explicit = true;
+        vbi_rep_rq.explicit_dense_rq = DenseRqAuto::Q5_K;
+        vbi_rep_rq.head_rq_explicit = true;
+        vbi_rep_rq.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_rep_rq = compute_vram_budget_plan(vbi_rep_rq);
+        check(p_rep_rq.max_rung_applied == 0 && !p_rep_rq.pf_1buf && p_rep_rq.kv_mode == vx::KvMode::F16 &&
+                  p_rep_rq.dense_rq == DenseRqAuto::Q5_K && p_rep_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: reproducible/verify must disable all dynamic rungs while still reflecting explicit RQ matching loader");
+
+        // effective_card_vram_budget deducts 250 MB context margin from vram_free uniformly across all entrypoints
+        {
+          ScopedEnv clear_sim("VX_SIM_VRAM_GB", nullptr);
+          const uint64_t phys = 12ULL << 30;
+          const uint64_t free_b = 11'500'000'000ULL;
+          const uint64_t b_tcc = effective_card_vram_budget(phys, free_b, "TCC", 0);
+          check(b_tcc == free_b - 250'000'000ULL,
+                "PASS 41.5: effective_card_vram_budget must deduct 250 MB kPreCtxMargin from vram_free");
+        }
+
+        // Strict validation of --prefill-ws-mb and --draft
+        check(parse_cli_prefill_ws_mb_bytes("1800") == (1800LL << 20) &&
+                  parse_cli_prefill_ws_mb_bytes("0") == 0,
+              "PASS 41.5: parse_cli_prefill_ws_mb_bytes must parse valid non-negative MB values");
+        bool bad_ws_threw = false;
+        try { (void)parse_cli_prefill_ws_mb_bytes("invalid"); } catch (const std::exception&) { bad_ws_threw = true; }
+        bool neg_ws_threw = false;
+        try { (void)parse_cli_prefill_ws_mb_bytes("-5"); } catch (const std::exception&) { neg_ws_threw = true; }
+        check(bad_ws_threw && neg_ws_threw,
+              "PASS 41.5: parse_cli_prefill_ws_mb_bytes must reject non-integer and negative values");
+
+        check(parse_cli_draft_allowed(false, std::nullopt) &&
+                  parse_cli_draft_allowed(false, std::string_view("auto")) &&
+                  parse_cli_draft_allowed(false, std::string_view("4")) &&
+                  !parse_cli_draft_allowed(false, std::string_view("0")) &&
+                  !parse_cli_draft_allowed(true, std::string_view("4")),
+              "PASS 41.5: parse_cli_draft_allowed must handle --no-drafter and --draft auto|0|N");
+        bool neg_draft_threw = false;
+        try { (void)parse_cli_draft_allowed(false, std::string_view("-1")); } catch (const std::exception&) { neg_draft_threw = true; }
+        bool bad_draft_threw = false;
+        try { (void)parse_cli_draft_allowed(false, std::string_view("abc")); } catch (const std::exception&) { bad_draft_threw = true; }
+        check(neg_draft_threw && bad_draft_threw,
+              "PASS 41.5: parse_cli_draft_allowed must reject negative or invalid --draft values");
+
+        // --parallel tp_ep normalization & PP topology_allows_attach gating
+        check(resolve_cli_parallel_is_tp_ep("tp_ep", 2) &&
+                  resolve_cli_parallel_is_tp_ep("TP-EP", 2) &&
+                  resolve_cli_parallel_is_tp_ep("tp+ep", 4) &&
+                  !resolve_cli_parallel_is_tp_ep("tp_ep", 1) &&
+                  !resolve_cli_parallel_is_tp_ep("pp", 2) &&
+                  !resolve_cli_parallel_is_tp_ep("auto", 2),
+              "PASS 41.5: resolve_cli_parallel_is_tp_ep must recognize explicit multi-GPU TP+EP modes");
+        check(!vx::spec::dflash2::topology_allows_attach(true, 2, false) &&
+                  vx::spec::dflash2::topology_allows_attach(true, 2, true) &&
+                  vx::spec::dflash2::topology_allows_attach(false, 1, false),
+              "PASS 41.5: topology_allows_attach must block multi-GPU PP while allowing single-GPU and TP+EP");
+      }
+
+      std::puts("PASS 41 PR #17 Round 3+4 regressions (explicit RQ savings, reproducible Tier 0, --disable kv_fp16 pin, --track-off s4, --prefill-ws-mb/--draft validation, unified effective VRAM, TP+EP/PP topology gating, DFlash2 engine2 DraftPlanOverride) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

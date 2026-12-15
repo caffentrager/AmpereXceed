@@ -47,6 +47,7 @@
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
@@ -98,7 +99,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "reproducible", "no-prefill", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -461,8 +462,7 @@ int cmd_plan(const Args& a) {
            : mode_str == "reproducible" ? kern::Mode::Reproducible
            : kern::Mode::Default;
   sel.verify = a.has("verify") && a.get("verify", "0") != "0";
-  sel.require_batch_invariance =
-      (sel.mode == kern::Mode::Reproducible) || (a.has("reproducible") && a.get("reproducible", "0") != "0");
+  sel.require_batch_invariance = a.has("reproducible") && a.get("reproducible", "0") != "0";
   kern::validate_selection_csv(a.get("opt-in"), a.has("opt-in"), a.get("disable"), a.has("disable"));
   if (a.has("opt-in")) {
     sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
@@ -550,12 +550,8 @@ int cmd_plan(const Args& a) {
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
         if (g.error.empty()) {
-          const uint64_t sim_v = gpu::sim_vram_bytes_for_device(g.index, g.vram_total);
-          const bool sim_applied = (sim_v > 0 && sim_v != g.vram_total);
-          uint64_t eff_vram = sim_applied ? sim_v : (g.vram_free > 0 ? g.vram_free : g.vram_total);
-          if (!sim_applied && g.driver_model == "WDDM") {
-            eff_vram = std::min<uint64_t>(eff_vram, static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(g.vram_total)));
-          }
+          const uint64_t eff_vram =
+              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
           probed_card_devs.push_back(g.index);
         }
@@ -581,13 +577,25 @@ int cmd_plan(const Args& a) {
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
   {
-    const bool prefill_ok = plan::prefill_allowed_from_flags(
-        a.has("no-prefill") && a.get("no-prefill", "0") != "0", a.get("track-off", "none"));
-    const bool allow_d2 =
-        !(a.has("no-drafter") && a.get("no-drafter", "0") != "0") && a.get("draft", "auto") != "0";
-    const auto mvp = plan::evaluate_model_vram_plan(
-        mf, mb, in.cards, in.requests, in.ctx, sel, explicit_kv, kv_cli_set,
-        prefill_ok, allow_d2, min_cc_major, min_cc_minor, probed_card_devs);
+    const std::string track_off_s = a.get("track-off", "none");
+    const std::string pf_ws_s = a.get("prefill-ws-mb", "");
+    const std::string draft_s = a.get("draft", "");
+    const std::string par_s = a.get("parallel", "");
+    plan::CliVramPlanInputs cli_vp{};
+    cli_vp.slots = in.requests;
+    cli_vp.ctx = in.ctx;
+    cli_vp.cli_kv = explicit_kv;
+    cli_vp.cli_kv_was_set = kv_cli_set;
+    cli_vp.no_prefill = a.has("no-prefill") && a.get("no-prefill", "0") != "0";
+    cli_vp.track_off = track_off_s;
+    if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
+    cli_vp.no_drafter = a.has("no-drafter");
+    if (a.has("draft")) cli_vp.draft_opt = draft_s;
+    cli_vp.parallel_opt = par_s;
+    cli_vp.cc_major = min_cc_major;
+    cli_vp.cc_minor = min_cc_minor;
+    cli_vp.card_devs = probed_card_devs;
+    const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
     if (mvp.total_dense_rq_savings > 0) {
       in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
     }
@@ -2184,7 +2192,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-drafter", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();
