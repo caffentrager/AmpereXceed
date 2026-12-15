@@ -315,13 +315,8 @@ uint64_t state_bytes_for_pos(const gpu::Engine::Impl& e, int pos) {
   if (np > 0 && e.n_qsa > 0) {
     const uint64_t per_page = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
     const uint64_t per_pool = static_cast<uint64_t>(D.page / D.ix_ratio) * D.ix_dim;
-    const uint64_t kb = static_cast<uint64_t>(kv_k_bytes(P.kv_mode));
-    const uint64_t vb = static_cast<uint64_t>(kv_v_bytes(P.kv_mode));
-    uint64_t qsa_page_bytes = per_page * (kb + vb) + per_pool * 4ull;
-    if (P.kv_mode == KvMode::Int8) {
-      const uint64_t per_scale = per_page / kern::kKvQ8Group;
-      qsa_page_bytes += 2ull * per_scale * sizeof(__half);
-    }
+    const uint64_t qsa_page_bytes = kv_k_span_bytes(P.kv_mode, per_page) + kv_v_span_bytes(P.kv_mode, per_page) +
+                                    2ull * kv_scale_span_bytes(P.kv_mode, per_page) + per_pool * 4ull;
     total += static_cast<uint64_t>(e.n_qsa) * static_cast<uint64_t>(np) * qsa_page_bytes;
   }
   return total;
@@ -341,9 +336,9 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
   const int64_t np = pos > 0 ? (static_cast<int64_t>(pos) + D.page - 1) / D.page : 0;
   if (np <= 0) return v;
   const int64_t per_page = static_cast<int64_t>(D.page) * D.kv_heads * D.hd, per_pool = static_cast<int64_t>(D.page / D.ix_ratio) * D.ix_dim;
-  const size_t kb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
-  const size_t vb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
-  const int64_t per_scale = per_page / kern::kKvQ8Group;
+  const uint64_t k_page_b = kv_k_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
+  const uint64_t v_page_b = kv_v_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
+  const uint64_t sc_page_b = kv_scale_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
   if (e.kv_pool.enabled) {
     if (s < 0 || static_cast<size_t>(s) >= e.kv_pool.slot_pages.size())
       fail("tier: paged KV slot {} out of range ({})", s, e.kv_pool.slot_pages.size());
@@ -359,20 +354,20 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
       const int64_t qbase = static_cast<int64_t>(q) * P.n_pages_total;
       for (int64_t p = 0; p < np; ++p) {
         const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-        add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(pidx * per_page) * kb, static_cast<uint64_t>(per_page) * kb);
+        add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(pidx) * k_page_b, k_page_b);
       }
       for (int64_t p = 0; p < np; ++p) {
         const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-        add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(pidx * per_page) * vb, static_cast<uint64_t>(per_page) * vb);
+        add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(pidx) * v_page_b, v_page_b);
       }
-      if (P.kv_mode == KvMode::Int8) {
+      if (sc_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
           const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(P.k_scale + pidx * per_scale, static_cast<uint64_t>(per_scale) * sizeof(__half));
+          add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(pidx) * sc_page_b, sc_page_b);
         }
         for (int64_t p = 0; p < np; ++p) {
           const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(P.v_scale + pidx * per_scale, static_cast<uint64_t>(per_scale) * sizeof(__half));
+          add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(pidx) * sc_page_b, sc_page_b);
         }
       }
       for (int64_t p = 0; p < np; ++p) {
@@ -384,11 +379,11 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
   }
   for (int q = 0; q < e.n_qsa; ++q) {
     const int64_t first = static_cast<int64_t>(q) * P.n_pages_total + static_cast<int64_t>(s) * D.max_pages;  // static block table
-    add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(first * per_page) * kb, static_cast<uint64_t>(np * per_page) * kb);
-    add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(first * per_page) * vb, static_cast<uint64_t>(np * per_page) * vb);
-    if (P.kv_mode == KvMode::Int8) {
-      add(P.k_scale + first * per_scale, static_cast<uint64_t>(np * per_scale) * sizeof(__half));
-      add(P.v_scale + first * per_scale, static_cast<uint64_t>(np * per_scale) * sizeof(__half));
+    add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(first) * k_page_b, static_cast<uint64_t>(np) * k_page_b);
+    add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(first) * v_page_b, static_cast<uint64_t>(np) * v_page_b);
+    if (sc_page_b > 0) {
+      add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(first) * sc_page_b, static_cast<uint64_t>(np) * sc_page_b);
+      add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(first) * sc_page_b, static_cast<uint64_t>(np) * sc_page_b);
     }
     add(P.pooled + first * per_pool, static_cast<uint64_t>(np * per_pool) * 4);
   }

@@ -41,21 +41,24 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const double gdn = 4 * (2 * conv + 3.0 * h.ssm_inner + 2.0 * h.ssm_dt_rank);
   const double qsa = 4 * (3 * qq + 2.0 * h.n_head_kv * h.key_length + 2.0 * h.indexer_heads * h.indexer_key_length + h.indexer_key_length);
   const double moe = 4 * (3 * used * ff + 3 * ff + H + h.hc_count);
-  const double per_row = 4 * (2 * HCH + h.hc_low_rank + h.hc_count + 2 * H + h.n_expert + 2) + (4 * kmax + 4 * kmax / 32 + 4) +
-                         used * (4 * ff + 4 * ff / 32 + 4) + used * (4 * H + 4 * H / 32 + 4) /* PG: x in expert order */ +
+  const double limb_b = p.hilo ? 4.0 : 2.0;  // PA/PB/PG allocate .l only when hilo=true
+  const double per_row = 4 * (2 * HCH + h.hc_low_rank + h.hc_count + 2 * H + h.n_expert + 2) +
+                         (limb_b * kmax + 4 * kmax / 32 + 4) +
+                         used * (limb_b * ff + 4 * ff / 32 + 4) + used * (limb_b * H + 4 * H / 32 + 4) /* PG: x in expert order */ +
                          std::max({gdn, qsa, moe}) + 8 * H + used * 12;
   double layer_max = layer_max_bytes;
   if (layer_max < 0)
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
   const double sel = static_cast<double>(p.sel_rows) * (max_context / 4.0) * 4 + p.sel_rows * 2052.0 * 4;
-  const double head = static_cast<double>(std::min(p.logit_rows, S)) * (h.n_vocab * 4.0 + HCH * 4);
+  const int eff_logit_rows = std::min(p.logit_rows, S);
+  const double head = static_cast<double>(eff_logit_rows) * (h.n_vocab * 4.0 + HCH * 4);
   int n_qsa = 0;
   for (int r : h.compress_ratios) n_qsa += r != 0;
   const double idx = p.idx_tc ? static_cast<double>(max_requests) * n_qsa * (max_context / 4.0) * 260 +
                                     p.sel_rows * (1024.0 + 16 + (max_context / 64.0 + 32) * 4 + 2048.0 * 16)
                               : 0;
   // expert runs padded to 8 positions: up to 8 x n_expert more position rows (gate / up / h, PB, PG, order)
-  const double pads = 8.0 * h.n_expert * (16 * ff + 4 * ff / 32 + 4 * H + 4 * H / 32 + 12);
+  const double pads = 8.0 * h.n_expert * ((12.0 + limb_b) * ff + 4 * ff / 32 + limb_b * H + 4 * H / 32 + 12);
   double embd_row_b = 0.0, ple_row_b = 0.0;
   for (const auto& bt : mb.tensors) {
     if (!bt.info || bt.info->shape.size() < 2 || bt.info->shape[1] == 0) continue;

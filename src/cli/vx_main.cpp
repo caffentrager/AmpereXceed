@@ -438,7 +438,7 @@ int cmd_probe(const Args& a) {
 // ---- plan ---------------------------------------------------------------------------------------
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
-    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
+    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::optional<vx::KvMode> explicit_kv;
@@ -447,7 +447,7 @@ int cmd_plan(const Args& a) {
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = vx::parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
       }
     }
   }
@@ -471,12 +471,10 @@ int cmd_plan(const Args& a) {
   }
   kern::validate_selection_options(sel);
   const vx::KvMode km = gpu::resolve_kv_mode(sel, explicit_kv);
-  auto in = plan::inputs_from_model(mb, vx::kv_k_bytes(km), vx::kv_v_bytes(km));
+  auto in = plan::inputs_from_model(mb, km);
   {
     plan::StateConfig kc;
-    kc.kv_k_bytes = vx::kv_k_bytes(km);
-    kc.kv_v_bytes = vx::kv_v_bytes(km);
-    kc.kv_group_scale_bytes = vx::kv_group_scale_bytes(km);
+    kc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }

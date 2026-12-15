@@ -289,6 +289,9 @@ inline bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, co
   if (q.seg[0].epi != EPI_NONE || z.seg[0].epi != EPI_NONE) return false;
   if (tab == T_Q8_0) {
     if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q4_K && tz == T_Q4_K) return gdn_input::bucket<T_Q4_K, T_Q4_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
     return false;
   }
   if (tab == T_F32) {

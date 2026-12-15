@@ -4,6 +4,7 @@
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
 #include "offload/s3_registry.h"
@@ -1561,8 +1562,28 @@ int main(int argc, char** argv) {
         } catch (const vx::Error&) {
           i8_no_optin_rejected = true;
         }
-        check(exact_f16_rejected && i8_no_optin_rejected,
-              "PASS 19 (VX-16): resolve_kv_mode must reject --mode exact --kv f16 and --kv i8 without --opt-in kv_int8");
+        bool q4_no_optin_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_def_kv, vx::KvMode::Q4);
+        } catch (const vx::Error&) {
+          q4_no_optin_rejected = true;
+        }
+        auto sel_q4_kv = sel_def_kv;
+        sel_q4_kv.opt_in.push_back("kv_q4");
+        auto sel_repro_q4 = sel_q4_kv;
+        sel_repro_q4.require_batch_invariance = true;
+        bool q4_repro_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_repro_q4, vx::KvMode::Q4);
+        } catch (const vx::Error&) {
+          q4_repro_rejected = true;
+        }
+        check(exact_f16_rejected && i8_no_optin_rejected && q4_no_optin_rejected && q4_repro_rejected &&
+              vx::parse_kv_mode("q4") == vx::KvMode::Q4 &&
+              vx::parse_kv_mode("nvfp4") == vx::KvMode::Q4 &&
+              vx::gpu::resolve_kv_mode(sel_q4_kv) == vx::KvMode::Q4 &&
+              vx::gpu::resolve_kv_mode(sel_q4_kv, vx::KvMode::Q4) == vx::KvMode::Q4,
+              "PASS 19 (VX-16): resolve_kv_mode must reject exact --kv f16, --kv i8/q4 without opt-in, and reproducible --kv q4, while resolving --opt-in kv_q4");
       }
       {
 #if defined(_WIN32)
@@ -1598,11 +1619,10 @@ int main(int argc, char** argv) {
         StateConfig sc{};
         sc.ctx = 4096;
         sc.requests = 2;
-        sc.kv_k_bytes = vx::kv_k_bytes(m);
-        sc.kv_v_bytes = vx::kv_v_bytes(m);
-        sc.kv_group_scale_bytes = vx::kv_group_scale_bytes(m);
+        sc.set_kv(m);
         return state_bytes(qshape, sc);
       };
+      const auto sb_q4 = sb_for(vx::KvMode::Q4);
       const auto sb_i8 = sb_for(vx::KvMode::Int8);
       const auto sb_f16 = sb_for(vx::KvMode::F16);
       const auto sb_k32 = sb_for(vx::KvMode::K32V16);
@@ -1610,7 +1630,10 @@ int main(int argc, char** argv) {
       check(sb_f16.kv_per_token == 26112ULL &&
             sb_k32.kv_per_token == 38400ULL &&
             sb_f32.kv_per_token == 50688ULL &&
+            sb_q4.kv_per_token < sb_i8.kv_per_token &&
+            sb_q4.kv_per_token == 8448ULL &&  // 12 * (4*128 + 4*128/16 + 128) = 8448 B/tok (-71.9% KV payload vs F16)
             sb_i8.kv_per_token > 12000ULL && sb_i8.kv_per_token < sb_f16.kv_per_token &&
+            sb_q4.kv_per_request < sb_i8.kv_per_request &&
             sb_i8.kv_per_request < sb_f16.kv_per_request &&
             sb_f16.kv_per_request < sb_k32.kv_per_request &&
             sb_k32.kv_per_request < sb_f32.kv_per_request,
@@ -4165,11 +4188,25 @@ int main(int argc, char** argv) {
         uint64_t kv2_tot = 0, peak2 = 0, fixed2 = 0;
         const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot, &peak8, &fixed8);
         const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot, &peak2, &fixed2);
-        check(kv8_tot - kv2_tot == (1920ULL << 20) &&
-                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (1920ULL << 20) &&
+        // Default SWA ring (sliding_window=2048 -> ring_cap=4096): 8x4096 -> 640 MiB vs 160 MiB (delta = 480 MiB)
+        check(kv8_tot == (640ULL << 20) && kv2_tot == (160ULL << 20) &&
+                  kv8_tot - kv2_tot == (480ULL << 20) &&
+                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (480ULL << 20) &&
                   vram8 == std::max(fixed8 + kv8_tot, peak8) &&
                   vram2 == std::max(fixed2 + kv2_tot, peak2),
-              "PASS 38.6: 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
+              "PASS 38.6: 8-KV-head vs 2-KV-head SWA-ring steady delta at 8x16384 must be 480 MiB and return max(steady, init_peak)");
+        // Unwindowed (sliding_window=0): full 8x16384 -> 2560 MiB vs 640 MiB (delta = 1920 MiB)
+        auto s8_full = s8; s8_full.sliding_window = 0;
+        auto s2_full = s2; s2_full.sliding_window = 0;
+        uint64_t kv8_f = 0, peak8_f = 0, fixed8_f = 0;
+        uint64_t kv2_f = 0, peak2_f = 0, fixed2_f = 0;
+        const uint64_t vram8_f = vx::spec::dflash2::estimate_engine_vram_bytes(s8_full, vp8, &kv8_f, &peak8_f, &fixed8_f);
+        const uint64_t vram2_f = vx::spec::dflash2::estimate_engine_vram_bytes(s2_full, vp8, &kv2_f, &peak2_f, &fixed2_f);
+        check(kv8_f - kv2_f == (1920ULL << 20) &&
+                  (fixed8_f + kv8_f) - (fixed2_f + kv2_f) > (1920ULL << 20) &&
+                  vram8_f == std::max(fixed8_f + kv8_f, peak8_f) &&
+                  vram2_f == std::max(fixed2_f + kv2_f, peak2_f),
+              "PASS 38.6: unwindowed 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
       }
 
       // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
@@ -4263,10 +4300,16 @@ int main(int argc, char** argv) {
         check(eff_sl == 6, "PASS 38.11: 16x32768 8-head effective_kv_slots must cap at 6 under 4 GiB KV budget");
         vx::spec::dflash2::EngineVramParams vp_32k = vp_fp16;
         vp_32k.max_req_slots = 16; vp_32k.max_ctx = 32768; vp_32k.use_q8 = true;
+        uint64_t kv_32k_swa = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k_swa);
+        check(kv_32k_swa == (1280ULL << 20),
+              "PASS 38.11: 16x32768 8-head SWA-ring KV VRAM must clamp to 16x4096 = 1280 MiB");
+        auto s_fn_full = s_fn;
+        s_fn_full.sliding_window = 0;
         uint64_t kv_32k = 0;
-        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn_full, vp_32k, &kv_32k);
         check(kv_32k == (3840ULL << 20),
-              "PASS 38.11: 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
+              "PASS 38.11: unwindowed 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
       }
 
       // 38.12: DeviceAssignment off-rank vs on-rank check + pinned single-card optimal_serve_kv_budget real fv
@@ -4639,8 +4682,9 @@ int main(int argc, char** argv) {
         vp_8g_vram_emb.host_emb = false;
         const uint64_t tot_8g_vram = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_8g_vram_emb);
         const uint64_t emb_q8_bytes = 248320ULL * (2048ULL / 32ULL) * 34ULL;  // 540,344,320 B
-        check(tot_8g_vram - tot_8g == emb_q8_bytes,
-              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd size (540.34 MB) on Qwen4");
+        // host_emb=true saves exact Q8_0 token_embd (540.34 MB) + 32 MB from compact max_ctx_batch=128 scratch.
+        check(tot_8g_vram - tot_8g == emb_q8_bytes + 32'000'000ULL,
+              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd (540.34 MB) + 32 MB ctx_ws on Qwen4");
 
         vx::spec::dflash2::EngineVramParams vp_12g = vp_8g;
         vp_12g.q4_mode = 0; vp_12g.head_vocab_rows = 131072;
@@ -4673,6 +4717,211 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10/low-vram) verified");
+    }
+
+    // PASS 39: Dynamic Model-Footprint x Available-VRAM Pareto Budget Planner, DFlash2 host_cb/SWA-ring/ModelFootprintHint,
+    // and host_plan !hilo savings (zero hardcoded GPU-size walls; zero regression on A100 / 2x CMP 170HX / small models).
+    {
+      using namespace vx::plan;
+      auto make_qwen4_42bpw_vbi = [](uint64_t avail_b, int sl, int ctx, bool with_d2, bool with_pf,
+                                     uint64_t world_div = 1) -> VramBudgetInput {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = avail_b;
+        in.dense_bytes = 3'550'000'000ULL / world_div;
+        in.dense_rq_eligible_bytes = 1'700'000'000ULL / world_div;
+        in.head_rq_eligible_bytes = 0ULL;  // Q6_K head in 4.2bpw
+        in.routed_expert_bytes = 16'600'000'000ULL / world_div;
+        const uint64_t toks = static_cast<uint64_t>(sl) * static_cast<uint64_t>(ctx);
+        const uint64_t kv_f16_tok = 26112ULL / std::min<uint64_t>(world_div, 2ULL);
+        const uint64_t kv_i8_tok = 14592ULL / std::min<uint64_t>(world_div, 2ULL);
+        const uint64_t kv_q4_tok = 8448ULL / std::min<uint64_t>(world_div, 2ULL);
+        in.kv_fp16_bytes = toks * kv_f16_tok;
+        in.kv_int8_bytes = toks * kv_i8_tok;
+        in.kv_q4_bytes = toks * kv_q4_tok;
+        in.gdn_state_fp32_bytes = static_cast<uint64_t>(sl) * (118'000'000ULL / world_div);
+        in.runtime_fixed_bytes = world_div > 1 ? 1'600'000'000ULL : 650'000'000ULL;
+        if (with_d2) {
+          in.draft_full_bytes = 1'520'000'000ULL;
+          in.draft_emb_savings = 540'344'320ULL;
+          in.draft_cb_savings = 254'279'680ULL;
+          in.draft_q4_head64k_savings = 430'000'000ULL;
+        }
+        if (with_pf) {
+          in.pf_2buf_bytes = 2'350'000'000ULL;
+          in.pf_1buf_bytes = 1'650'000'000ULL;
+        }
+        in.cc_major = 8;
+        in.slots = sl;
+        in.ctx = ctx;
+        return in;
+      };
+
+      // 39.1: A100 40 GiB + Qwen4-35B 4.2bpw -> Tier 0 (Surplus, zero compression)
+      const auto p_a100 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(40ULL << 30, 8, 8192, true, true, 1));
+      check(p_a100.max_rung_applied == 0 && p_a100.surplus_all_resident &&
+                p_a100.kv_mode == vx::KvMode::F16 && !p_a100.pf_1buf &&
+                !p_a100.dflash2_host_emb && !p_a100.dflash2_host_cb && p_a100.dflash2_q4 == 0 &&
+                p_a100.dense_rq == DenseRqAuto::None,
+            "PASS 39.1: A100 40G + Qwen4-35B 4.2bpw must remain Tier 0 surplus (untouched F16/2-buf/HBM)");
+
+      // 39.2: 2x CMP 170HX 16 GiB TP+EP + Qwen4-35B 4.2bpw -> Tier 0 (Surplus, zero compression)
+      const auto p_cmp2 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(16ULL << 30, 8, 8192, true, false, 2));
+      check(p_cmp2.max_rung_applied == 0 && p_cmp2.surplus_all_resident &&
+                p_cmp2.kv_mode == vx::KvMode::F16 && !p_cmp2.dflash2_host_emb && !p_cmp2.dflash2_host_cb,
+            "PASS 39.2: 2x CMP 170HX 16G TP+EP + Qwen4-35B 4.2bpw must remain Tier 0 surplus");
+
+      // 39.3: RTX 3070 8 GiB WDDM (6.92 GiB) + small 4B dense model (2.5 GB) -> Tier 0 (NO hardcoded GB wall!)
+      {
+        VramBudgetInput vbi_4b{};
+        vbi_4b.vram_avail_bytes = 7'430'000'000ULL;
+        vbi_4b.dense_bytes = 2'500'000'000ULL;
+        vbi_4b.routed_expert_bytes = 0ULL;
+        vbi_4b.kv_fp16_bytes = 214'000'000ULL;
+        vbi_4b.kv_int8_bytes = 119'000'000ULL;
+        vbi_4b.kv_q4_bytes = 69'000'000ULL;
+        vbi_4b.runtime_fixed_bytes = 500'000'000ULL;
+        vbi_4b.pf_2buf_bytes = 800'000'000ULL;
+        vbi_4b.pf_1buf_bytes = 500'000'000ULL;
+        vbi_4b.draft_full_bytes = 1'520'000'000ULL;
+        vbi_4b.draft_emb_savings = 540'000'000ULL;
+        vbi_4b.draft_cb_savings = 254'000'000ULL;
+        const auto p_4b = compute_vram_budget_plan(vbi_4b);
+        check(p_4b.max_rung_applied == 0 && p_4b.surplus_all_resident &&
+                  p_4b.kv_mode == vx::KvMode::F16 && !p_4b.pf_1buf && !p_4b.dflash2_host_emb,
+              "PASS 39.3: 8 GiB GPU + small 4B dense model must remain Tier 0 surplus (zero hardcoded GB walls)");
+      }
+
+      // 39.4: RTX 3060 12 GiB WDDM (~11.14 GB) + Qwen4-35B 4.2bpw (2x4096) -> Rung 2 (zero-loss only: F16 KV, 2-buf!)
+      const auto p_3060 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 2, 4096, true, true, 1));
+      check(p_3060.max_rung_applied == 2 && !p_3060.surplus_all_resident &&
+                p_3060.dflash2_host_emb && p_3060.dflash2_host_cb &&
+                p_3060.s3_staging_compact && p_3060.s3_auto_grow && p_3060.ws_lend_async &&
+                p_3060.kv_mode == vx::KvMode::F16 && !p_3060.pf_1buf && p_3060.dense_rq == DenseRqAuto::None,
+            "PASS 39.4: RTX 3060 12G default (2x4096) must stop at Rung 2 (zero-loss drafter/S3 diet, keep F16 KV & 2-buf)");
+
+      // 39.5: RTX 3060 12 GiB WDDM + Qwen4-35B 4.2bpw long-ctx (4x16384 -> 1.71 GB F16 KV) -> Rung 3+ (Int8/Q4 KV)
+      const auto p_3060_lc = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 4, 16384, true, true, 1));
+      check((p_3060_lc.kv_mode == vx::KvMode::Int8 || p_3060_lc.kv_mode == vx::KvMode::Q4) && p_3060_lc.max_rung_applied >= 3,
+            "PASS 39.5: RTX 3060 12G with large KV (4x16384) must dynamically activate KV compression");
+
+      // 39.6: RTX 3070 8 GiB WDDM (6.92 GiB = 7.43 GB) + Qwen4-35B 4.2bpw + DFlash2 (2x4096) -> Rungs 1-5
+      const auto p_3070 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 4096, true, true, 1));
+      check(p_3070.max_rung_applied == 5 &&
+                p_3070.dflash2_host_emb && p_3070.dflash2_host_cb &&
+                p_3070.kv_mode == vx::KvMode::Int8 && p_3070.pf_1buf &&
+                p_3070.dflash2_q4 == 2 && !p_3070.dflash2_prefer_128k &&
+                p_3070.dense_rq == DenseRqAuto::Q5_K &&
+                p_3070.planned_expert_vram_bytes > 1'000'000'000ULL,
+            "PASS 39.6: RTX 3070 8G WDDM + 35B 4.2bpw + DFlash2 must activate Rungs 1-5 and preserve >1 GB expert cache");
+
+      // 39.7: RTX 3070 8 GiB WDDM + Qwen4-35B 4.2bpw long-ctx (2x32768) -> Rung 4 (Q4 KV!)
+      const auto p_3070_q4 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1));
+      check(p_3070_q4.kv_mode == vx::KvMode::Q4 && p_3070_q4.pf_1buf,
+            "PASS 39.7: RTX 3070 8G WDDM + 2x32K context must dynamically step down to KvMode::Q4");
+
+      // 39.8: Tight 5.80 GB (6 GiB laptop / heavy desktop WDDM) -> Rung 5b steps down dense_rq to Q4_K
+      const auto p_tight = compute_vram_budget_plan(make_qwen4_42bpw_vbi(5'800'000'000ULL, 2, 4096, true, true, 1));
+      check(p_tight.dense_rq == DenseRqAuto::Q4_K && p_tight.planned_non_expert_bytes < 5'800'000'000ULL,
+            "PASS 39.8: Tight 5.8 GB VRAM must step dense_rq to Q4_K to avoid non-expert overflow");
+
+      // 39.9: A100 40 GiB + 125.7B MoE (~60 GB) -> dynamically activates Rungs 1-2 despite 40 GB card!
+      {
+        auto vbi_125b = make_qwen4_42bpw_vbi(40ULL << 30, 4, 8192, true, true, 1);
+        vbi_125b.dense_bytes = 8'000'000'000ULL;
+        vbi_125b.routed_expert_bytes = 52'000'000'000ULL;
+        const auto p_125b = compute_vram_budget_plan(vbi_125b);
+        check(p_125b.max_rung_applied >= 2 && !p_125b.surplus_all_resident &&
+                  p_125b.dflash2_host_emb && p_125b.dflash2_host_cb && p_125b.s3_auto_grow,
+              "PASS 39.9: A100 40G + 125.7B MoE must dynamically activate Rungs 1-2 (model-relative, not card-relative)");
+      }
+
+      // 39.10: Exact / Reproducible / --disable kv_int8 / --disable kv_q4 strictly respected
+      {
+        auto vbi_ex = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_ex.exact_mode = true;
+        const auto p_ex = compute_vram_budget_plan(vbi_ex);
+        check(p_ex.max_rung_applied == 0 && p_ex.kv_mode == vx::KvMode::F32 && p_ex.dense_rq == DenseRqAuto::None,
+              "PASS 39.10: Exact mode must lock F32 KV and disable all automatic lossy rungs");
+
+        auto vbi_rep = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_rep.reproducible = true;
+        const auto p_rep = compute_vram_budget_plan(vbi_rep);
+        check(p_rep.kv_mode == vx::KvMode::F16 && p_rep.dense_rq == DenseRqAuto::None,
+              "PASS 39.10: Reproducible mode must never auto-enable lossy KV or dense_rq");
+
+        auto vbi_noq4 = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_noq4.allow_kv_q4 = false;
+        const auto p_noq4 = compute_vram_budget_plan(vbi_noq4);
+        check(p_noq4.kv_mode == vx::KvMode::Int8,
+              "PASS 39.10: --disable kv_q4 must cap automatic KV compression at Int8");
+
+        auto vbi_noi8 = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 4096, true, true, 1);
+        vbi_noi8.allow_kv_int8 = false;
+        vbi_noi8.allow_kv_q4 = false;
+        const auto p_noi8 = compute_vram_budget_plan(vbi_noi8);
+        check(p_noi8.kv_mode == vx::KvMode::F16,
+              "PASS 39.10: --disable kv_int8,kv_q4 must keep F16 KV");
+      }
+
+      // 39.11: DFlash2 SWA ring KV, host_cb exact savings (254 MB), and ModelFootprintHint dynamic tiering
+      {
+        check(vx::spec::dflash2::kv_ring_capacity(16384, 2048) == 4096 &&
+                  vx::spec::dflash2::kv_ring_capacity(2048, 2048) == 2048 &&
+                  vx::spec::dflash2::kv_ring_capacity(16384, 0) == 16384,
+              "PASS 39.11: kv_ring_capacity must clamp to 4096 for window=2048 and preserve exact ctx when window=0");
+        vx::spec::dflash2::CheckpointShape sh{};
+        sh.layers = 5; sh.hidden_size = 2048; sh.intermediate_size = 6144;
+        sh.q_heads = 16; sh.kv_heads = 2; sh.head_dim = 128; sh.vocab = 248320; sh.sel_rank = 256;
+        vx::spec::dflash2::EngineVramParams vp_cb0{};
+        vp_cb0.max_req_slots = 1; vp_cb0.max_ctx = 16384; vp_cb0.cc_major = 8;
+        vp_cb0.q4_mode = 2; vp_cb0.host_emb = true; vp_cb0.host_cb = false;
+        vp_cb0.head_vocab_rows = 65536; vp_cb0.target_vocab = 248320;
+        auto vp_cb1 = vp_cb0;
+        vp_cb1.host_cb = true;
+        uint64_t kv_sw = 0;
+        const uint64_t b0 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb0, &kv_sw);
+        const uint64_t b1 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb1);
+        const uint64_t exact_cb_b = 2ULL * 248320ULL * 256ULL * 2ULL;  // 254,279,680 B
+        check(b0 > b1 && (b0 - b1) == exact_cb_b && kv_sw == vx::spec::dflash2::kv_bytes_per_slot(5, 2, 128, 4096) &&
+                  b1 < 420'000'000ULL,
+              "PASS 39.11: host_cb=true must save exact 254.28 MB codebooks, SWA ring must cap 16K KV to 4K, total < 420 MB");
+
+        // ModelFootprintHint dynamic tiering checks
+        vx::spec::dflash2::ModelFootprintHint h_4b{2'500'000'000ULL, 2'500'000'000ULL, 0ULL, 1'500'000'000ULL};
+        vx::spec::dflash2::ModelFootprintHint h_cmp2{10'100'000'000ULL, 1'800'000'000ULL, 8'300'000'000ULL, 0ULL};
+        vx::spec::dflash2::ModelFootprintHint h_35b{20'150'000'000ULL, 3'550'000'000ULL, 16'600'000'000ULL, 0ULL};
+        vx::spec::dflash2::ModelFootprintHint h_125b{60'000'000'000ULL, 8'000'000'000ULL, 52'000'000'000ULL, 0ULL};
+        check(!vx::spec::dflash2::auto_offload_draft_tables(8ULL << 30, h_4b) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(8ULL << 30, h_4b) &&
+                  !vx::spec::dflash2::auto_offload_draft_tables(16ULL << 30, h_cmp2) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(16ULL << 30, h_cmp2) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(12ULL << 30, h_35b) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(12ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(8ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_compact_draft_weights(8ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(40ULL << 30, h_125b),
+              "PASS 39.11: ModelFootprintHint must dynamically separate surplus (4B@8G, 35B@2x16G) from offloading (35B@12G/8G, 125B@40G)");
+      }
+
+      // 39.12: host_plan pf_workspace_bytes !hilo (pf_hi) must reserve less than hilo=true (~245 MB limb savings)
+      {
+        vx::model::ModelBinding mb_pf{};
+        mb_pf.hp.n_embd = 2048; mb_pf.hp.hc_count = 4; mb_pf.hp.expert_ff = 512;
+        mb_pf.hp.n_expert = 256; mb_pf.hp.n_expert_used = 8; mb_pf.hp.n_head = 16;
+        mb_pf.hp.n_head_kv = 2; mb_pf.hp.key_length = 256; mb_pf.hp.ssm_group = 16;
+        mb_pf.hp.ssm_state = 128; mb_pf.hp.ssm_inner = 4096; mb_pf.hp.ssm_dt_rank = 32;
+        mb_pf.hp.n_vocab = 248320; mb_pf.hp.hc_low_rank = 64;
+        mb_pf.hp.indexer_heads = 16; mb_pf.hp.indexer_key_length = 64;
+        mb_pf.bytes.routed_expert_per_layer = {415'000'000ULL};
+        vx::gpu::PfConfig p_hi{}, p_hilo{};
+        p_hilo.hilo = true; p_hi.hilo = false;
+        const double ws_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb_pf, p_hilo, 8192, 1);
+        const double ws_hi = vx::gpu::pf_host::pf_workspace_bytes(mb_pf, p_hi, 8192, 1);
+        check(ws_hilo - ws_hi > 150'000'000.0,
+              "PASS 39.12: pf_workspace_bytes must reclaim >150 MB when hilo=false (pf_hi)");
+      }
+
+      std::puts("PASS 39 Dynamic VramBudgetPlan (Tier 0 surplus / Rungs 1-5b), KvMode::Q4, DFlash2 host_cb/SWA-ring/footprint-hint, and !hilo savings verified");
     }
 
 #if defined(VX_HAVE_CUDA)

@@ -26,6 +26,7 @@
 // and the window cog around each step. Included by offload/moe_stage_gpu.cuh (same translation unit as the kernels).
 #include "tier/expert_tier.h"  // S5 expert tier (host side)
 #include "plan/loss_identity.h"  // S1 pure-host canonical identity producer
+#include "plan/vram_budget.h"
 #include "offload/expert_accept.h"  // load-time format check of the run-time paths
 #include "platform/ram_probe.h"
 #include <cctype>
@@ -230,7 +231,19 @@ namespace vx::offload {
             std::min<uint64_t>(cfg.dflash2_reserve_bytes, tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
         const uint64_t reserve = s4_res + d2_res;
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
-        if (total_exp_b + need_margin <= fb_now) D.n_stage = 1;
+        if (total_exp_b + need_margin <= fb_now) {
+          D.n_stage = 1;
+        } else if (total_exp_b > 0) {
+          // Offloading without SSD tier: when VRAM expert coverage < 50%, cap permanent staging slots
+          // (default 48; moe_stage_gpu.cuh cleanly falls back to zero-copy pinned RAM for excess misses,
+          // reclaiming 130-337 MB permanent VRAM into the S3 expert cache).
+          const uint64_t avail_for_exp = (fb_now > need_margin) ? (fb_now - need_margin) : 0ULL;
+          if (avail_for_exp * 2ULL < total_exp_b) {
+            const char* env_ms = std::getenv("VX_S3_MAX_STAGE_SLOTS");
+            const int max_st = (env_ms && *env_ms) ? std::atoi(env_ms) : 48;
+            if (max_st > 0) D.n_stage = std::min(D.n_stage, std::max(1, max_st));
+          }
+        }
       }
     }
     D.staging = reinterpret_cast<uint64_t>(dalloc<uint8_t>(static_cast<size_t>(D.n_stage) * D.slot_bytes));
@@ -473,6 +486,11 @@ namespace vx::offload {
         const size_t wddm_proc_cap = ::vx::gpu::wddm_proc_cap_bytes(total_b, false);
         const size_t cap_left = wddm_proc_cap > stage_used ? static_cast<size_t>(wddm_proc_cap - stage_used) : 0;
         free_b = std::min(free_b, cap_left);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), device) == cudaSuccess) {
+          const uint64_t nvml_free = ::vx::plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) free_b = std::min<size_t>(free_b, static_cast<size_t>(nvml_free));
+        }
         if (raw_free_b > free_b) wddm_clamped_off = static_cast<double>(raw_free_b - free_b);
       }
     }
@@ -518,7 +536,8 @@ namespace vx::offload {
     const double base_extra_mb = (low_vram && cfg.vram_reserve_extra_mb <= 256.0)
                                      ? std::min(cfg.vram_reserve_extra_mb, 120.0)
                                      : cfg.vram_reserve_extra_mb;
-    double extra_mb = cfg.grow_margin_mb >= 0 ? std::max(base_extra_mb, kGrowPlaceExtraMb) : base_extra_mb;
+    const double grow_place_extra = low_vram ? std::min(kGrowPlaceExtraMb, 384.0) : kGrowPlaceExtraMb;
+    double extra_mb = (cfg.grow_margin_mb >= 0 && !cfg.tier) ? std::max(base_extra_mb, grow_place_extra) : base_extra_mb;
 #if defined(_WIN32)
     if (wddm_active && low_vram && reserve > 0) {
       double wddm_floor_mb = 1050.0;
@@ -1867,7 +1886,7 @@ namespace vx::offload {
       for (size_t i : order) want.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
     }
     const char* env_async = std::getenv("VX_WS_LEND_ASYNC");
-    const bool async_lend_on = (env_async && *env_async && std::atoi(env_async) != 0);
+    const bool async_lend_on = (env_async && *env_async) ? (std::atoi(env_async) != 0) : (!cfg.reproducible);
     const char* env_wmb = std::getenv("VX_WS_LEND_WAVE_MB");
     const int raw_wmb = (env_wmb && *env_wmb) ? std::atoi(env_wmb) : 128;
     ws_bg_wave_bytes = static_cast<uint64_t>(std::clamp(raw_wmb, 64, 4096)) << 20;

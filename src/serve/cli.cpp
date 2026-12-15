@@ -345,7 +345,7 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
       }
     }
   }
@@ -359,7 +359,8 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
     if (dis != "none") sel.disable = kern::split_selection_csv(dis, "--disable");
   }
   if (!explicit_kv.has_value() && sel.mode != kern::Mode::Exact) {
-    const bool has_kv_opt = (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
+    const bool has_kv_opt = (sel.has_opt_in("kv_q4") && !sel.has_disable("kv_q4")) ||
+                            (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
                             (sel.has_opt_in("kv_k32") && !sel.has_disable("kv_k32"));
     const bool dis_fp16 = sel.has_disable("kv_fp16");
     if (!has_kv_opt && dis_fp16) explicit_kv = KvMode::F32;
@@ -1338,11 +1339,9 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
   const std::string mode_str = a.get("mode", bi && !bi->mode.empty() ? bi->mode : "default");
   const KvMode km = resolve_cli_kv_mode(a, mode_str);
   if (m.mb) {
-    in = plan::inputs_from_model(*m.mb, kv_k_bytes(km), kv_v_bytes(km));
+    in = plan::inputs_from_model(*m.mb, km);
     plan::StateConfig kc;
-    kc.kv_k_bytes = kv_k_bytes(km);
-    kc.kv_v_bytes = kv_v_bytes(km);
-    kc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    kc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }
@@ -1475,9 +1474,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     const KvMode km = resolve_cli_kv_mode(a, ni.mode);
     plan::StateConfig sc;
     sc.ctx = ni.plan_in.ctx;
-    sc.kv_k_bytes = kv_k_bytes(km);
-    sc.kv_v_bytes = kv_v_bytes(km);
-    sc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    sc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
     uint64_t vram = 0;
     for (const auto& c : ni.plan_in.cards) vram += c.vram;
@@ -2072,6 +2069,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (km == KvMode::F16) bi.lossy.push_back("kv-fp16");
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
   else if (km == KvMode::Int8) bi.lossy.push_back("kv-int8");
+  else if (km == KvMode::Q4) bi.lossy.push_back("kv-q4");
   {
     float notice_rr = 0.f, notice_rp = -1.f;
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
@@ -2090,9 +2088,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   }
   if (n_plan_cards == 1 && eff_vram > 0 && !a.has("slots") && !a.has("requests") && !a.has("ctx") && !a.has("max-context")) {
     plan::StateConfig kc_pre;
-    kc_pre.kv_k_bytes = kv_k_bytes(km);
-    kc_pre.kv_v_bytes = kv_v_bytes(km);
-    kc_pre.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    kc_pre.set_kv(km);
     const plan::StateBytes sb_pre = plan::state_bytes(plan::state_shape(*m.mb), kc_pre);
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
@@ -2113,9 +2109,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   ni.backend = &bi;
   plan::StateConfig sc;
   sc.ctx = ni.plan_in.ctx;
-  sc.kv_k_bytes = kv_k_bytes(km);
-  sc.kv_v_bytes = kv_v_bytes(km);
-  sc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+  sc.set_kv(km);
   const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;

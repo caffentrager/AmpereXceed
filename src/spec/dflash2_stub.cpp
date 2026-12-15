@@ -29,7 +29,7 @@ void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
-Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int) { return nullptr; }
+Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int, const ModelFootprintHint&, int) { return nullptr; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}

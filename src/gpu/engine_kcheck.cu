@@ -3696,15 +3696,17 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     VX_CK(cudaMalloc(&kp.pooled, static_cast<size_t>(kd.page / kd.ix_ratio) * kd.ix_dim * 4));
     VX_CK(cudaMalloc(&kp.k, kv_elems * 4));
     VX_CK(cudaMalloc(&kp.v, kv_elems * 4));
-    VX_CK(cudaMalloc(&kp.k_scale, (kv_elems / kKvQ8Group) * sizeof(__half)));
-    VX_CK(cudaMalloc(&kp.v_scale, (kv_elems / kKvQ8Group) * sizeof(__half)));
+    const size_t kv_scale_bytes = static_cast<size_t>(
+        std::max(kv_scale_span_bytes(KvMode::Int8, kv_elems), kv_scale_span_bytes(KvMode::Q4, kv_elems)));
+    VX_CK(cudaMalloc(&kp.k_scale, kv_scale_bytes));
+    VX_CK(cudaMalloc(&kp.v_scale, kv_scale_bytes));
 
     auto run_kv_mode = [&](KvMode m, double& max_abs, double& rel_l2_out) {
       kp.kv_mode = m;
       VX_CK(cudaMemset(kp.k, 0, kv_elems * 4));
       VX_CK(cudaMemset(kp.v, 0, kv_elems * 4));
-      VX_CK(cudaMemset(kp.k_scale, 0, (kv_elems / kKvQ8Group) * sizeof(__half)));
-      VX_CK(cudaMemset(kp.v_scale, 0, (kv_elems / kKvQ8Group) * sizeof(__half)));
+      VX_CK(cudaMemset(kp.k_scale, 0, kv_scale_bytes));
+      VX_CK(cudaMemset(kp.v_scale, 0, kv_scale_bytes));
       for (int t = 0; t < n_tok; ++t) {
         exec::Row r{0, t, 0, -1, 0, exec::kRowCommit};
         VX_CK(cudaMemcpy(d_krow, &r, sizeof(r), cudaMemcpyHostToDevice));
@@ -3736,13 +3738,15 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     double e_f16_abs = 0, e_f16_l2 = 0;
     double e_k32_abs = 0, e_k32_l2 = 0;
     double e_i8_abs = 0, e_i8_l2 = 0;
+    double e_q4_abs = 0, e_q4_l2 = 0;
     run_kv_mode(KvMode::F32, e_f32_abs, e_f32_l2);
     run_kv_mode(KvMode::F16, e_f16_abs, e_f16_l2);
     run_kv_mode(KvMode::K32V16, e_k32_abs, e_k32_l2);
     run_kv_mode(KvMode::Int8, e_i8_abs, e_i8_l2);
-    ck.line(e_f32_abs < 1e-5 && e_f16_l2 < 3e-3 && e_k32_l2 < 3e-3 && e_i8_l2 < 2e-2,
-            std::format("kv-mode launch_qsa_prep+attn ({} tok): f32 max {:.2e}, f16 relL2 {:.2e}, k32v16 relL2 {:.2e}, int8 relL2 {:.2e}",
-                        n_tok, e_f32_abs, e_f16_l2, e_k32_l2, e_i8_l2));
+    run_kv_mode(KvMode::Q4, e_q4_abs, e_q4_l2);
+    ck.line(e_f32_abs < 1e-5 && e_f16_l2 < 3e-3 && e_k32_l2 < 3e-3 && e_i8_l2 < 2e-2 && e_q4_l2 < 0.15,
+            std::format("kv-mode launch_qsa_prep+attn ({} tok): f32 max {:.2e}, f16 relL2 {:.2e}, k32v16 relL2 {:.2e}, int8 relL2 {:.2e}, q4 relL2 {:.2e}",
+                        n_tok, e_f32_abs, e_f16_l2, e_k32_l2, e_i8_l2, e_q4_l2));
 
     cudaFree(kp.raw_keys), cudaFree(kp.pooled), cudaFree(kp.k), cudaFree(kp.v), cudaFree(kp.k_scale), cudaFree(kp.v_scale);
     cudaFree(d_khdr), cudaFree(d_kslot), cudaFree(d_krow), cudaFree(d_bt), cudaFree(d_sel), cudaFree(d_nsel);

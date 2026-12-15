@@ -232,6 +232,7 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
   vp.cc_major = exec_cc_major > 0 ? exec_cc_major : 8;
   vp.q4_mode = spec::dflash2::env_q4_mode(vp.cc_major, exec_phys_vram, vp.use_q8);
   vp.host_emb = spec::dflash2::env_host_emb(exec_phys_vram);
+  vp.host_cb = spec::dflash2::env_host_cb(exec_phys_vram);
   return spec::dflash2::estimate_engine_vram_bytes(shape, vp);
 }
 
@@ -1044,9 +1045,7 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   sc.n_used = mb.hp.n_expert_used;
   sc.n_expert = mb.hp.n_expert;
   if (kv_mode.has_value()) {
-    sc.kv_k_bytes = kv_k_bytes(*kv_mode);
-    sc.kv_v_bytes = kv_v_bytes(*kv_mode);
-    sc.kv_group_scale_bytes = kv_group_scale_bytes(*kv_mode);
+    sc.set_kv(*kv_mode);
   } else {
     sc.kv_k_bytes = kv_bytes_per_elem;
     sc.kv_v_bytes = kv_bytes_per_elem;
@@ -1100,7 +1099,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     const std::string kv_opt = get("kv", "");
     if (!kv_opt.empty() && kv_opt != "auto") {
       const auto parsed = parse_kv_mode(kv_opt);
-      if (!parsed.has_value()) fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_opt);
+      if (!parsed.has_value()) fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_opt);
       cfg.kv_mode = parsed;
     }
   }
@@ -1127,15 +1126,14 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   if (base || cfg.kv_mode.has_value() || options.count("kv") || options.count("mode") || options.count("opt-in") ||
       options.count("disable") || (env_kv_dtype && *env_kv_dtype)) {
     const KvMode km = gpu::resolve_kv_mode(cfg);
-    state.kv_k_bytes = kv_k_bytes(km);
-    state.kv_v_bytes = kv_v_bytes(km);
-    state.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    state.set_kv(km);
   }
   const auto shape = plan::state_shape(mb);
   const auto state_budget = plan::state_bytes(shape, state);
   if (shape.n_qsa)
     in.kv_per_qsa_layer = state_budget.kv_per_request * static_cast<uint64_t>(in.requests) / static_cast<uint64_t>(shape.n_qsa);
-  budget.ledger = plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
+  budget.ledger = state.kv_mode.has_value() ? plan::inputs_from_model(mb, *state.kv_mode)
+                                            : plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
   budget.ledger.kv_bytes_per_token = state_budget.kv_per_token;  // includes the existing q8 scale term
   budget.ledger.ctx = in.context; budget.ledger.requests = in.requests;
   budget.ledger.per_card_fixed = in.per_card_fixed;

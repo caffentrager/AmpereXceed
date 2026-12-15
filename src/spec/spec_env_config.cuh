@@ -1018,12 +1018,12 @@ struct SpecEngine::Impl {
     const size_t row = static_cast<size_t>(md.kv_heads) * md.hd, n = static_cast<size_t>(q.n_mtp), nb = n / static_cast<size_t>(D.ix_ratio);
     const size_t first = static_cast<size_t>(req) * D.max_pages * D.page;
     const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode)), vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
-    std::vector<uint8_t> k(n * row * kb);
-    std::vector<uint8_t> v(n * row * vb);
+    std::vector<uint8_t> k(static_cast<size_t>(kv_k_span_bytes(mp.kv_mode, n * row)));
+    std::vector<uint8_t> v(static_cast<size_t>(kv_v_span_bytes(mp.kv_mode, n * row)));
     std::vector<float> pooled(nb * D.ix_dim), ring(4 * static_cast<size_t>(D.ix_dim)), pend0(static_cast<size_t>(D.HCH));
     if (n) {
-      VX_CK(cudaMemcpy(k.data(), static_cast<const uint8_t*>(mp.k) + first * row * kb, k.size(), cudaMemcpyDeviceToHost));
-      VX_CK(cudaMemcpy(v.data(), static_cast<const uint8_t*>(mp.v) + first * row * vb, v.size(), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(k.data(), static_cast<const uint8_t*>(mp.k) + kv_k_span_bytes(mp.kv_mode, first * row), k.size(), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(v.data(), static_cast<const uint8_t*>(mp.v) + kv_v_span_bytes(mp.kv_mode, first * row), v.size(), cudaMemcpyDeviceToHost));
     }
     if (nb)
       VX_CK(cudaMemcpy(pooled.data(), mp.pooled + static_cast<size_t>(req) * D.max_pages * (D.page / D.ix_ratio) * D.ix_dim,
@@ -1388,9 +1388,21 @@ struct SpecEngine::Impl {
             }
             const int eff_slots = on_secondary ? 1 : std::max(1, max_req_slots);
             const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
+            dflash2::ModelFootprintHint model_hint{};
+            const uint64_t world_div = static_cast<uint64_t>(std::max(1, cfg.ep_world));
+            const int n_total_l = std::max(1, mb.hp.n_layer);
+            const int lb_i = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
+            const int le_i = (cfg.layer_end > lb_i && cfg.layer_end <= n_total_l) ? cfg.layer_end : n_total_l;
+            const double layer_frac =
+                std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+            model_hint.dense_bytes =
+                static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * layer_frac) / world_div;
+            model_hint.routed_expert_bytes =
+                static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * layer_frac) / world_div;
+            model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
             const auto vp = dflash2::make_env_engine_vram_params(
                 *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
-                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys);
+                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys, model_hint);
             cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
           }
         }
@@ -2197,11 +2209,11 @@ struct SpecEngine::Impl {
     scr.n_slots = S;
     scr.n_save = sc.max_save;
     const size_t n_kv = static_cast<size_t>(n_qsa) * S * D.kv_heads * D.hd;
-    scr.k = dalloc<uint8_t>(n_kv * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    scr.v = dalloc<uint8_t>(n_kv * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {  // int8 store: one fp16 scale per 64 values (kern/kv_q8.cuh)
-      scr.k_scale = dalloc<__half>(n_kv / kern::kKvQ8Group);
-      scr.v_scale = dalloc<__half>(n_kv / kern::kKvQ8Group);
+    scr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, n_kv)));
+    scr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, n_kv)));
+    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, n_kv)); sb > 0) {
+      scr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+      scr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
     }
     scr.rk = dalloc<float>(static_cast<size_t>(n_qsa) * S * D.ix_dim);
     a2_chunks = (sel_stride + kern::dense::kQsaChunk - 1) / kern::dense::kQsaChunk;
@@ -3194,11 +3206,11 @@ struct SpecEngine::Impl {
     mp.raw_keys = dalloc<float>(static_cast<size_t>(max_req_slots) * 4 * D.ix_dim);
     const Dims& md = m_tp_active ? D : D_full;
     const size_t mp_elems = static_cast<size_t>(mp.n_pages_total) * D.page * md.kv_heads * md.hd;
-    mp.k = dalloc<uint8_t>(mp_elems * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    mp.v = dalloc<uint8_t>(mp_elems * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {
-      mp.k_scale = dalloc<__half>(mp_elems / kern::kKvQ8Group);
-      mp.v_scale = dalloc<__half>(mp_elems / kern::kKvQ8Group);
+    mp.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, mp_elems)));
+    mp.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, mp_elems)));
+    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, mp_elems)); sb > 0) {
+      mp.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+      mp.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
     }
     mp.pooled = dalloc<float>(static_cast<size_t>(mp.n_pages_total) * (D.page / D.ix_ratio) * D.ix_dim);
     std::vector<int32_t> bt(static_cast<size_t>(mp.n_pages_total));
@@ -3225,11 +3237,11 @@ struct SpecEngine::Impl {
     const int MS = mslots_per_req * max_req_slots;
     mscr.n_slots = MS;
     const size_t ms_elems = static_cast<size_t>(MS) * md.kv_heads * md.hd;
-    mscr.k = dalloc<uint8_t>(ms_elems * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    mscr.v = dalloc<uint8_t>(ms_elems * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {
-      mscr.k_scale = dalloc<__half>(ms_elems / kern::kKvQ8Group);
-      mscr.v_scale = dalloc<__half>(ms_elems / kern::kKvQ8Group);
+    mscr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, ms_elems)));
+    mscr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, ms_elems)));
+    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, ms_elems)); sb > 0) {
+      mscr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+      mscr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
     }
     mscr.rk = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);
     mscr.pooled = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);

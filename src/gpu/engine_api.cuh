@@ -156,16 +156,22 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   const size_t per = static_cast<size_t>(I.n_qsa) * I.P.n_pages_total * I.D.page * I.D.kv_heads * I.D.hd;
   const size_t kb_elem = static_cast<size_t>(kv_k_bytes(km));
   const size_t vb_elem = static_cast<size_t>(kv_v_bytes(km));
-  std::vector<uint8_t> hk(per * kb_elem);
-  std::vector<uint8_t> hv(per * vb_elem);
+  std::vector<uint8_t> hk(static_cast<size_t>(kv_k_span_bytes(km, per)));
+  std::vector<uint8_t> hv(static_cast<size_t>(kv_v_span_bytes(km, per)));
   VX_CK(cudaMemcpy(hk.data(), I.P.k, hk.size(), cudaMemcpyDeviceToHost));
   VX_CK(cudaMemcpy(hv.data(), I.P.v, hv.size(), cudaMemcpyDeviceToHost));
   std::vector<__half> hks, hvs;
+  std::vector<uint8_t> hks_q4, hvs_q4;
   if (km == KvMode::Int8) {
     hks.resize(per / kern::kKvQ8Group);
     hvs.resize(per / kern::kKvQ8Group);
     VX_CK(cudaMemcpy(hks.data(), I.P.k_scale, hks.size() * sizeof(__half), cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(hvs.data(), I.P.v_scale, hvs.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+  } else if (km == KvMode::Q4) {
+    hks_q4.resize(static_cast<size_t>(kv_scale_span_bytes(km, per)));
+    hvs_q4.resize(static_cast<size_t>(kv_scale_span_bytes(km, per)));
+    VX_CK(cudaMemcpy(hks_q4.data(), I.P.k_scale, hks_q4.size(), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(hvs_q4.data(), I.P.v_scale, hvs_q4.size(), cudaMemcpyDeviceToHost));
   }
   const auto read_f32 = [](const uint8_t* p, size_t idx) {
     float v = 0.f;
@@ -200,6 +206,15 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
           const auto& scales = part == 0 ? hks : hvs;
           for (size_t i = 0; i < row; ++i)
             dst[i] = static_cast<float>(codes[src + i]) * __half2float(scales[(src + i) >> 6]);
+        } else if (km == KvMode::Q4) {
+          const uint8_t* codes = (part == 0 ? hk : hv).data();
+          const uint8_t* scales = (part == 0 ? hks_q4 : hvs_q4).data();
+          for (size_t i = 0; i < row; ++i)
+            dst[i] = kern::kvq4_dequant_elem_host(codes, scales, src + i);
+          if (part == 0 && I.D.hd == 256) {
+            for (int j = 0; j < I.D.kv_heads; ++j)
+              kern::kvq4_hadamard256_host(dst + static_cast<size_t>(j) * 256);
+          }
         } else {
           const uint8_t* buf = (part == 0 ? hk : hv).data();
           const size_t eb = part == 0 ? kb_elem : vb_elem;

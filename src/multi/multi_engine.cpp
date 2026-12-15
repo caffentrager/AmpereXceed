@@ -357,9 +357,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   st_cfg.n_expert = mb.hp.n_expert;
   {
     const KvMode km = gpu::resolve_kv_mode(cfg_.base);
-    st_cfg.kv_k_bytes = kv_k_bytes(km);
-    st_cfg.kv_v_bytes = kv_v_bytes(km);
-    st_cfg.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    st_cfg.set_kv(km);
   }
   const plan::StateShape st_shape = plan::state_shape(mb);
   const plan::StateBytes st_all = plan::state_bytes(st_shape, st_cfg);

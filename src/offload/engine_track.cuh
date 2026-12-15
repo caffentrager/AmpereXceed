@@ -166,6 +166,7 @@
 #endif
 
 #include "offload/moe_stage_gpu.cuh"
+#include "offload/qwen4_default_pop.h"
 #include "offload/s3_registry.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
@@ -953,7 +954,13 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);
   if ((s.vram_reserve_gb > 0 || s.dflash2_reserve_bytes > 0) && s.vram_reserve_extra_mb > 0)
     note += std::format("+ {:.0f} MB kept free for what is allocated after placement (s3:reserve_extra_mb). ", s.vram_reserve_extra_mb);
-  s.grow_margin_mb = s3_parse_d(get("grow", "-1"));  // Post-capture VRAM pool expansion margin in MB (s3:grow): expands dynamic VRAM expert slots into remaining free HBM after CUDA Graph capture (-1 = off)
+  if (o.count("grow")) {
+    s.grow_margin_mb = s3_parse_d(get("grow", "-1"));
+  } else {
+    const char* env_ag = std::getenv("VX_S3_AUTO_GROW");
+    const bool auto_grow_on = (!env_ag || !*env_ag || std::atoi(env_ag) != 0);
+    s.grow_margin_mb = (auto_grow_on && !s.reproducible && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify) ? 64.0 : -1.0;
+  }
   if (!std::isfinite(s.grow_margin_mb) || (s.grow_margin_mb != -1 && (s.grow_margin_mb < 0 || s.grow_margin_mb > 4096)))
     fail("VX_S3 grow={}: -1 (off) or 0 .. 4096 (MB kept free beside the deferred reserve once graphs are captured)", s.grow_margin_mb);
   if ((!e.first_stage || !e.last_stage) && s.grow_margin_mb >= 0 && s.grow_margin_mb < 32)
@@ -1480,8 +1487,8 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
 std::string stage_model_pop_cache_path(const Engine::Impl& e) {
   const char* auto_pop = std::getenv("VX_POP_AUTOCACHE");
   const char* no_pop = std::getenv("VX_NO_POP_CACHE");
-  if (!auto_pop || !*auto_pop || std::atoi(auto_pop) == 0 ||
-      (no_pop && *no_pop && std::atoi(no_pop) != 0) || e.L.empty() || e.D.n_expert <= 0) return {};
+  const bool auto_pop_on = (!auto_pop || !*auto_pop) ? true : (std::atoi(auto_pop) != 0);
+  if (!auto_pop_on || (no_pop && *no_pop && std::atoi(no_pop) != 0) || e.L.empty() || e.D.n_expert <= 0) return {};
   uint64_t exp_total = 0;
   uint32_t fmt_mix = 0;
   for (size_t l = 0; l < e.L.size(); ++l) {
@@ -1542,7 +1549,24 @@ std::vector<double> load_auto_popularity_cache(const Engine::Impl& e, const std:
 std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_pop_path = {}) {
   std::vector<double> cnt;
   if (e.cfg.popularity.empty()) {
-    return load_auto_popularity_cache(e, auto_pop_path);
+    cnt = load_auto_popularity_cache(e, auto_pop_path);
+    if (!cnt.empty()) return cnt;
+    const char* no_pop = std::getenv("VX_NO_POP_CACHE");
+    const bool pop_disabled = (no_pop && *no_pop && std::atoi(no_pop) != 0);
+    if (!pop_disabled && !e.cfg.sel.require_batch_invariance && e.cfg.sel.mode == kern::Mode::Default &&
+        !e.cfg.sel.verify && e.n_model_layers == offload::kQwen4DefaultPopLayers &&
+        e.D.n_expert == offload::kQwen4DefaultPopExperts && !e.L.empty()) {
+      const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
+      const int lb = std::max(0, e.cfg.layer_begin);
+      if (lb + NL <= offload::kQwen4DefaultPopLayers) {
+        cnt.resize(static_cast<size_t>(NL) * static_cast<size_t>(E), 0.0);
+        for (int l = 0; l < NL; ++l)
+          for (int x = 0; x < E; ++x)
+            cnt[static_cast<size_t>(l) * static_cast<size_t>(E) + static_cast<size_t>(x)] =
+                static_cast<double>(offload::kQwen4DefaultPop[lb + l][x]);
+      }
+    }
+    return cnt;
   }
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   cnt.assign(static_cast<size_t>(NL) * E, 0.0);
@@ -1564,7 +1588,10 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
 double empirical_hit_rate(const Engine::Impl& e, double pop_window, double fv, const std::string& auto_pop_path = {}) {
   if (fv <= 0.0) return 0.0;
   if (fv >= 1.0) return 1.0;
-  if ((!e.cfg.popularity.empty() || !auto_pop_path.empty()) && !e.L.empty() && e.D.n_expert > 0 && e.D.n_used > 0) {
+  const bool has_embedded_qwen4_pop =
+      (e.n_model_layers == offload::kQwen4DefaultPopLayers && e.D.n_expert == offload::kQwen4DefaultPopExperts &&
+       !e.cfg.sel.require_batch_invariance && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify);
+  if ((!e.cfg.popularity.empty() || !auto_pop_path.empty() || has_embedded_qwen4_pop) && !e.L.empty() && e.D.n_expert > 0 && e.D.n_used > 0) {
     const std::vector<double> pop = popularity(e, auto_pop_path);
     const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert, NU = e.D.n_used;
     if (pop.size() == static_cast<size_t>(NL) * static_cast<size_t>(E)) {

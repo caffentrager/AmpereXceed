@@ -4611,7 +4611,21 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int vc = target_valid_vocab > 0 ? target_valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
-  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers);
+  const int ep_world = (E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1;
+  dflash2::ModelFootprintHint model_hint{};
+  if (E) {
+    const uint64_t world_div = static_cast<uint64_t>(ep_world);
+    const double layer_frac = (E->n_model_layers > 0 && E->le > E->lb)
+                                  ? std::clamp(static_cast<double>(E->le - E->lb) / static_cast<double>(E->n_model_layers),
+                                               0.05, 1.0)
+                                  : 1.0;
+    model_hint.dense_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.dense) * layer_frac) / world_div;
+    model_hint.routed_expert_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.routed_expert) * layer_frac) / world_div;
+    model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+  }
+  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers, model_hint, ep_world);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty()) {
@@ -5455,17 +5469,19 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       pl.name = std::format("L{} qsa{} pooled", l + I.E->lb, ql);
       const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
       const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      k.elem_bytes = static_cast<int>(kb);
-      v.elem_bytes = static_cast<int>(vb);
+      const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(p.kv_mode, row));
+      const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(p.kv_mode, row));
+      k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
+      v.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
         const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
         const size_t kat = k.bytes.size();
         const size_t vat = v.bytes.size();
-        k.bytes.resize(kat + row * kb);
-        v.bytes.resize(vat + row * vb);
-        VX_CK(cudaMemcpy(k.bytes.data() + kat, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(v.bytes.data() + vat, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb, cudaMemcpyDeviceToHost));
+        k.bytes.resize(kat + k_row_b);
+        v.bytes.resize(vat + v_row_b);
+        VX_CK(cudaMemcpy(k.bytes.data() + kat, static_cast<const uint8_t*>(p.k) + kv_k_span_bytes(p.kv_mode, idx), k_row_b, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(v.bytes.data() + vat, static_cast<const uint8_t*>(p.v) + kv_v_span_bytes(p.kv_mode, idx), v_row_b, cudaMemcpyDeviceToHost));
         if (t % D.ix_ratio == D.ix_ratio - 1) {
           const size_t a2 = pl.bytes.size();
           pl.bytes.resize(a2 + sizeof(float) * D.ix_dim);
@@ -5477,19 +5493,19 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       out.push_back(std::move(k));
       out.push_back(std::move(v));
       out.push_back(std::move(pl));
-      if (p.kv_mode == KvMode::Int8) {  // the int8 codes' fp16 scales, one per 64 values
+      if (const size_t sc_row_b = static_cast<size_t>(kv_scale_span_bytes(p.kv_mode, row)); sc_row_b > 0) {
         for (int part = 0; part < 2; ++part) {
           StatePart sp;
           sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
-          sp.elem_bytes = 2;
-          const size_t g = row / kern::kKvQ8Group;
+          sp.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : 2;
           for (int t = 0; t < n_ctx; ++t) {
             const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
             const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
             const size_t at = sp.bytes.size();
-            sp.bytes.resize(at + g * sizeof(__half));
-            VX_CK(cudaMemcpy(sp.bytes.data() + at, (part == 0 ? p.k_scale : p.v_scale) + idx / kern::kKvQ8Group, g * sizeof(__half),
-                             cudaMemcpyDeviceToHost));
+            sp.bytes.resize(at + sc_row_b);
+            const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(part == 0 ? p.k_scale : p.v_scale) +
+                                    static_cast<size_t>(kv_scale_span_bytes(p.kv_mode, idx));
+            VX_CK(cudaMemcpy(sp.bytes.data() + at, src_sc, sc_row_b, cudaMemcpyDeviceToHost));
           }
           out.push_back(std::move(sp));
         }

@@ -17,10 +17,8 @@ uint64_t dense_bytes(spec::SpecEngine& se) {
 uint64_t kv_bytes_per_token(spec::SpecEngine& se) {
   const auto& E = se.base().impl();
   const uint64_t elems = static_cast<uint64_t>(E.D.page) * E.D.kv_heads * E.D.hd;
-  uint64_t page_bytes = elems * static_cast<uint64_t>(kv_k_bytes(E.P.kv_mode) + kv_v_bytes(E.P.kv_mode));
-  if (E.P.kv_mode == KvMode::Int8) {
-    page_bytes += 2 * (elems / kern::kKvQ8Group) * sizeof(__half);
-  }
+  uint64_t page_bytes = kv_k_span_bytes(E.P.kv_mode, elems) + kv_v_span_bytes(E.P.kv_mode, elems) +
+                        2ULL * kv_scale_span_bytes(E.P.kv_mode, elems);
   page_bytes += static_cast<uint64_t>(E.D.page / E.D.ix_ratio) * E.D.ix_dim * sizeof(float);
   return static_cast<uint64_t>(E.n_qsa) * page_bytes / E.D.page;
 }

@@ -17,6 +17,7 @@ namespace vx::kern {
 
 std::string canonical_feature_name(std::string_view raw) {
   if (raw == "kv-int8") return "kv_int8";
+  if (raw == "kv-q4" || raw == "kv_nvfp4" || raw == "kv-nvfp4" || raw == "kv_fp4" || raw == "kv-fp4") return "kv_q4";
   if (raw == "kv-k32") return "kv_k32";
   if (raw == "kv-fp16") return "kv_fp16";
   if (raw == "kv-v32") return "kv_v32";
@@ -684,16 +685,18 @@ void register_s1_kernels(Registry& reg, int max_gemv_rows) {
     reg.add(std::move(e));
   }
   struct Kv { int k, v; Lossy lossy; const char* feature; bool compat; };
+  constexpr int kKvTypeQ4 = 54;
   for (const Kv& c : {Kv{T_F32, T_F32, Lossy::DefaultOn, "", false}, Kv{T_F16, T_F16, Lossy::DefaultOn, "kv_fp16", false},
                       Kv{T_F32, T_F16, Lossy::OptIn, "kv_k32", false}, Kv{T_F16, T_F32, Lossy::Rejected, "kv_v32", false},
-                      Kv{static_cast<int>(kKvTypeI8), static_cast<int>(kKvTypeI8), Lossy::OptIn, "kv_int8", true}}) {
+                      Kv{static_cast<int>(kKvTypeI8), static_cast<int>(kKvTypeI8), Lossy::OptIn, "kv_int8", true},
+                      Kv{kKvTypeQ4, kKvTypeQ4, Lossy::OptIn, "kv_q4", true}}) {
     Entry e;
     e.op = "kv";
     e.impl = "s1";
     e.format = kv_format(static_cast<uint32_t>(c.k), static_cast<uint32_t>(c.v));
     e.r_min = 1;
     e.r_max = max_gemv_rows;
-    e.default_mode_only = (c.k == static_cast<int>(kKvTypeI8));
+    e.default_mode_only = (c.k == static_cast<int>(kKvTypeI8) || c.k == kKvTypeQ4);
     e.batch_invariant = !e.default_mode_only;
     e.kcheck_compat = c.compat;
     e.model = small;
@@ -727,6 +730,9 @@ void apply_s1_verdicts(Registry& reg, int max_gemv_rows) {
   reg.set_verdict("kv", "s1", kv_format(kKvTypeI8, kKvTypeI8),
                   Verdict{Precision::Lossy, 1, max_gemv_rows, 0.07421, 9.61, false,
                           "int8 KV cache + fp16 group-64 scales: 28-segment gold KL 0.07421 vs 0.07923, 32K hand-off 0.0321 vs 0.0363 PASS; 644-item gate 546/644 (task 233/244 McNemar p=0.031 delta -2.46 pp, MC 313/400 PASS) -> OptIn (kv_int8)"});
+  reg.set_verdict("kv", "s1", kv_format(54u, 54u),
+                  Verdict{Precision::Lossy, 1, max_gemv_rows, 0.095, -1.0, false,
+                          "4-bit NVFP4 + 256-pt Hadamard Q/K KV cache (per-16 E4M3 micro-scales, -71.9% KV VRAM vs FP16) -> OptIn / dynamic low-VRAM Rung 4 (kv_q4)"});
   reg.set_verdict("hc_q8", "s1", T_Q8_0,
                   Verdict{Precision::Lossy, 1, max_gemv_rows, 0.0266, 4.04, false,
                           "28-segment HC Q8 gate: KL 0.0266 p99 0.312 top-1 94.20 %; default-on, task check passed (HumanEval 164 + GSM8K 80: 238 vs 238, McNemar p 1.0)",
@@ -997,6 +1003,22 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
     e.origin = kPfOriginAttnTc;
     reg.add(std::move(e));
   }
+  {
+    Entry e;
+    e.op = "pf_qsa_attn_tc";
+    e.impl = "s4";
+    e.format = kv_format(54u, 54u);
+    e.r_min = 1;
+    e.r_max = pf_rmax;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.kcheck_compat = true;
+    e.lossy = Lossy::OptIn;
+    e.feature = "kv_q4";
+    e.model = Cost{5.0, 0.0, 0.0, false, "model: launch-bound"};
+    e.origin = kPfOriginAttnTc;
+    reg.add(std::move(e));
+  }
   const Verdict exact{Precision::Exact, 1, pf_rmax, 1.46e-4, 9.31e-2, true,
                       "28-seg eval 6,392 vs fp32-KV exact base mean 1.46e-4 p99 3.6e-3 (4 tie-flip steps) + 4-prompt greedy"};
   const Verdict attn_tc{Precision::Exact, 1, pf_rmax, 3.49e-4, 0.114, true,
@@ -1029,6 +1051,9 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   reg.set_verdict("pf_qsa_attn_tc", kv_format(kKvTypeI8, kKvTypeI8),
                   Verdict{Precision::Lossy, 1, pf_rmax, 0.07421, 9.61, false,
                           "int8 KV tensor-core QSA attention: 28-segment gold KL 0.07421 vs 0.07923, 32K hand-off 0.0321 vs 0.0363 PASS; 644-item gate 546/644 (task 233/244 McNemar p=0.031 delta -2.46 pp) -> OptIn (kv_int8)"});
+  reg.set_verdict("pf_qsa_attn_tc", kv_format(54u, 54u),
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.095, -1.0, false,
+                          "4-bit NVFP4 + 256-pt Hadamard Q/K tensor-core QSA attention -> OptIn / dynamic low-VRAM Rung 4 (kv_q4)"});
   const Origin nl3_origin{"VoltaXceed: pf_gemm hi/lo integer-code MMA with NL3 decode",
                           "src/quant/nl3.h", "", "MIT (VoltaXceed)", "code"};
   for (int t : {lane::kNL3_32, lane::kNL3_16, lane::kNL3_8, lane::kNL4_32, lane::kNL4_16})

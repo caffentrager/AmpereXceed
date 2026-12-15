@@ -1272,7 +1272,7 @@ __global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
     Pools p, int ql, const float* q, const float* qg, const int32_t* sel,
     const int32_t* n_sel, int sel_stride, Dims d, float* att) {
-  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8, "pf_qsa_attn_tc_gn_kernel supports F16 and Int8");
+  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8 || KM == vx::KvMode::Q4, "pf_qsa_attn_tc_gn_kernel supports F16, Int8, and Q4");
   constexpr int HD = kPfAttnHd, CH = kPfAttnCh;
   using SmemT = typename std::conditional<HILO, PfAttnSmemG<G>, PfAttnSmemGF16<G>>::type;
   extern __shared__ __align__(16) unsigned char pf_attn_raw[];
@@ -1318,6 +1318,12 @@ __global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
         for (int u = 0; u < 4; ++u)
           pk[u] = kvq8_half8(p.k_as<const int8_t>(), p.k_scale, e0 + 64 * u),
           pv[u] = kvq8_half8(p.v_as<const int8_t>(), p.v_scale, e0 + 64 * u);
+      } else if constexpr (KvTypes<KM>::is_q4) {
+        const int64_t e0 = base_off + row_off;
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+          pk[u] = kvq4_half8(p.k_as<const uint8_t>(), p.k_scale_u8(), e0 + 64 * u),
+          pv[u] = kvq4_half8(p.v_as<const uint8_t>(), p.v_scale_u8(), e0 + 64 * u);
       } else {
         const uint4* kp = reinterpret_cast<const uint4*>(p.k_as<const __half>() + base_off + row_off);
         const uint4* vp = reinterpret_cast<const uint4*>(p.v_as<const __half>() + base_off + row_off);
@@ -2731,18 +2737,22 @@ void pf_tpep_init_kernel_attrs(int optin_smem) {
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6))) {
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Q4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
   }
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6F16))) {
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Q4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
   }
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4))) {
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4))));
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Q4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4))));
   }
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4F16))) {
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4F16))));
     VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4F16))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Q4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4F16))));
   }
 #if defined(CX_ARCH_PACK_AMPERE)
   vx::arch::ampere_pf_ops::ensure_qsa_ampere_smem_attrs(optin_smem);
@@ -3318,12 +3328,12 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
 bool pf_tpep_qsa_attn_tc_g6_supported(vx::KvMode kv_mode, int cc_major, int optin_smem) {
   const char* env = std::getenv("VX_PF_TPEP_ATTN_TC_G6");
   const bool on = !env || !*env || std::atoi(env) != 0;
-  return on && (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8) &&
+  return on && (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8 || kv_mode == vx::KvMode::Q4) &&
          cc_major >= 7 && optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6));
 }
 
 bool pf_tpep_qsa_attn_tc_g4_supported(vx::KvMode kv_mode, int cc_major, int optin_smem) {
-  return (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8) &&
+  return (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8 || kv_mode == vx::KvMode::Q4) &&
          cc_major >= 7 && optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4));
 }
 
@@ -3375,6 +3385,9 @@ void pf_launch_qsa_attn_tc_g6(dim3 grid, cudaStream_t s, const exec::WindowHeade
   } else if (p.kv_mode == vx::KvMode::Int8) {
     if (use_1limb) pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
     else pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+  } else if (p.kv_mode == vx::KvMode::Q4) {
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Q4, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Q4, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
   } else {
     fail("prefill: pf_qsa_attn_tc_g6 unsupported kv mode");
   }
@@ -3394,6 +3407,9 @@ void pf_launch_qsa_attn_tc_g4(dim3 grid, cudaStream_t s, const exec::WindowHeade
   } else if (p.kv_mode == vx::KvMode::Int8) {
     if (use_1limb) pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, false><<<grid, 256, sizeof(PfAttnSmemG4F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
     else pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, true><<<grid, 256, sizeof(PfAttnSmemG4), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+  } else if (p.kv_mode == vx::KvMode::Q4) {
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Q4, false><<<grid, 256, sizeof(PfAttnSmemG4F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Q4, true><<<grid, 256, sizeof(PfAttnSmemG4), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
   } else {
     fail("prefill: pf_qsa_attn_tc_g4 unsupported kv mode");
   }
