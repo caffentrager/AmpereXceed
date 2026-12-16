@@ -488,7 +488,7 @@ HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
 }
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.3.0"
+#define VX_VERSION_STR "0.3.1"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

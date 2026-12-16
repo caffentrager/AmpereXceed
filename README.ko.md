@@ -9,9 +9,9 @@
 
 **AmpereXceed**는 **CUDAXceed**에서 분기된 **NVIDIA Ampere (`sm_80` + `sm_86`) 전용** C++20/CUDA 추론 엔진입니다. **NVIDIA A100 (40/80 GB PCIe·SXM4 NVLink)**, **풀언락 NVIDIA CMP 170HX (64/80 GB HBM2e)**, 그리고 **소비자/워크스테이션 RTX 30시리즈 · A40 · A6000**에서 **`qwen4exp` 계열 MoE 모델**(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**)을 **자체 양자화 `FITQ-128` (`FITQ_T2..T5`)**, **Native MTP · DFlash2 · DMTP** 투기 디코딩, 오프로드용 **AVX2 회전 활성화 CPU 전문가 레인**, 프롬프트 인지형 `--lang-guard`, OpenAI/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-> **실기 검증 완료 (`v0.3.0`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), 전수 `158/158` JSON `invariance_mismatches = 0`.
+> **실기 검증 완료 (`v0.3.1`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
 >
-> **v0.3.0 주요 신기능**: **Pure-PCIe Auto-TP (`--stages auto`) + DFlash2/DMTP 자동 언락**(NVLink 없는 멀티 GPU PCIe 환경에서 총 VRAM 적합 시 `TP+EP` 및 코로케이션 DFlash2 자동 활성화), **자체 증류 `B=16` DFlash2 · DMTP** **Linux & Windows** 기본 지원(단일 GPU Zero-Copy, 128K EN+KO / 64K KO 어휘 자동 탐색, `VX_DFLASH2_Q4=2` 옵션), **8-wide AVX2 FITQ-128**(`11.9×` CPU 오프로드 가속), **네이티브 Qwen4 비전(`mmproj`) + 334× LRU 캐시**.
+> **v0.3.1 주요 신기능**: **DFlash2 `M=32` 듀얼아키텍처 · 배치 Flash-WMMA GQA · 멀티 레플리카 룩어헤드**(RTX 3060 12GB `2.2bpw` 기준 `N=1 Q4=2` `264.6 tok/s`, `N=2` `327.1 tok/s`, `TCP_NODELAY` + 64 KB SSE, 0-malloc 디코드), **동적 저VRAM Pareto 플래너 + `KvMode::Q4` (`--kv q4`) + DFlash2 SWA 링 KV**(6–12 GiB 자동 최적화, A100/CMP 170HX 여유 환경 Tier 0 무영향), **`sm_86+` Zero-cuBLAS IMMA & INT8 QSA 고속 프리필**(RTX 3060 4K F16 `2,658 tok/s`), **Pure-PCIe Auto-TP (`--stages auto`) + 자체 증류 `B=16` DFlash2·DMTP**.
 
 ---
 

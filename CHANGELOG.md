@@ -4,6 +4,24 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.3.1] - 2026-12-16
+
+### DFlash2 `M=32` Dual-Arch & Multi-Replica Spec/Serve Optimizations, Dynamic Low-VRAM & `KvMode::Q4` Suite, `sm_86+` High-Speed Prefill & Multi-GPU Guide (#14, #15, #16, #17, #18)
+- **DFlash2 `M=32` Dual-Arch Kernels, Batched Flash-WMMA GQA, Multi-Replica Lookahead & Serve Zero-Malloc (`src/spec/{dflash2_engine.cuh,dflash2_cuda.cu,dmtp_policy.h,spec_step_runtime.cuh}`, `src/serve/{http_server.cpp,gpu_backend.cpp,sched.cpp}`, `src/multi/{engine_track.cuh,split_plan.cpp}`, #14)**:
+  - Added dual-arch `Q8` `M=32` Tensor Core projection kernels (`d2_q8_mm_m32_*`) with dynamic SMEM guards and batched `d2_gqa_flash_wmma_batch_kernel` (unified with `kv_ring_mask` SWA wrapping), lifting multi-slot RTX 3060 12 GB `Qwen4-35B-A3B 2.2bpw` `DFlash2` throughput to **`243.19 tok/s` (`Q8`) / `264.61 tok/s` (`Q4=2`, `E[τ]=9.14`)** at `N=1` (`T=0.0`, lossless), **`213.94 tok/s`** at `T=0.7` (`E[τ]=8.53`), and **`327.07 tok/s` (`N=2`) / `309.10 tok/s` (`N=4`)** overlap-decode at `ctx=8192 (ring=4096)`.
+  - Added multi-replica drafter pooling (`VX_DFLASH2_DEVICE=0,1` comma-separated device lists), dual-GPU async lookahead (`worker2` with exact batch-size non-truncation), `TP-EP` planner pool-collision filtering, lazy L3 walk, async `TP-EP` commit, `TCP_NODELAY` + 64 KB SSE chunk coalescing, and zero-malloc steady-state decode.
+- **Dynamic Low-VRAM Pareto Suite, `KvMode::Q4` (`--kv q4`), DFlash2 SWA Ring KV & Zero-Warmup Popularity (`src/plan/{vram_budget.{h,cpp},vram_plan_cli.h}`, `src/kern/kv_q4.cuh`, `src/offload/qwen4_default_pop.h`, `src/spec/{dflash2_engine.cuh,dmtp_policy.h}`, #16, #17)**:
+  - Replaced static GB cutoffs with model-footprint × available-VRAM Pareto planning (`VramBudgetPlan`, Rung 1–5): automatically keeps Tier 0 uncompressed on surplus GPUs (A100 40/80 GB, CMP 170HX, small models) while progressively enabling compact DFlash2 (`host_emb`/`host_cb`/`Q4=2`/64K vocab, 16-row single-slot workspace diet), `KvMode::Int8`/`Q4`, and 1-buffer prefill on 6–12 GiB cards (`--vram-plan`, `VX_SIM_VRAM_GB`).
+  - Added `KvMode::Q4` (`--kv q4`, `4-bit` KV cache with per-group FP16 scale+min) and DFlash2 Sliding-Window Ring KV (`kv_ring_mask` power-of-two ring capping drafter KV at `<= 4096` even on 8K–128K contexts).
+  - Added embedded shape-guarded Qwen4-35B-A3B default expert popularity prior (`qwen4_default_pop.h`, gated strictly to `40L × 256E` in Default mode, `VX_NO_POP_CACHE=1` override), cutting cold-start S3 misses (`111.7 -> 92.7`) and lifting RTX 3060 `4.2bpw` `prose_c1` decode (`76.58 -> 80.34 tok/s`).
+- **`sm_86+` High-Speed Prefill (Zero-cuBLAS IMMA + INT8 QSA) & Unified NVIDIA Arch Compatibility Matcher (`src/arch/ampere/{pf_imma_sm86.{h,cu},pf_attn_gdn_sm86.{h,cu},arch_pf_ops_hook.cuh}`, `src/core/cuda_arch_compat.h`, `src/prefill/host_plan.h`, `src/probe/probe_cuda.cu`, #18)**:
+  - Added `sm_86+` zero-cuBLAS INT8 IMMA dense/HC prefill kernels and `QSA` FlashAttention-2 kernels (`pf_attn_gdn_sm86.cu`, `pf_imma_sm86.cu`) with `PfArchWsPolicy` workspace sizing and strict `sm_80` / `--mode reproducible` / `--mode exact` isolation (`vx-prefill --opt-in pf_hi` `4K F16` on RTX 3060 12 GB: **`2,658.4 tok/s`**, `0 failure(s)`).
+  - Unified NVIDIA SASS/PTX architecture compatibility matching into `src/core/cuda_arch_compat.h` shared across `host_plan.h` and `probe_cuda.cu`, and gated Ampere-specific `PASS 42.1c~e` tests cleanly for `CX_ARCH_PACK=portable`.
+- **Multi-GPU `TP+EP` + `DFlash2`/`DMTP` Configuration Guide (#15)**:
+  - Added comprehensive optimal multi-GPU `TP+EP` + speculative decoding topology and tuning documentation (`README.md`, `README.ko.md`, `profiles/ampere/README.md`, `docs/MODELS.md`).
+
+---
+
 ## [0.3.0] - 2026-12-14
 
 ### Pure-PCIe Auto-TP + DFlash2/DMTP Auto-Unlock, Distilled `B=16` Drafters, Next-Gen AVX2 FITQ-128 & Release CI / `vx pull` Hardening (#12)

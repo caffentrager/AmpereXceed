@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.3.0"
+#define VX_VERSION_STR "0.3.1"
 #endif
 #include <algorithm>
 #include <cctype>
