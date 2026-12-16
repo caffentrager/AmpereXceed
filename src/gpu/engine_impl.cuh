@@ -2726,8 +2726,10 @@ struct Engine::Impl {
         const bool opt_pf_hi = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                                 !cfg.sel.has_disable("pf_hi") &&
                                 (cfg.sel.has_opt_in("pf_hi") || (env_hi && std::atoi(env_hi) != 0)));
+        const bool auto_pf_hi = pf_host::pf_hi_auto_default(cfg.card.cc_major, cfg.card.cc_minor, cfg.sel);
         if (env_hilo && *env_hilo) pc.hilo = (std::atoi(env_hilo) != 0);
-        else if (opt_pf_hi) pc.hilo = false;
+        else if (env_hi && *env_hi) pc.hilo = (std::atoi(env_hi) == 0);
+        else if (opt_pf_hi || auto_pf_hi) pc.hilo = false;
         const char* env_bufs = std::getenv("VX_PF_BUFS");
         const bool explicit_bufs = env_bufs && (std::atoi(env_bufs) == 1 || std::atoi(env_bufs) == 2);
         if (explicit_bufs) pc.bufs = std::atoi(env_bufs);

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/cuda_arch_compat.h"
+#include "kern/registry.h"
 #include "model/qwen4exp.h"
 #include "prefill/prefill.h"
 #include "quant/fitq.h"
@@ -43,6 +44,21 @@ inline constexpr bool pf_arch_pack_is_ampere() {
 #else
   return false;
 #endif
+}
+
+// Automatic pf_hi (single-limb FP16 / sm_86+ IMMA) promotion in Mode::Default on sm_86+ GPUs.
+// Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible, require_batch_invariance,
+// --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70/sm_80 (full-rate FP32-acc HMMA).
+inline bool pf_hi_auto_default(int cc_major, int cc_minor, const kern::Selection& sel) {
+  if constexpr (!pf_arch_pack_is_ampere()) {
+    (void)cc_major; (void)cc_minor; (void)sel;
+    return false;
+  }
+  if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || sel.verify) return false;
+  if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
+  if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
+  if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
+  return (cc_major * 10 + cc_minor) >= 86;
 }
 
 #if defined(VX_COMPILED_CUDA_ARCHS)

@@ -309,7 +309,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   return c;
 }
 
-gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
+gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel, const kern::CardKey& card) {
   gpu::PfConfig p;
   p.chunk = parse_strict_int(get(o, "chunk", "16384"), "--chunk");
   if (p.chunk < 1) fail("--chunk {}: expected >= 1", p.chunk);
@@ -320,7 +320,8 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
   const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
                           !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
-  p.hilo = !has(o, "single") && !opt_pf_hi;
+  const bool auto_pf_hi = gpu::pf_host::pf_hi_auto_default(card.cc_major, card.cc_minor, sel);
+  p.hilo = !has(o, "single") && !opt_pf_hi && !auto_pf_hi;
   p.timing = has(o, "timing");
   p.logit_rows = parse_strict_int(get(o, "logit-rows", "8"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
@@ -373,7 +374,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   gpu::Config c = engine_config(o, 256, 1);
-  gpu::PfConfig pc = pf_config(o, c.sel);
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
   reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor));
@@ -415,7 +416,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   }
   if (ps.empty()) fail("prefill: no prompt files specified");
   gpu::Config c = engine_config(o, longest, ps.size());
-  gpu::PfConfig pc = pf_config(o, c.sel);
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   if (!has(o, "bufs")) {
     double layer_max = 0.0;
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));

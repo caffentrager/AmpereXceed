@@ -5601,6 +5601,63 @@ int main(int argc, char** argv) {
       std::puts("PASS 42 Track A sm_86 prefill invariants (unified FITQ IMMA workspace savings, sm_80/sm_86 arch_traits isolation, Tier 0 invariance) verified");
     }
 
+    // PASS 43 (M4): sm_86+ Mode::Default pf_hi auto-promotion & strict Exact/Reproducible/sm_70/sm_80/--disable isolation
+    {
+      using namespace vx::kern;
+      const Registry& vreg = validation_registry();
+      CardKey v100{}; v100.cc_major = 7; v100.cc_minor = 0; v100.vram = 16ULL << 30;
+      CardKey a100{}; a100.cc_major = 8; a100.cc_minor = 0; a100.vram = 40ULL << 30;
+      CardKey rtx3090{}; rtx3090.cc_major = 8; rtx3090.cc_minor = 6; rtx3090.vram = 24ULL << 30;
+      CardKey rtx4090{}; rtx4090.cc_major = 8; rtx4090.cc_minor = 9; rtx4090.vram = 24ULL << 30;
+
+      Selection sel_def{}; sel_def.mode = Mode::Default;
+      Selection sel_ex{}; sel_ex.mode = Mode::Exact;
+      Selection sel_rep{}; sel_rep.mode = Mode::Reproducible;
+      Selection sel_bi{}; sel_bi.mode = Mode::Default; sel_bi.require_batch_invariance = true;
+      Selection sel_dis{}; sel_dis.mode = Mode::Default; sel_dis.disable = {"pf_hi"};
+
+      // sm_70 & sm_80 stay strictly opt-in (full-rate FP32-acc HMMA)
+      check(!vx::gpu::pf_host::pf_hi_auto_default(7, 0, sel_def) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_def),
+            "PASS 43.1: pf_hi_auto_default must stay false on sm_70 (V100) and sm_80 (A100/CMP)");
+      check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, v100, sel_def) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, a100, sel_def) == nullptr,
+            "PASS 43.1: pf_gemm_hi must remain OptIn on sm_70 and sm_80 without --opt-in pf_hi");
+
+      // Ampere arch pack promotes pf_hi on sm_86+ in Mode::Default only
+      if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
+        check(vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def) &&
+                  vx::gpu::pf_host::pf_hi_auto_default(8, 9, sel_def),
+              "PASS 43.2: Ampere pack must auto-enable pf_hi in Mode::Default on sm_86+ (RTX 30xx/40xx)");
+        check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, rtx3090, sel_def) != nullptr &&
+                  vreg.find("pf_gemm_hi", 8u /* Q8_0 */, 2048, rtx4090, sel_def) != nullptr,
+              "PASS 43.2: pf_gemm_hi must resolve as Lossy::DefaultOn in Mode::Default on sm_86+");
+      }
+
+      // Exact, Reproducible, require_batch_invariance, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0 must ALWAYS stay hilo
+      check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_ex) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_rep) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_bi) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_dis),
+            "PASS 43.3: Exact/Reproducible/batch-invariant/--disable pf_hi must strictly block pf_hi auto-promotion");
+      check(vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_ex) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_rep) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_bi) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_dis) == nullptr,
+            "PASS 43.3: registry must reject pf_gemm_hi under Exact/Reproducible/batch-invariant/--disable pf_hi on sm_86");
+      {
+        ScopedEnv g_hilo("VX_PF_HILO", "1");
+        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
+              "PASS 43.4: VX_PF_HILO=1 must override sm_86+ pf_hi auto-promotion");
+      }
+      {
+        ScopedEnv g_hi0("VX_PF_HI", "0");
+        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
+              "PASS 43.4: VX_PF_HI=0 must override sm_86+ pf_hi auto-promotion");
+      }
+      std::puts("PASS 43 sm_86+ pf_hi Mode::Default auto-promotion and Exact/Reproducible/sm_70/sm_80/--disable isolation verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

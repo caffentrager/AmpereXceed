@@ -500,15 +500,16 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.explicit_pf_1buf = false;
     } else {
       gpu::PfConfig p2{};
-      p2.hilo = (sel.mode == kern::Mode::Exact || !sel.has_opt_in("pf_hi"));
+      const int eff_cc_maj = opts.cc_major > 0 ? opts.cc_major : 8;
+      const int eff_cc_min = opts.cc_major > 0 ? opts.cc_minor : 0;
+      const bool auto_pf_hi = gpu::pf_host::pf_hi_auto_default(eff_cc_maj, eff_cc_min, sel);
+      p2.hilo = (sel.mode == kern::Mode::Exact || (!sel.has_opt_in("pf_hi") && !auto_pf_hi));
       if (const char* env_chunk = std::getenv("VX_PF_CHUNK"); env_chunk && std::atoi(env_chunk) > 0) {
         p2.chunk = std::atoi(env_chunk);
       }
       p2.bufs = 2;
       gpu::PfConfig p1 = p2;
       p1.bufs = 1;
-      const int eff_cc_maj = opts.cc_major > 0 ? opts.cc_major : 8;
-      const int eff_cc_min = opts.cc_major > 0 ? opts.cc_minor : 0;
       vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p2, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
       vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p1, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
       double layer_max = 0.0;

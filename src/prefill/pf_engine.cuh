@@ -26,6 +26,7 @@
 #include "kern/pf_ops.cuh"
 #include "offload/moe_stage.h"
 #include "prefill/host_plan.h"
+#include "arch/arch_hooks.h"
 #include "prefill/prefill.h"
 #include "prefill/tpep_pf_ops.h"
 #include "spec/dflash2_bridge.h"
@@ -67,6 +68,7 @@ static bool pf_lastdead_env() {
 }
 void register_prefill(Registry& reg) {
   kern::register_s4_prefill_entries(reg, kPfRmax, pf_far_default_on(), pf_hi_default_on());
+  vx::arch::register_arch_pack_entries(reg);
 }
 
 struct PrepBuf {
@@ -737,7 +739,11 @@ struct Prefiller::Impl {
                                  e->grade(2048) == Precision::Exact ? "exact" : e->grade(2048) == Precision::Lossy ? "lossy" : "unverified");
     }
     if (!missing.empty()) fail("prefill: no registry entry allowed in this mode for{} (Unverified entries run only with --verify)", missing);
-    if (!use_hilo && I.cfg.sel.mode != Mode::Exact) I.record_lossy("pf-hi (opt-in)");
+    if (!use_hilo && I.cfg.sel.mode != Mode::Exact) {
+      const bool auto_sm86 = pf_host::pf_hi_auto_default(I.cfg.card.cc_major, I.cfg.card.cc_minor, I.cfg.sel) &&
+                             !I.cfg.sel.has_opt_in("pf_hi");
+      I.record_lossy(auto_sm86 ? "pf-hi (default sm_86+)" : "pf-hi (opt-in)");
+    }
     if (I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
         I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr) {
       I.record_lossy("pf-far (opt-in)");
@@ -5084,18 +5090,19 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
       std::find(dis.begin(), dis.end(), "all") == dis.end() &&
       std::find(dis.begin(), dis.end(), "*") == dis.end();
+  const bool pf_hi_auto = pf_host::pf_hi_auto_default(e.cfg.card.cc_major, e.cfg.card.cc_minor, e.cfg.sel);
   const char* env_hilo = std::getenv("VX_PF_HILO");
   const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
                           (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
                           pf_hi_default_on();
-  if (env_req_hi && !pf_hi_opted) {
+  if (env_req_hi && !pf_hi_opted && !pf_hi_auto) {
     fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
   }
   if (env_hilo && *env_hilo)
     cfg.hilo = std::atoi(env_hilo) != 0;
   else if (env_hi && *env_hi)
     cfg.hilo = std::atoi(env_hi) == 0;
-  else if (pf_hi_opted)
+  else if (pf_hi_opted || pf_hi_auto)
     cfg.hilo = false;
   cfg.timing = times_level >= 2;
   double stage_layer_max = -1;
