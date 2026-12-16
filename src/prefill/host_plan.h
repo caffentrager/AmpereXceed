@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/cuda_arch_compat.h"
 #include "model/qwen4exp.h"
 #include "prefill/prefill.h"
 #include "quant/fitq.h"
@@ -54,49 +55,9 @@ inline constexpr const char* kPfCompiledCudaArchs = nullptr;
 // When csv == nullptr (host-only build without VX_CUDA), assumes sm_80+ support whenever CX_ARCH_PACK_AMPERE is active.
 inline bool pf_compiled_arch_supports_sm80(int cc_major, int cc_minor,
                                            const char* csv = kPfCompiledCudaArchs) {
-  const int cc = cc_major * 10 + cc_minor;
-  if (cc < 80) return false;
+  if (cc_major * 10 + cc_minor < 80) return false;
   if (csv == nullptr) return pf_arch_pack_is_ampere();
-  if (*csv == '\0') return false;
-  const char* p = csv;
-  while (*p) {
-    while (*p == ',' || *p == ';' || *p == ' ' || *p == '\t') ++p;
-    if (!*p) break;
-    const char* tok_start = p;
-    while (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t') ++p;
-    const std::string_view tok(tok_start, static_cast<size_t>(p - tok_start));
-    if (tok == "all" || tok == "all-major" || tok == "native") return true;
-    std::string_view s = tok;
-    bool prefix_real = false;
-    bool prefix_virtual = false;
-    if (s.starts_with("sm_")) {
-      prefix_real = true;
-      s.remove_prefix(3);
-    } else if (s.starts_with("compute_")) {
-      prefix_virtual = true;
-      s.remove_prefix(8);
-    }
-    int arch_num = 0;
-    size_t digits = 0;
-    while (digits < s.size() && s[digits] >= '0' && s[digits] <= '9') {
-      arch_num = arch_num * 10 + (s[digits] - '0');
-      ++digits;
-    }
-    if (digits == 0 || arch_num < 80) continue;
-    std::string_view tail = s.substr(digits);
-    if (!tail.empty() && (tail[0] == 'a' || tail[0] == 'f')) tail.remove_prefix(1);
-    bool is_real = true;
-    bool is_virtual = true;
-    if (prefix_real || tail == "-real") {
-      is_real = true;
-      is_virtual = false;
-    } else if (prefix_virtual || tail == "-virtual") {
-      is_real = false;
-      is_virtual = true;
-    }
-    if ((is_real && arch_num == cc) || (is_virtual && cc >= arch_num)) return true;
-  }
-  return false;
+  return core::cuda_arch_list_supports(cc_major, cc_minor, 80, csv, /*empty_means_supported=*/false);
 }
 
 // Single source of truth for Ampere+ prefill workspace & external-scratch policy shared by
