@@ -403,8 +403,8 @@
   void on_stream(cudaStream_t s, F&& f) {
     struct Back { cudaStream_t& st; cudaStream_t keep; ~Back() { st = keep; } } back{st, st};
     // floor-dense R2-6 prototype (VX_SIDE_TC2_CAP=k): TC2 launches on the side stream keep <= k resident blocks per SM
-    struct Cap { int keep; ~Cap() { dense::g_tc2_bps_cap = keep; } } cap{dense::g_tc2_bps_cap};
-    if (s == sh_st && cap_bucket <= 4) dense::g_tc2_bps_cap = side_tc2_cap();  // v2: T 8 loses (z NP 2 slows)
+    struct Cap { int keep; ~Cap() { dense::tc2_bps_cap_tls() = keep; } } cap{dense::tc2_bps_cap_tls()};
+    if (s == sh_st && cap_bucket <= 4) dense::tc2_bps_cap_tls() = side_tc2_cap();  // v2: T 8 loses (z NP 2 slows)
     st = s;
     f();
   }

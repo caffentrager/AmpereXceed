@@ -317,7 +317,7 @@ template <> struct Tc2Ok<T_Q6_K> { static constexpr bool value = true; };
 // ---------------------------------------------------------------------------------------------------------------
 // split scratch: per stream slot (launches on one stream are ordered; different streams get different slots).
 // Counters are zero at module load and reset by the last block of a tile.
-inline constexpr int kTc2Slots = 6, kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
+inline constexpr int kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
 #if defined(CX_ARCH_PACK_AMPERE)
 __device__ float g_tc2_ws[1][1];
 __device__ unsigned g_tc2_cnt[1][1];
@@ -329,7 +329,7 @@ __device__ unsigned g_tc2_cnt[kTc2Slots][kTc2MaxTiles];
 inline constexpr int kTc2Rows = 64, kTc2Threads = 256, kTc2Depth = 3;
 // Occupancy cap (> 0 = at most this many resident TC2 blocks per SM, set by the engine around its
 // side-stream launches, VX_SIDE_TC2_CAP); 0 = the occupancy (unchanged)
-inline thread_local int g_tc2_bps_cap = 0;
+int& tc2_bps_cap_tls();
 inline int tc2_sms() {
   if (const char* s = std::getenv("VX_SIM_SMS"); s && *s) return std::max(1, std::atoi(s));
   static std::mutex mu;
@@ -620,7 +620,7 @@ inline bool tc2_supported(int type, int ncols, int total_rows) {
 struct Tc2StreamSlot { int dev, slot; cudaStream_t stream; bool live; };
 struct Tc2StreamPool { std::mutex mu; std::vector<Tc2StreamSlot> slots; };
 inline Tc2StreamPool& tc2_stream_pool() { static Tc2StreamPool p; return p; }
-inline int tc2_slot(cudaStream_t st) {
+int tc2_slot(cudaStream_t st) {
   int dev = 0; VX_CK(cudaGetDevice(&dev));
   auto& p = tc2_stream_pool();
   std::lock_guard<std::mutex> g(p.mu);
@@ -634,7 +634,7 @@ inline int tc2_slot(cudaStream_t st) {
   p.slots.push_back({dev, n, st, true});
   return n;
 }
-inline void tc2_release_slot(int dev, cudaStream_t st) noexcept {
+void tc2_release_slot(int dev, cudaStream_t st) noexcept {
   auto& p = tc2_stream_pool();
   std::lock_guard<std::mutex> g(p.mu);
   for (auto& item : p.slots)
@@ -684,7 +684,7 @@ inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep
       ::vx::fail("tc2: split scratch too small ({} tiles, S {}, rows {})", ntiles, S, a.total_rows);
     const size_t smem = tc2_smem(a.ncols, D::QK, S, np);
     const int bps = np == 1 ? tc2_prepare<F, 1, EP, PROBE>(smem) : tc2_prepare<F, 2, EP, PROBE>(smem);
-    const int bps_run = g_tc2_bps_cap > 0 && g_tc2_bps_cap < bps ? g_tc2_bps_cap : bps;  // optional blocks-per-SM cap for R2-6
+    const int bps_run = tc2_bps_cap_tls() > 0 && tc2_bps_cap_tls() < bps ? tc2_bps_cap_tls() : bps;  // optional blocks-per-SM cap for R2-6
     const int per_s = std::min(ntiles, std::max(1, bps_run * tc2_sms() / S));  // resident blocks of each K slice
     const int grid = per_s * S;
     if (np == 1) tc2_kernel<F, 1, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);

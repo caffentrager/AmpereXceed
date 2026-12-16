@@ -4,6 +4,10 @@
 // The future engine callsite must additionally preserve its original registry/TC2 fallback and capture guards.
 #include "kern/dense_gemv.cuh"
 
+namespace vx::kern::dense {
+void launch_gemv2_q6k_ks4(const GemvArgs& a, const Shape& s, int R, cudaStream_t st);
+}  // namespace vx::kern::dense
+
 namespace vx::kern::dense::h7 {
 
 // false means no kernel was launched; the caller may then issue its original two calls.
@@ -31,11 +35,7 @@ inline bool launch_q6_kv_ks4(int kt, const GemvArgs& k, int vt, const GemvArgs& 
   a.seg[1] = v.seg[0];  // independent weight and output addresses, not adjacent-buffer assumptions
   a.total_rows = 1024;
   s.blocks *= 2;
-  switch (R) {
-    case 1: gemv2_launch_t<T_Q6_K, 1, EpStore>(a, s, st); break;
-    case 2: gemv2_launch_t<T_Q6_K, 2, EpStore>(a, s, st); break;
-    default: gemv2_launch_t<T_Q6_K, 4, EpStore>(a, s, st); break;
-  }
+  launch_gemv2_q6k_ks4(a, s, R, st);
   return true;
 }
 

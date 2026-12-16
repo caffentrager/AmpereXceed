@@ -580,7 +580,22 @@ if(VX_CUDA)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
   endif()
-  add_library(vxcuda STATIC src/probe/probe_cuda.cu src/gpu/engine.cu src/gpu/engine_kcheck.cu src/gpu/engine_pf_gemm.cu src/prefill/tpep_pf_ops.cu src/vision/vision_cuda.cu ${_CX_DFLASH2_SRC})
+  add_library(vxcuda STATIC
+    src/probe/probe_cuda.cu
+    src/gpu/engine.cu
+    src/gpu/engine_s1_gemv.cu
+    src/gpu/engine_dense_gemv_store.cu
+    src/gpu/engine_dense_gemv_inject.cu
+    src/gpu/engine_dense_gemv_combine.cu
+    src/gpu/engine_dense_gdn_input.cu
+    src/gpu/engine_dense_expert.cu
+    src/gpu/engine_dense_tc2.cu
+    src/gpu/engine_hc3_expert.cu
+    src/gpu/engine_kcheck.cu
+    src/gpu/engine_pf_gemm.cu
+    src/prefill/tpep_pf_ops.cu
+    src/vision/vision_cuda.cu
+    ${_CX_DFLASH2_SRC})
   string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
   target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)

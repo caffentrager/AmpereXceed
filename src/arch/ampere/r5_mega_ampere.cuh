@@ -41,6 +41,7 @@
 #include "kern/ops.cuh"
 #include "kern/kv_q8.cuh"
 #include "kern/fitq_kernels.cuh"
+#include "kern/fitq_cg16.cuh"
 
 namespace vx::arch::ampere::r5 {
 

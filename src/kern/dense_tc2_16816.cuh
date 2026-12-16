@@ -48,7 +48,7 @@ inline constexpr int kWarps = 4;
 inline constexpr int kThreads = 128;
 inline constexpr int kXStride = 264;  // halves per staged 256-col row (132 u32 words == 4 mod 32 -> 0 bank conflicts)
 
-inline bool enabled() {
+bool enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_16816");
     return !(e && e[0] == '0');
@@ -56,7 +56,7 @@ inline bool enabled() {
   return on;
 }
 
-inline bool r16_enabled() {
+bool r16_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_16816_R16");
     return !(e && e[0] == '0');
@@ -67,7 +67,7 @@ inline bool r16_enabled() {
 // VX_TC2_1LIMB: 1-limb FP16 activation packing for R=5..16 (packs 8 tokens into 1 m16n8k16 pass -> NP=1 for R=8,
 // NP=2 for R=16: 2x fewer MMAs, 2x smaller xsm, higher occupancy; R<=4 stays exact 2-limb since 4x2=8 fills N=8 for free).
 // Default ON on Ampere (CX_ARCH_PACK_AMPERE) in Default non-invariant mode (gated by gemv2_sm61_dp4a_flag() != 0).
-inline bool hi_only_enabled() {
+bool hi_only_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_1LIMB");
     if (e && *e) return std::atoi(e) != 0;
@@ -1932,7 +1932,7 @@ inline constexpr bool is_r16_fmt(int type) {
   }
 }
 
-inline bool compiled_sm75() {
+bool compiled_sm75() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     (void)cudaGetLastError();
@@ -1958,7 +1958,7 @@ inline constexpr int effective_qk(int type, int ncols) {
   return 256;
 }
 
-inline bool supported(int type, const GemvArgs& a, int R = 4) {
+bool supported(int type, const GemvArgs& a, int R) {
   if (!enabled() || R < 2 || R > 16 || device_cc() < 75 || !compiled_sm75()) return false;
   if (R > 8) {
     if (!r16_enabled() || device_cc() < 80 || !is_r16_fmt(type)) return false;
@@ -2024,8 +2024,8 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
         const size_t smem = q8_imma_smem_bytes<F>();
         const int bps = (r_cap == 4) ? prepare_q8_imma<F, 4, EP>(smem)
                         : ((r_cap == 8) ? prepare_q8_imma<F, 8, EP>(smem) : prepare_q8_imma<F, 16, EP>(smem));
-        const int bps_run = ::vx::kern::dense::g_tc2_bps_cap > 0 && ::vx::kern::dense::g_tc2_bps_cap < bps
-                                ? ::vx::kern::dense::g_tc2_bps_cap
+        const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
+                                ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
 #if defined(CX_ARCH_PACK_AMPERE)
@@ -2052,8 +2052,8 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
           ::vx::fail("tc2_16816: split scratch too small ({} tiles, S {}, rows {}, cap {})", ntiles, S, a.total_rows, row_cap);
         const size_t smem = smem_bytes<F>(np);
         const int bps = (np == 1) ? prepare_f<F, 1, EP, true>(smem) : prepare_f<F, 2, EP, true>(smem);
-        const int bps_run = ::vx::kern::dense::g_tc2_bps_cap > 0 && ::vx::kern::dense::g_tc2_bps_cap < bps
-                                ? ::vx::kern::dense::g_tc2_bps_cap
+        const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
+                                ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
 #if defined(CX_ARCH_PACK_AMPERE)
@@ -2081,8 +2081,8 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
     if (np == 1) bps = prepare_f<F, 1, EP>(smem);
     else if (np == 2) bps = prepare_f<F, 2, EP>(smem);
     else if constexpr (Ok16816R16<F>::value) bps = prepare_f<F, 4, EP>(smem);
-    const int bps_run = ::vx::kern::dense::g_tc2_bps_cap > 0 && ::vx::kern::dense::g_tc2_bps_cap < bps
-                            ? ::vx::kern::dense::g_tc2_bps_cap
+    const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
+                            ? ::vx::kern::dense::tc2_bps_cap_tls()
                             : bps;
     const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
 #if defined(CX_ARCH_PACK_AMPERE)
@@ -2101,7 +2101,7 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
 }
 
 template <class EP>
-inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
+inline void prepare_ep_tpl(int type, const GemvArgs& a, int R, cudaStream_t st) {
   if (!supported(type, a, R)) return;
   const bool use_hi = hi_only_enabled() && (R > 4);
   const int np = (R > 8) ? 4 : (R > 4 ? 2 : 1);
@@ -2170,7 +2170,7 @@ inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
 }
 
 template <class EP>
-inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st, int s_override,
+inline void launch_ep_s_tpl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st, int s_override,
                         int fp4_mode_override = -1) {
   if (type == T_Q8_0 && effective_qk(type, a.ncols) == 128) {
     launch_f<kFmtQ8_0_128, EP>(a, T, st, ep, s_override, fp4_mode_override);
@@ -2199,19 +2199,19 @@ inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaSt
 }
 
 template <class EP>
-inline void launch_ep(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
-  launch_ep_s(type, a, T, ep, st, 0);
+inline void launch_ep_tpl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
+  launch_ep_s_tpl(type, a, T, ep, st, 0);
 }
 
 template <class EP>
-inline bool try_launch_r16(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
+inline bool try_launch_r16_tpl(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
   if (R < 9 || R > 16 || !supported(type, a, R)) return false;
-  launch_ep(type, a, R, ep, st);
+  launch_ep_tpl(type, a, R, ep, st);
   return true;
 }
 
 inline void launch(int type, const GemvArgs& a, int T, cudaStream_t st) {
-  launch_ep(type, a, T, EpStore{}, st);
+  launch_ep_tpl(type, a, T, EpStore{}, st);
 }
 
 }  // namespace vx::kern::dense::tc2_16816

@@ -376,7 +376,7 @@ inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep
     const int np = T > 4 ? 2 : 1;
     const size_t smem = tc2_smem<F>(a.ncols, S, np);
     const int bps = np == 1 ? tc2_prepare<F, 1, EP, PROBE>(smem) : tc2_prepare<F, 2, EP, PROBE>(smem);
-    const int bps_run = g_tc2_bps_cap > 0 && g_tc2_bps_cap < bps ? g_tc2_bps_cap : bps;  // optional side-stream occupancy cap
+    const int bps_run = tc2_bps_cap_tls() > 0 && tc2_bps_cap_tls() < bps ? tc2_bps_cap_tls() : bps;  // optional side-stream occupancy cap
     const int per_s = std::min(ntiles, std::max(1, bps_run * tc2_sms() / S));  // resident blocks of each K slice
     const int grid = per_s * S;
     if (np == 1) tc2v3::tc2_kernel<F, 1, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);
