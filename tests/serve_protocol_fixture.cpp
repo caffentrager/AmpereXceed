@@ -822,6 +822,134 @@ void test_parse_util_and_env_registry() {
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
 }
 
+void test_grammar_fast_helpers_exact_parity() {
+  // Build a compact vocabulary covering ASCII, multi-byte UTF-8 (Korean), empty token, specials, and EOS.
+  std::vector<std::string> vocab = {
+      "<|im_end|>",       // 0: EOS (special)
+      "<|trigger|>",      // 1: trigger (special)
+      "",                 // 2: empty bytes
+      "{",                // 3
+      "}",                // 4
+      "\"name\"",         // 5
+      ":",                // 6
+      "\"",               // 7
+      "a",                // 8
+      "b",                // 9
+      ",",                // 10
+      "\"n\"",            // 11
+      "1",                // 12
+      "23",               // 13
+      " ",                // 14
+      "\xED",             // 15: UTF-8 lead byte of '한' (ED 95 9C)
+      "\x95",             // 16: UTF-8 mid continuation byte
+      "\x9C",             // 17: UTF-8 final continuation byte
+      "\xED\x95\x9C",     // 18: complete '한'
+      "\xEA\xB0",         // 19: partial '가' (EA B0 80)
+      "\x80",             // 20: final byte of '가'
+      "<|lit|>",          // 21: special token referenced literally
+      "x",                // 22
+  };
+  const int32_t V = static_cast<int32_t>(vocab.size());
+  auto trie = vx::serve::build_vocab_trie(vocab, {0, 1, 21});
+
+  auto verify_state_exact = [&](const vx::spec::Grammar& g, uint64_t st, const char* label) {
+    // 1. Cold is_allowed() BEFORE allowed() populates the full mask cache
+    std::vector<uint8_t> cold(static_cast<size_t>(V), 0);
+    for (int32_t t = 0; t < V; ++t) cold[static_cast<size_t>(t)] = g.is_allowed(st, t) ? 1u : 0u;
+    check(!g.is_allowed(st, -1) && !g.is_allowed(st, V), "is_allowed rejects out-of-range tokens");
+
+    // 2. Compare against full allowed() bit-for-bit
+    std::vector<uint8_t> ref;
+    g.allowed(st, ref);
+    check(static_cast<int32_t>(ref.size()) == V, label);
+    int32_t ref_unique = -1, ref_cnt = 0;
+    for (int32_t t = 0; t < V; ++t) {
+      check(cold[static_cast<size_t>(t)] == ref[static_cast<size_t>(t)], label);
+      if (ref[static_cast<size_t>(t)]) {
+        ref_unique = t;
+        ++ref_cnt;
+      }
+    }
+
+    // 3. Warm is_allowed() after mask cache population
+    for (int32_t t = 0; t < V; ++t) {
+      check((g.is_allowed(st, t) ? 1u : 0u) == ref[static_cast<size_t>(t)], label);
+    }
+
+    // 4. Packed u32 bitmask copy parity (including tail-bit masking when V is not a multiple of 32)
+    std::vector<uint32_t> u32(static_cast<size_t>((V + 31) / 32), 0xAAAAAAAAu);
+    check(g.copy_allowed_u32(st, u32.data(), V), label);
+    for (int32_t t = 0; t < V; ++t) {
+      const uint8_t bit = static_cast<uint8_t>((u32[static_cast<size_t>(t >> 5)] >> (t & 31)) & 1u);
+      check(bit == ref[static_cast<size_t>(t)], label);
+    }
+    if ((V & 31) != 0) {
+      const uint32_t tail_mask = ~((1u << (V & 31)) - 1u);
+      check((u32.back() & tail_mask) == 0u, "copy_allowed_u32 clears padding tail bits");
+    }
+
+    // 5. Unique-token fast check parity
+    const int32_t got_unique = g.unique_allowed_token(st);
+    check(got_unique == (ref_cnt == 1 ? ref_unique : -1), label);
+  };
+
+  // A. Strict JSON schema grammar walking ASCII + split UTF-8 Hangul + forced tokens + EOS
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = vx::serve::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"name":{"type":"string"},"n":{"type":"integer"}},"required":["name","n"],"additionalProperties":false})");
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    // Sequence: { "name" : " [ED] [95] [9C] a " , "n" : 1 23 }
+    const std::vector<int32_t> seq = {3, 5, 6, 7, 15, 16, 17, 8, 7, 10, 11, 6, 12, 13, 4};
+    for (int32_t tid : seq) {
+      verify_state_exact(*g, st, "json schema state parity");
+      check(g->is_allowed(st, tid), "sequence token allowed");
+      st = g->advance(st, tid);
+    }
+    verify_state_exact(*g, st, "json schema terminal state parity");
+    check(g->is_allowed(st, 0), "EOS allowed at JSON end");
+    check(g->unique_allowed_token(st) == 0, "unique EOS at JSON end");
+  }
+
+  // B. Lazy grammar (kWaiting before trigger, then strict literal special + forced token)
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = "root ::= \"<|lit|>\" \"x\"";
+    gs.root = "root";
+    gs.trigger = 1;
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    verify_state_exact(*g, st, "lazy waiting state parity");
+    st = g->advance(st, 1);
+    verify_state_exact(*g, st, "lazy post-trigger literal special parity");
+    check(g->unique_allowed_token(st) == 21, "unique special literal token");
+    st = g->advance(st, 21);
+    verify_state_exact(*g, st, "lazy post-special parity");
+    check(g->unique_allowed_token(st) == 22, "unique 'x' token");
+    st = g->advance(st, 22);
+    verify_state_exact(*g, st, "lazy terminal state parity");
+  }
+
+  // C. Token-element grammar (<[id]> and !<[id]>)
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = "root ::= <[8]> !<[9]>";
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    verify_state_exact(*g, st, "token-elem <[8]> parity");
+    check(g->unique_allowed_token(st) == 8, "unique <[8]> token");
+    st = g->advance(st, 8);
+    verify_state_exact(*g, st, "token-elem !<[9]> parity");
+    check(!g->is_allowed(st, 9) && !g->is_allowed(st, 2) && g->is_allowed(st, 8), "!<[9]> excludes 9 and empty");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -830,6 +958,7 @@ int main() {
   test_http_endpoints_and_metadata();
   test_dmtp_policy_host();
   test_parse_util_and_env_registry();
+  test_grammar_fast_helpers_exact_parity();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

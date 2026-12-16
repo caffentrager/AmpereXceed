@@ -3403,21 +3403,39 @@ struct SpecEngine::Impl {
     p.seed = seed;
     return p;
   }
+  struct DsMaskCacheEntry {
+    const Grammar* gram = nullptr;
+    uint64_t state = 0;
+    int32_t mask_idx = -1;
+  };
   // One row's sampler inputs from a node's state (rule 4, as apply_mask_and_penalties): the grammar bitmask (appended
   // to hm) and the (token, count) list of the penalty window (into the row's kDsPen entries of hpt / hpc).
   void ds_row_in(const SamplerConfig& c, const SamplerState& s, int j, std::vector<uint32_t>& hm, std::vector<int32_t>& hpt, std::vector<int32_t>& hpc,
-                 ds::BuildJob& job) {
+                 ds::BuildJob& job, std::vector<DsMaskCacheEntry>* mask_dedup = nullptr) {
     job.mask = -1;
     if (c.grammar) {
-      std::vector<uint8_t> ok;
-      c.grammar->allowed(s.grammar_state, ok);
-      if (ok.size() < static_cast<size_t>(D.vocab))
-        fail("spec: grammar allowed mask size {} < vocab {}", ok.size(), D.vocab);
-      job.mask = static_cast<int32_t>(hm.size() / static_cast<size_t>(ds_words));
-      hm.resize(hm.size() + static_cast<size_t>(ds_words), 0u);
-      uint32_t* m = hm.data() + static_cast<size_t>(job.mask) * ds_words;
-      for (int32_t t = 0; t < D.vocab; ++t)
-        if (ok[static_cast<size_t>(t)]) m[t >> 5] |= 1u << (t & 31);
+      if (mask_dedup) {
+        for (const auto& ent : *mask_dedup) {
+          if (ent.gram == c.grammar.get() && ent.state == s.grammar_state) {
+            job.mask = ent.mask_idx;
+            break;
+          }
+        }
+      }
+      if (job.mask < 0) {
+        job.mask = static_cast<int32_t>(hm.size() / static_cast<size_t>(ds_words));
+        hm.resize(hm.size() + static_cast<size_t>(ds_words), 0u);
+        uint32_t* m = hm.data() + static_cast<size_t>(job.mask) * ds_words;
+        if (!c.grammar->copy_allowed_u32(s.grammar_state, m, D.vocab)) {
+          std::vector<uint8_t> ok;
+          c.grammar->allowed(s.grammar_state, ok);
+          if (ok.size() < static_cast<size_t>(D.vocab))
+            fail("spec: grammar allowed mask size {} < vocab {}", ok.size(), D.vocab);
+          for (int32_t t = 0; t < D.vocab; ++t)
+            if (ok[static_cast<size_t>(t)]) m[t >> 5] |= 1u << (t & 31);
+        }
+        if (mask_dedup) mask_dedup->push_back({c.grammar.get(), s.grammar_state, job.mask});
+      }
     }
     job.pen_off = j * kDsPen;
     job.pen_n = 0;

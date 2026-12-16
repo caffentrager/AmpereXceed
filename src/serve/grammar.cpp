@@ -16,6 +16,7 @@
 #include "serve/grammar.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -301,6 +302,142 @@ class GbnfGrammar final : public spec::Grammar {
       ++stats_.mask_cached;
     }
     expand(it->second, n, allowed);
+  }
+
+  bool is_allowed(uint64_t state, int32_t token) const override {
+    if (token < 0 || token >= v_->n_vocab) return false;
+    if (lazy_ && state == kWaiting) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    // O(1) lookup when the full bitmask for `state` is already cached.
+    if (const auto it = masks_.find(s); it != masks_.end()) {
+      const size_t u = static_cast<size_t>(token);
+      return ((it->second[u >> 6] >> (u & 63)) & 1ull) != 0;
+    }
+    const State S = states_[s];
+    const uint32_t peer = S.boundary_peer;
+    // End tokens follow compute_mask's final override: allowed iff `s` or `peer` can end.
+    if (is_end_[static_cast<size_t>(token)]) {
+      return S.can_end || (peer != kDead && states_[peer].can_end);
+    }
+    const std::string_view bytes = v_->bytes(token);
+    if (bytes.empty()) return false;
+    const bool is_spec = v_->is_special[static_cast<size_t>(token)] != 0;
+    auto check_single = [&](uint32_t st_id) -> bool {
+      const State cur = states_[st_id];
+      if (is_spec) {
+        if (cur.premain == 0 && literal_advance(st_id, bytes)) return true;
+      } else {
+        uint32_t r = st_id;
+        for (const char ch : bytes) {
+          r = step(r, static_cast<uint8_t>(ch));
+          if (r == kDead) break;
+        }
+        if (r != kDead) return true;
+      }
+      if (cur.token_stacks && cur.premain == 0) {
+        for (const auto& x : stacks_of(st_id)) {
+          if (x.empty() || !is_token_elem(x.back()) || !gbnf::match_token(x.back(), token)) continue;
+          gbnf::stack next(x.begin(), x.end() - 1);
+          if (!gbnf::is_end_of_sequence(x.back() + 1)) next.push_back(x.back() + 1);
+          gbnf::stack_set probe;
+          gbnf::advance_stack(*g_, next, probe);
+          if (!probe.out.empty()) return true;
+        }
+      }
+      return false;
+    };
+    try {
+      if (check_single(s)) return true;
+      if (peer != kDead && check_single(peer)) return true;
+      return false;
+    } catch (const RequestError&) {
+      throw;
+    } catch (const std::exception& ex) {
+      fail_request(-1, "grammar: {}", ex.what());
+    }
+  }
+
+  bool copy_allowed_u32(uint64_t state, uint32_t* out, int32_t n_vocab) const override {
+    if (!out || n_vocab <= 0 || n_vocab != v_->n_vocab) return false;
+    const size_t n_u32 = (static_cast<size_t>(n_vocab) + 31) / 32;
+    if (lazy_ && state == kWaiting) {
+      std::memset(out, 0xFF, n_u32 * sizeof(uint32_t));
+      const int rem = n_vocab & 31;
+      if (rem != 0) out[n_u32 - 1] = (1u << rem) - 1u;
+      return true;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    const auto& bits = it->second;
+    for (size_t w = 0; w < bits.size(); ++w) {
+      const uint64_t x = bits[w];
+      const size_t o = w * 2;
+      if (o < n_u32) out[o] = static_cast<uint32_t>(x);
+      if (o + 1 < n_u32) out[o + 1] = static_cast<uint32_t>(x >> 32);
+    }
+    const int rem = n_vocab & 31;
+    if (rem != 0) out[n_u32 - 1] &= (1u << rem) - 1u;
+    return true;
+  }
+
+  int32_t unique_allowed_token(uint64_t state) const override {
+    const int32_t n = v_->n_vocab;
+    if (n <= 0) return -1;
+    if (lazy_ && state == kWaiting) return n == 1 ? 0 : -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    const auto& bits = it->second;
+    int32_t single = -1;
+    for (size_t w = 0; w < bits.size(); ++w) {
+      uint64_t x = bits[w];
+      if (x == 0) continue;
+      if (single >= 0 || (x & (x - 1)) != 0) return -1;
+      const int32_t tid = static_cast<int32_t>(w * 64 + static_cast<size_t>(std::countr_zero(x)));
+      if (tid >= n) return -1;
+      single = tid;
+    }
+    return single;
   }
 
   uint64_t advance(uint64_t state, int32_t token) const override {

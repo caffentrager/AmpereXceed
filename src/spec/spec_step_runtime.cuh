@@ -1572,7 +1572,6 @@
           }
           if (all_ok) {
             draft_ms_sum += dms;
-            std::vector<uint8_t> gram_ok;
             for (size_t k = 0; k < dreqs.size(); ++k) {
               const size_t i = dmap[k];
               auto& sq = rq(rs[i]);
@@ -1592,13 +1591,11 @@
                 double running_pq = 1.0;
                 for (int c = 0; c < m_pos; ++c) {
                   if (c >= 7 && running_pq < 0.01) break;
-                  gram.allowed(gs, gram_ok);
-                  if (static_cast<int>(gram_ok.size()) != D.vocab) break;
                   int32_t pick = -1;
                   float pick_q = 0.99f;
                   if (c < static_cast<int>(chain.size())) {
                     const int32_t cand = chain[static_cast<size_t>(c)];
-                    if (cand >= 0 && cand < D.vocab && gram_ok[static_cast<size_t>(cand)] != 0) {
+                    if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
                       pick = cand;
                       pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
                                    ? qvals[static_cast<size_t>(c)]
@@ -1609,7 +1606,7 @@
                     const size_t base = static_cast<size_t>(c) * 16;
                     for (size_t j = 0; j < 16; ++j) {
                       const int32_t cand = topi[base + j];
-                      if (cand >= 0 && cand < D.vocab && gram_ok[static_cast<size_t>(cand)] != 0) {
+                      if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
                         pick = cand;
                         pick_q = 0.75f;
                         break;
@@ -1618,15 +1615,8 @@
                   }
                   if (pick < 0) {
                     // Check if grammar uniquely forces a single valid token (common in JSON keys/delimiters).
-                    int32_t single = -1;
-                    int cnt = 0;
-                    for (int32_t tid = 0; tid < D.vocab; ++tid) {
-                      if (gram_ok[static_cast<size_t>(tid)] != 0) {
-                        single = tid;
-                        if (++cnt > 1) break;
-                      }
-                    }
-                    if (cnt == 1 && single >= 0) {
+                    const int32_t single = gram.unique_allowed_token(gs);
+                    if (single >= 0 && single < D.vocab) {
                       pick = single;
                       pick_q = 0.99f;
                     }
@@ -2379,7 +2369,6 @@
               const int m_pos = static_cast<int>(std::min<size_t>(
                   static_cast<size_t>(std::max(0, cap_dmtp - 1)),
                   std::max(ext_toks.size(), dmtp_topi.size() / 16)));
-              std::vector<uint8_t> gram_ok;
               std::vector<int32_t> gchain;
               std::vector<float> gq;
               gchain.reserve(static_cast<size_t>(m_pos));
@@ -2387,13 +2376,11 @@
               double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
               for (int c = 0; c < m_pos; ++c) {
                 if (c >= 6 && running_pq < 0.01) break;
-                gram.allowed(gs, gram_ok);
-                if (static_cast<int>(gram_ok.size()) != D.vocab) break;
                 int32_t pick = -1;
                 float pick_q = 0.99f;
                 if (c < static_cast<int>(ext_toks.size())) {
                   const int32_t cand = ext_toks[static_cast<size_t>(c)];
-                  if (cand >= 0 && cand < D.vocab && gram_ok[static_cast<size_t>(cand)] != 0) {
+                  if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
                     pick = cand;
                     pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
                                  ? ext_q[static_cast<size_t>(c)]
@@ -2404,7 +2391,7 @@
                   const size_t base = static_cast<size_t>(c) * 16;
                   for (size_t j = 0; j < 16; ++j) {
                     const int32_t cand = dmtp_topi[base + j];
-                    if (cand >= 0 && cand < D.vocab && gram_ok[static_cast<size_t>(cand)] != 0) {
+                    if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
                       pick = cand;
                       pick_q = 0.75f;
                       break;
@@ -2412,15 +2399,8 @@
                   }
                 }
                 if (pick < 0) {
-                  int32_t single = -1;
-                  int cnt = 0;
-                  for (int32_t tid = 0; tid < D.vocab; ++tid) {
-                    if (gram_ok[static_cast<size_t>(tid)] != 0) {
-                      single = tid;
-                      if (++cnt > 1) break;
-                    }
-                  }
-                  if (cnt == 1 && single >= 0) {
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single >= 0 && single < D.vocab) {
                     pick = single;
                     pick_q = 0.99f;
                   }
@@ -3468,9 +3448,98 @@
     }
     if (dev.empty()) return;
     if (l3_pairs() && l3_walk(items, dev, vo)) return;  // greedy relax without the full device-sampler build
+    // Bit-exact lazy greedy grammar walk: when every dev item is unpenalized greedy + grammar-only with a
+    // deterministic tree and every accepted + bonus node's unconstrained GPU argmax `h_out[row]` is already
+    // allowed by the grammar, no full-vocab mask, H2D transfer, deferred logit materialization, or ds_build is needed.
+    {
+      bool all_gg_elig = true;
+      for (size_t it : dev) {
+        const VerifyItem& vi = items[it];
+        if (!vi.cfg || !vi.st || !vi.tree) {
+          all_gg_elig = false;
+          break;
+        }
+        const SamplerConfig& c = *vi.cfg;
+        const bool has_pen = c.penalty_last_n != 0 &&
+                             (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
+        if (!c.greedy() || c.relaxed() || !c.grammar || has_pen || c.dry_multiplier > 0.f || !c.logit_bias.empty() ||
+            static_cast<int>(vi.tree->nodes.size()) > ds_ncap) {
+          all_gg_elig = false;
+          break;
+        }
+        for (const auto& nv : vi.tree->nodes) {
+          if (nv.kind != ProposalMode::Deterministic) {
+            all_gg_elig = false;
+            break;
+          }
+        }
+        if (!all_gg_elig) break;
+      }
+      if (all_gg_elig) {
+        std::vector<WalkResult> fast_walks(dev.size());
+        bool all_fast_ok = true;
+        for (size_t di = 0; di < dev.size() && all_fast_ok; ++di) {
+          const size_t it = dev[di];
+          const VerifyItem& vi = items[it];
+          const DraftTree& t = *vi.tree;
+          const Grammar& gram = *vi.cfg->grammar;
+          with_req_slot(vi.req, [&] {
+            if (t.nodes.empty()) {
+              all_fast_ok = false;
+              return;
+            }
+            uint64_t gs = gram.advance(vi.st->grammar_state, t.nodes[0].token);
+            WalkResult wr{};
+            int32_t v = 0;
+            for (;;) {
+              const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
+                                  ? last_row_of[it][static_cast<size_t>(v)]
+                                  : -1;
+              if (row < 0 || h_pruned[row]) {
+                all_fast_ok = false;
+                return;
+              }
+              const int32_t am = vo.nodes[it][static_cast<size_t>(v)].argmax;
+              if (am < 0 || am >= D.vocab || !gram.is_allowed(gs, am)) {
+                all_fast_ok = false;
+                return;
+              }
+              int32_t acc = -1;
+              for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+                if (ch < 0 || static_cast<size_t>(ch) >= t.nodes.size()) continue;
+                const int ch_row = last_row_of[it][static_cast<size_t>(ch)];
+                if (!t.nodes[static_cast<size_t>(ch)].pruned && ch_row >= 0 && !h_pruned[ch_row] &&
+                    t.nodes[static_cast<size_t>(ch)].token == am) {
+                  acc = ch;
+                  break;
+                }
+              }
+              if (acc >= 0) {
+                wr.path.push_back(acc);
+                gs = gram.advance(gs, am);
+                v = acc;
+              } else {
+                wr.bonus = am;
+                wr.done = true;
+                wr.flags = 0;
+                break;
+              }
+            }
+            fast_walks[di] = std::move(wr);
+          });
+        }
+        if (all_fast_ok) {
+          for (size_t di = 0; di < dev.size(); ++di) {
+            vo.walk[dev[di]] = std::move(fast_walks[di]);
+          }
+          return;
+        }
+      }
+    }
     std::vector<ds::Params> params;
     std::vector<ds::BuildJob> jobs;
     std::vector<uint32_t> hm;
+    std::vector<DsMaskCacheEntry> hm_dedup;
     std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
@@ -3521,7 +3590,7 @@
           nodes.push_back(w);
           if (!w.pruned) {
             ds::BuildJob b{};
-            ds_row_in(c, sts[v], row, hm, hpt, hpc, b);
+            ds_row_in(c, sts[v], row, hm, hpt, hpc, b, &hm_dedup);
             b.row = row;
             b.param = static_cast<int32_t>(di);
             b.drafter = 0;
