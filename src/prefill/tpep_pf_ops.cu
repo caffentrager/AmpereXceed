@@ -12,8 +12,9 @@
 #include "prefill/tpep_cublas.cuh"
 #if defined(CX_ARCH_PACK_AMPERE)
 #include "arch/ampere/arch_pf_ops_hook.cuh"
+#include "arch/ampere/pf_attn_gdn_sm86.h"
 #include "arch/ampere/pf_fitq_imma_ampere.cuh"
-#include "arch/ampere/pf_q8_imma_ampere.cuh"
+#include "arch/ampere/pf_imma_sm86.h"
 #endif
 
 #include <algorithm>
@@ -36,18 +37,29 @@ static std::atomic<const int32_t*> g_tpep_t64_ntiles_by_dev[64]{};
 static std::atomic<bool> g_tpep_active_by_dev[64]{};
 static std::atomic<int> g_tpep_shared_dev_count[64]{};
 static std::atomic<int> g_tpep_dev_cc_major[64]{};
+static std::atomic<int> g_tpep_dev_cc_full[64]{};
+
+static int pf_tpep_dev_cc(int dev) {
+  if (dev < 0 || dev >= 64) return 0;
+  const int cached = g_tpep_dev_cc_full[dev].load(std::memory_order_relaxed);
+  if (cached > 0) return cached;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  const int cc = maj * 10 + minr;
+  g_tpep_dev_cc_major[dev].store(maj, std::memory_order_relaxed);
+  g_tpep_dev_cc_full[dev].store(cc, std::memory_order_relaxed);
+  return cc;
+}
 
 static int pf_tpep_dev_cc_major(int dev) {
   if (dev < 0 || dev >= 64) return 0;
   const int cached = g_tpep_dev_cc_major[dev].load(std::memory_order_relaxed);
   if (cached > 0) return cached;
-  int attr = 0;
-  if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return 0;
-  }
-  g_tpep_dev_cc_major[dev].store(attr, std::memory_order_relaxed);
-  return attr;
+  return pf_tpep_dev_cc(dev) / 10;
 }
 struct TpSplitScratch {
   std::mutex mu;
@@ -59,6 +71,24 @@ static TpSplitScratch g_tpep_split_dev[64]{};
 static TpCublasApi g_cublas_api{};
 static std::mutex g_cublas_api_mu;
 static TpCublasDev g_cublas_dev[64]{};
+
+static bool pf_tpep_cublas_api_ok() {
+  static const bool ok = [] {
+    std::lock_guard alk(g_cublas_api_mu);
+    return g_cublas_api.load();
+  }();
+  return ok;
+}
+
+static bool pf_tpep_imma_dense_active(int dev) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (dev < 0 || dev >= 64 || pf_tpep_device_shared(dev)) return false;
+  return vx::arch::ampere_pf_imma_dense::is_active(dev, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok());
+#else
+  (void)dev;
+  return false;
+#endif
+}
 
 __global__ void __launch_bounds__(256) pf_tpep_x_to_f16_kernel(
     const float* __restrict__ raw_x, int64_t ldx, int n_tok, int K,
@@ -172,7 +202,7 @@ static int pf_tpep_prof_dev() {
 }
 
 struct TpProf {
-  static constexpr int kMaxCats = 24;
+  static constexpr int kMaxCats = 32;
   struct Rec { int cat; cudaEvent_t e0, e1; };
   std::mutex mu;
   int dev = 0;
@@ -2764,6 +2794,11 @@ void pf_tpep_prof_set_dev(int dev) {
   g_tpep_prof_dev.store(dev, std::memory_order_relaxed);
 }
 
+void pf_tpep_prof_dump(const char* tag) {
+  if (!pf_tpep_prof_on()) return;
+  tp_prof().dump_and_reset(tag ? tag : "run_finish");
+}
+
 void* pf_tpep_prof_begin(int cat, const char* name, cudaStream_t s) {
   if (!pf_tpep_prof_on()) return nullptr;
   int d = 0;
@@ -2797,7 +2832,7 @@ void pf_tpep_cublas_invalidate_x(int dev) {
     g_cublas_dev[dev].x_hi_ext = nullptr;
   }
 #if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
+  vx::arch::ampere_pf_imma_dense::invalidate_x_cache(dev);
 #endif
 }
 
@@ -3172,7 +3207,16 @@ bool pf_tpep_cublas_try_f32_dense(const PfGemmArgs& a, cudaStream_t s) {
   if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
   auto& D = g_cublas_dev[dev];
   std::lock_guard<std::mutex> op_lk(D.op_mu);
-  if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, 0, false, s)) return false;
+  if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, 0, false, s)) {
+#if defined(CX_ARCH_PACK_AMPERE)
+    if (pf_tpep_cublas_is_tpep_active(dev) &&
+        vx::arch::ampere_pf_imma_dense::try_launch_f32_dense(a, s, pf_tpep_dev_cc(dev))) {
+      if (a.y == D.last_raw_x) D.last_raw_x = nullptr;
+      return true;
+    }
+#endif
+    return false;
+  }
   auto& api = g_cublas_api;
   api.set_stream_fn(D.handle, s);
   const float one = 1.0f, zero = 0.0f;
@@ -3193,6 +3237,18 @@ bool pf_tpep_cublas_try_f32_dense(const PfGemmArgs& a, cudaStream_t s) {
   return true;
 }
 
+#if defined(CX_ARCH_PACK_AMPERE)
+static void pf_tpep_cublas_sync_after_imma(int dev, const float* raw_x, const void* y_dst) {
+  if (dev < 0 || dev >= 64) return;
+  auto& D = g_cublas_dev[dev];
+  std::lock_guard<std::mutex> lk(D.op_mu);
+  if (D.last_raw_x == y_dst || (D.x_hi_ext != nullptr && D.last_raw_x != raw_x)) {
+    D.last_raw_x = nullptr;
+    D.x_hi_ext = nullptr;
+  }
+}
+#endif
+
 void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s) {
   ProfScope ps(is_up ? 1 : 0, is_up ? "hc_q8s_up" : "hc_q8s_down", s);
   const bool hilo = (a.hilo != 0) && (a.xl != nullptr);
@@ -3200,6 +3256,15 @@ void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s
   const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
   int dev = 0;
   const bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (!hilo && dev_ok && !pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev) &&
+      vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(
+          a, is_up, nullptr, s, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok())) {
+    pf_tpep_cublas_sync_after_imma(dev, a.raw_x, a.y);
+    VX_CK(cudaGetLastError());
+    return;
+  }
+#endif
   if (!capturing && dev_ok) {
     if (!pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev) && pf_tpep_cublas_enabled(hilo) &&
         a.raw_x && a.n_tok >= 16 && (a.K & 7) == 0 && (a.raw_ldx & 3) == 0) {
@@ -3241,9 +3306,19 @@ void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s
 }
 
 bool pf_hc_up_q8s_f16_out(int dev, const PfGemmArgs& a, __half* y_f16, cudaStream_t s) {
+  ProfScope ps(1, "hc_q8s_up", s);
   if (dev < 0 || dev >= 64 || !y_f16 || a.hilo != 0 || !a.raw_x || a.n_tok < 16 || (a.K & 7) != 0 || (a.raw_ldx & 3) != 0)
     return false;
-  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(false)) return false;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev)) return false;
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(
+          a, true, y_f16, s, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok())) {
+    pf_tpep_cublas_sync_after_imma(dev, a.raw_x, y_f16);
+    VX_CK(cudaGetLastError());
+    return true;
+  }
+#endif
+  if (!pf_tpep_cublas_enabled(false)) return false;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
   const size_t w_e = static_cast<size_t>(a.M) * static_cast<size_t>(a.K);
@@ -3261,6 +3336,26 @@ bool pf_hc_up_q8s_f16_out(int dev, const PfGemmArgs& a, __half* y_f16, cudaStrea
   return true;
 }
 
+bool pf_hc_up_mix_q8s_f16_fused(int dev, const exec::WindowHeader* hdr, const PfGemmArgs& a,
+                                const __half* normed_f16, Dims d, float* mixed, cudaStream_t s) {
+  if (dev < 0 || dev >= 64 || !normed_f16 || !mixed || a.hilo != 0 || !a.raw_x || a.n_tok < 16) return false;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev)) return false;
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (!pf_tpep_imma_dense_active(dev)) return false;
+  ProfScope ps(1, "hc_q8s_up_mix", s);
+  const int32_t* d_nr = hdr ? &hdr->n_rows : nullptr;
+  if (vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s_up_mix(
+          a, d_nr, normed_f16, d.H, d.HC, mixed, s, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok())) {
+    pf_tpep_cublas_invalidate_x(dev);
+    VX_CK(cudaGetLastError());
+    return true;
+  }
+#else
+  (void)hdr; (void)d; (void)s;
+#endif
+  return false;
+}
+
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const PfGroup* groups, const exec::RequestSlot* slots, Pools p, int gl,
                             const float* conv_out, const float* a_in, const float* b_in,
@@ -3269,7 +3364,7 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (use_gch6 && max_group_rows > 0 &&
+  if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) &&
       vx::arch::ampere_pf_ops::try_launch_gdn_ampere(
           dev, pf_tpep_dev_cc_major(dev), grid, s, groups, slots, p, gl,
           conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag, max_group_rows)) {
@@ -3307,9 +3402,40 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
                                         const float* q, const float* qg, const int32_t* sel, const int32_t* n_sel,
                                         int sel_stride, Dims d, float* att, bool hilo) {
 #if defined(CX_ARCH_PACK_AMPERE)
+  if (!vx::arch::ampere_pf_ops::pf_ampere_qsa_enabled()) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
-  ProfScope ps(3, is_dense_causal ? "qsa_fa2_ampere" : "qsa_sparse_ampere", s);
+  ProfScope ps(is_dense_causal ? 6 : 3, is_dense_causal ? "qsa_fa2_ampere" : "qsa_sparse_ampere", s);
+  {
+    vx::arch::ampere_pf_attn_sm86::QsaSm86Params qp{};
+    qp.hdr = hdr;
+    qp.rows = rows;
+    qp.slots = slots;
+    qp.k = p.k;
+    qp.v = p.v;
+    qp.k_scale = p.k_scale;
+    qp.v_scale = p.v_scale;
+    qp.block_table = p.block_table;
+    qp.n_pages_total = static_cast<int>(p.n_pages_total);
+    qp.kv_mode = p.kv_mode;
+    qp.ql = ql;
+    qp.q_heads = d.q_heads;
+    qp.kv_heads = d.kv_heads;
+    qp.hd = d.hd;
+    qp.page = d.page;
+    qp.max_pages = d.max_pages;
+    qp.q = q;
+    qp.qg = qg;
+    qp.sel = sel;
+    qp.n_sel = n_sel;
+    qp.sel_stride = sel_stride;
+    qp.att = att;
+    if (vx::arch::ampere_pf_attn_sm86::try_launch_qsa_sm86(
+            dev, cc_major, optin_smem, is_dense_causal, n_rows, hilo, qp, s)) {
+      VX_CK(cudaGetLastError());
+      return true;
+    }
+  }
   if (vx::arch::ampere_pf_ops::try_launch_qsa_ampere(
           cc_major, optin_smem, is_dense_causal, n_rows, s, hdr, rows, slots, p, ql,
           q, qg, sel, n_sel, sel_stride, d, att, hilo)) {
@@ -3355,21 +3481,70 @@ bool pf_tpep_fp16_wire_enabled(bool hilo) {
 }
 
 bool pf_tpep_cublas_fmt_supported(uint32_t type) {
+  if (!pf_tpep_cublas_api_ok()) return false;
   switch (type) {
-    case T_F16: case T_BF16: case T_Q8_0: case T_Q6_K: case T_Q4_K:
-    case T_Q5_K: case T_IQ4_XS: case T_IQ4_NL: case T_Q4_0: case T_Q5_0:
+    case T_Q8_0: case T_BF16: case T_F16:
+    case T_Q6_K: case T_Q4_K: case T_Q5_K: case T_IQ4_XS:
+    case T_IQ4_NL: case T_Q4_0: case T_Q5_0:
       return true;
     default:
       return false;
   }
 }
 
-bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
-                                 bool all_supported, cudaStream_t s) {
-  if (!all_supported || dev < 0 || dev >= 64) return false;
-  if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
-  if (!pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(hilo) || n_tok < 16 || (K & 31) != 0) return false;
-  return pf_tpep_cublas_ensure_ready(dev, max_w_elems, static_cast<size_t>(n_tok) * static_cast<size_t>(K), hilo, s);
+bool pf_tpep_can_skip_prep_dense_ex(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
+                                    bool all_native_ok, bool all_cublas_ok, cudaStream_t s) {
+  if (dev < 0 || dev >= 64 || pf_tpep_device_shared(dev)) return false;
+  if (pf_tpep_dev_cc_major(dev) < 7 || !pf_tpep_cublas_is_tpep_active(dev)) return false;
+  if (n_tok < 16 || (K & 31) != 0) return false;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (!hilo && all_native_ok && pf_tpep_imma_dense_active(dev) &&
+      vx::arch::ampere_pf_imma_dense::ensure_x_ws(dev, n_tok, K)) {
+    return true;
+  }
+#else
+  (void)all_native_ok;
+#endif
+  if (all_cublas_ok && pf_tpep_cublas_enabled(hilo) &&
+      pf_tpep_cublas_ensure_ready(dev, max_w_elems, static_cast<size_t>(n_tok) * static_cast<size_t>(K), hilo, s)) {
+    return true;
+  }
+  return false;
+}
+
+bool pf_tpep_can_hc_f16_io(int dev, int n_tok, int K, int up_k, size_t max_w_elems,
+                           bool down_native_ok, bool up_native_ok, bool all_cublas_ok, cudaStream_t s) {
+  if (up_k <= 0 || (up_k & 31) != 0) return false;
+  // Single source of truth: HC FP16 I/O is permitted iff BOTH down(+inject) and up can skip prep_dense().
+  return pf_tpep_can_skip_prep_dense_ex(dev, false, n_tok, K, max_w_elems, down_native_ok, all_cublas_ok, s) &&
+         pf_tpep_can_skip_prep_dense_ex(dev, false, n_tok, up_k, max_w_elems, up_native_ok, all_cublas_ok, s);
+}
+
+void pf_ampere_gdn_bind_ext_ws(int dev, const PfGdnAmpereExtWs* ws) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere_pf_ops::bind_ext_gdn_ws(dev, ws ? ws->base : nullptr, ws ? ws->bytes : 0);
+#else
+  (void)dev; (void)ws;
+#endif
+}
+
+void pf_ampere_q8_imma_bind_ext_ws(int dev, const PfQ8ImmaExtWs* ws) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere_pf_imma_dense::bind_ext_ws(dev, ws ? ws->base : nullptr, ws ? ws->bytes : 0);
+#else
+  (void)dev; (void)ws;
+#endif
+}
+
+bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,
+                                 const int32_t* gfirst, const exec::RequestSlot* slots, kern::Pools p, int gl,
+                                 const float* qkv, const float* conv_w, kern::Dims d, int n_rows,
+                                 float* conv_out, cudaStream_t s) {
+  (void)dev; (void)cc_major; (void)hdr; (void)rows; (void)gfirst; (void)slots;
+  (void)p; (void)gl; (void)qkv; (void)conv_w; (void)d; (void)n_rows; (void)conv_out; (void)s;
+  return false;
 }
 
 void pf_launch_qsa_attn_tc_g6(dim3 grid, cudaStream_t s, const exec::WindowHeader* hdr, const exec::Row* rows,
@@ -4998,7 +5173,25 @@ __global__ void __launch_bounds__(256, 4) pf_inject_v4_kernel(
 static __half* pf_tpep_cublas_acquire_xhi(int dev, const float* raw_x, int64_t raw_ldx,
                                           int n_tok, int K, cudaStream_t s) {
   if (dev < 0 || dev >= 64 || !raw_x || n_tok <= 0 || K <= 0 || (K & 3) != 0) return nullptr;
-  if (!pf_tpep_cublas_enabled(false) || pf_tpep_device_shared(dev)) return nullptr;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev)) return nullptr;
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (pf_tpep_imma_dense_active(dev)) {
+    __half* dst = vx::arch::ampere_pf_imma_dense::acquire_x_f16(dev, raw_x, raw_ldx, n_tok, K, s);
+    if (dst && pf_tpep_cublas_enabled(false)) {
+      auto& D = g_cublas_dev[dev];
+      std::lock_guard<std::mutex> lk(D.op_mu);
+      D.last_raw_x = raw_x;
+      D.x_hi_ext = dst;
+      D.last_ldx = raw_ldx;
+      D.last_K = K;
+      D.last_n = n_tok;
+      D.last_hilo = false;
+      D.last_stream = s;
+    }
+    return dst;
+  }
+#endif
+  if (!pf_tpep_cublas_enabled(false)) return nullptr;
   const size_t need_e = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
   auto& D = g_cublas_dev[dev];
   std::lock_guard<std::mutex> lk(D.op_mu);
@@ -5017,7 +5210,25 @@ static __half* pf_tpep_cublas_acquire_xhi(int dev, const float* raw_x, int64_t r
 static bool pf_tpep_cublas_register_xhi_ext(int dev, const float* raw_x, __half* ext_f16,
                                             int64_t raw_ldx, int n_tok, int K, cudaStream_t s) {
   if (dev < 0 || dev >= 64 || !raw_x || !ext_f16 || n_tok <= 0 || K <= 0 || (K & 3) != 0) return false;
-  if (!pf_tpep_cublas_enabled(false) || pf_tpep_device_shared(dev)) return false;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev)) return false;
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (pf_tpep_imma_dense_active(dev)) {
+    vx::arch::ampere_pf_imma_dense::register_ext_f16(dev, raw_x, ext_f16, raw_ldx, n_tok, K, s);
+    if (pf_tpep_cublas_enabled(false)) {
+      auto& D = g_cublas_dev[dev];
+      std::lock_guard<std::mutex> lk(D.op_mu);
+      D.last_raw_x = raw_x;
+      D.x_hi_ext = ext_f16;
+      D.last_ldx = raw_ldx;
+      D.last_K = K;
+      D.last_n = n_tok;
+      D.last_hilo = false;
+      D.last_stream = s;
+    }
+    return true;
+  }
+#endif
+  if (!pf_tpep_cublas_enabled(false)) return false;
   auto& D = g_cublas_dev[dev];
   std::lock_guard<std::mutex> lk(D.op_mu);
   D.last_raw_x = raw_x;
@@ -5145,6 +5356,52 @@ static std::atomic<bool> g_fitq_moe_used_imma[64]{};
 
 }  // namespace
 
+bool pf_ampere_fitq_imma_env_enabled(int dev) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return vx::arch::ampere_pf_imma::env_enabled(dev);
+#else
+  (void)dev;
+  return false;
+#endif
+}
+
+void pf_ampere_fitq_imma_bind_ext_ws(int dev, const PfFitqImmaExtWs* ws) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (dev < 0 || dev >= 64) return;
+  auto& SI = g_fitq_imma_dev[dev];
+  std::lock_guard<std::mutex> lk(SI.mu);
+  if (ws && ws->xq && ws->hq && ws->y_f16 && ws->inv_pos && ws->chunks && ws->meta) {
+    SI.ext_xq = reinterpret_cast<vx::arch::ampere_pf_imma::PfFitqAct128*>(ws->xq);
+    SI.ext_xq_cap = ws->xq_bytes / sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+    SI.ext_hq = reinterpret_cast<vx::arch::ampere_pf_imma::PfFitqAct128*>(ws->hq);
+    SI.ext_hq_cap = ws->hq_bytes / sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+    SI.ext_y_f16 = ws->y_f16;
+    SI.ext_y_cap = ws->y_elems;
+    SI.ext_inv_pos = ws->inv_pos;
+    SI.ext_inv_cap = ws->inv_elems;
+    SI.ext_chunks = reinterpret_cast<vx::arch::ampere_pf_imma::PfImmaChunk*>(ws->chunks);
+    SI.ext_chunks_cap = ws->chunks_cap;
+    SI.ext_meta = ws->meta;
+  } else {
+    SI.ext_xq = nullptr; SI.ext_xq_cap = 0;
+    SI.ext_hq = nullptr; SI.ext_hq_cap = 0;
+    SI.ext_y_f16 = nullptr; SI.ext_y_cap = 0;
+    SI.ext_inv_pos = nullptr; SI.ext_inv_cap = 0;
+    SI.ext_chunks = nullptr; SI.ext_chunks_cap = 0;
+    SI.ext_meta = nullptr;
+    SI.act_xq = SI.xq;
+    SI.act_hq = SI.hq;
+    SI.act_y_f16 = SI.y_f16;
+    SI.act_inv_pos = SI.inv_pos;
+    SI.act_chunks = SI.chunks;
+    SI.act_chunks_cap = SI.chunks_cap;
+    SI.act_meta = SI.meta;
+  }
+#else
+  (void)dev; (void)ws;
+#endif
+}
+
 bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                          int n_f, int n_local, int H, int ff, int k_keep, int npos) {
   if (dev < 0 || dev >= 64 || cc_major < 8) return false;
@@ -5181,23 +5438,25 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   if (dev < 0 || dev >= 64 || !raw_x || slab_gu != static_cast<int64_t>(ff) * gu_row) return false;
 #if defined(CX_ARCH_PACK_AMPERE)
   if (vx::arch::ampere_pf_imma::env_enabled(dev)) {
+    ProfScope ps_imma(4, "fitq_imma_moe", s);
     auto& SI = g_fitq_imma_dev[dev];
     std::lock_guard<std::mutex> lk_i(SI.mu);
     const int cells = n_f * k_keep;
     if (vx::arch::ampere_pf_imma::ensure_ws(SI, dev, n_local, H, ff, n_f, npos, cells)) {
-      VX_CK(cudaMemsetAsync(SI.inv_pos, 0xFF, static_cast<size_t>(cells) * sizeof(int32_t), s));
+      const bool sm86_opt = vx::arch::ampere_pf_imma::use_sm86_opt(pf_tpep_dev_cc(dev));
+      VX_CK(cudaMemsetAsync(SI.act_inv_pos, 0xFF, static_cast<size_t>(cells) * sizeof(int32_t), s));
       vx::arch::ampere_pf_imma::pf_fitq_imma_quant_x_tok_kernel<<<static_cast<unsigned>((n_f + 7) / 8), 256, 0, s>>>(
-          raw_x, raw_ldx, n_f, H, SI.xq);
-      vx::arch::ampere_pf_imma::pf_fitq_imma_build_chunks_kernel<<<1, 256, 0, s>>>(
-          fill_cnt, off, eptr, ep_lo, n_local, SI.chunks_cap, SI.chunks, SI.meta, d_flags);
+          raw_x, raw_ldx, n_f, H, SI.act_xq);
+      vx::arch::ampere_pf_imma::launch_build_chunks(
+          sm86_opt, s, fill_cnt, off, eptr, ep_lo, n_local, SI.act_chunks_cap, SI.act_chunks, SI.act_meta, d_flags);
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
-          SI.chunks, SI.meta, order, cells, SI.inv_pos);
+          SI.act_chunks, SI.act_meta, order, cells, SI.act_inv_pos);
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       vx::arch::ampere_pf_imma::launch_gu_fused(
-          t_gu, grid_gu, s, SI.chunks, SI.meta, SI.xq, order, k_keep, slab_gu, gu_row, H, ff, SI.hq);
+          sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
       const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       vx::arch::ampere_pf_imma::launch_down(
-          t_down, grid_dn, s, SI.chunks, SI.meta, SI.hq, 2 * slab_gu, down_row, H, ff, SI.y_f16);
+          sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
       g_fitq_moe_used_imma[dev].store(true, std::memory_order_release);
       VX_CK(cudaGetLastError());
       return true;
@@ -5344,13 +5603,14 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 void pf_ampere_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
                                    const float* wts, const float* sg, const float* shared,
                                    const float* inj, Dims d, float* hyper, cudaStream_t s) {
+  ProfScope ps_comb(5, "fitq_combine", s);
   const __half* y_f16 = nullptr;
   const int32_t* inv_pos = nullptr;
 #if defined(CX_ARCH_PACK_AMPERE)
   if (g_fitq_moe_used_imma[dev].load(std::memory_order_acquire)) {
     auto& SI = g_fitq_imma_dev[dev];
-    y_f16 = SI.y_f16;
-    inv_pos = SI.inv_pos;
+    y_f16 = SI.act_y_f16;
+    inv_pos = SI.act_inv_pos;
   } else
 #endif
   {
@@ -5370,16 +5630,15 @@ void pf_ampere_fitq_cublas_combine_hc_norm(int dev, const exec::WindowHeader* hd
                                            float* hyper, float* normed, bool want_xhi, bool normed_as_f16,
                                            cudaStream_t s) {
   if (n_f <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_comb(5, "fitq_combine", s);
+  pf_tpep_cublas_invalidate_x(dev);
   const __half* y_f16 = nullptr;
   const int32_t* inv_pos = nullptr;
 #if defined(CX_ARCH_PACK_AMPERE)
   if (g_fitq_moe_used_imma[dev].load(std::memory_order_acquire)) {
     auto& SI = g_fitq_imma_dev[dev];
-    y_f16 = SI.y_f16;
-    inv_pos = SI.inv_pos;
+    y_f16 = SI.act_y_f16;
+    inv_pos = SI.act_inv_pos;
   } else
 #endif
   {
@@ -5408,8 +5667,8 @@ void pf_ampere_fitq_cublas_to_yfx(int dev, int n_f, int k_keep, const float* wts
 #if defined(CX_ARCH_PACK_AMPERE)
   if (g_fitq_moe_used_imma[dev].load(std::memory_order_acquire)) {
     auto& SI = g_fitq_imma_dev[dev];
-    y_f16 = SI.y_f16;
-    inv_pos = SI.inv_pos;
+    y_f16 = SI.act_y_f16;
+    inv_pos = SI.act_inv_pos;
   } else
 #endif
   {
@@ -5423,12 +5682,16 @@ void pf_ampere_fitq_cublas_to_yfx(int dev, int n_f, int k_keep, const float* wts
   VX_CK(cudaGetLastError());
 }
 
+void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s) {
+  (void)pf_tpep_cublas_register_xhi_ext(dev, normed, const_cast<__half*>(reinterpret_cast<const __half*>(normed)),
+                                        HCH, n_tok, HCH, s);
+}
+
 void pf_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* hyper, const float* w,
                           Dims d, int n, float* normed, bool want_xhi, cudaStream_t s, bool normed_as_f16) {
   if (n <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_gl(27, "glue_hc_norm", s);
+  pf_tpep_cublas_invalidate_x(dev);
   __half* x_hi = nullptr;
   bool skip_f32 = false;
   if (normed_as_f16 && want_xhi &&
@@ -5446,9 +5709,8 @@ void pf_inject_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const f
                                  const float* w, Dims d, int n, float* hyper, float* normed,
                                  bool want_xhi, cudaStream_t s, bool normed_as_f16) {
   if (n <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_gl(28, "glue_inj_norm", s);
+  pf_tpep_cublas_invalidate_x(dev);
   __half* x_hi = nullptr;
   bool skip_f32 = false;
   if (normed_as_f16 && want_xhi &&
@@ -5465,9 +5727,8 @@ void pf_inject_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const f
 void pf_silu_mul_f16_fused(int dev, const exec::WindowHeader* hdr, const float* g, const float* u,
                            int fs, int n, float* hs, bool want_xhi, cudaStream_t s, bool skip_f32) {
   if (n <= 0 || fs <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_gl(29, "glue_silu_mul", s);
+  pf_tpep_cublas_invalidate_x(dev);
   __half* x_hi = want_xhi ? pf_tpep_cublas_acquire_xhi(dev, hs, fs, n, fs, s) : nullptr;
   const int fs4 = fs >> 2;
   const size_t tot4 = static_cast<size_t>(n) * static_cast<size_t>(fs4);
@@ -5479,9 +5740,8 @@ void pf_silu_mul_f16_fused(int dev, const exec::WindowHeader* hdr, const float* 
 void pf_hc_mix_f16_fused(int dev, const exec::WindowHeader* hdr, const float* mw, const float* normed,
                          Dims d, int n, float* mixed, bool want_xhi, cudaStream_t s, bool io_f16) {
   if (n <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_gl(30, "glue_hc_mix", s);
+  pf_tpep_cublas_invalidate_x(dev);
   __half* x_hi = want_xhi ? pf_tpep_cublas_acquire_xhi(dev, mixed, d.H, n, d.H, s) : nullptr;
   const int h4 = d.H >> 2;
   if (io_f16) {
@@ -5497,9 +5757,8 @@ void pf_gdn_out_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const flo
                                const float* w, Dims d, int n, float* ob2, bool want_xhi, cudaStream_t s,
                                bool skip_f32) {
   if (n <= 0) return;
-#if defined(CX_ARCH_PACK_AMPERE)
-  vx::arch::ampere_pf_q8::invalidate_x_cache(dev);
-#endif
+  ProfScope ps_gl(31, "glue_gdn_norm", s);
+  pf_tpep_cublas_invalidate_x(dev);
   const int K = d.v_heads * d.vd;
   __half* x_hi = want_xhi ? pf_tpep_cublas_acquire_xhi(dev, ob2, K, n, K, s) : nullptr;
   if (d.vd == 128) {
@@ -5521,11 +5780,22 @@ void pf_inject_v4_fused(const exec::WindowHeader* hdr, const float* y, const flo
 }
 
 bool pf_ampere_q8_imma_try_dense(const kern::PfGemmArgs& a, cudaStream_t s, int cc) {
+  return pf_ampere_dense_imma_try(T_Q8_0, a, s, cc);
+}
+
+bool pf_ampere_dense_imma_try(uint32_t type, const kern::PfGemmArgs& a, cudaStream_t s, int cc) {
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (a.hilo != 0 || a.sm61_dp4a == 0) return false;  // double-lock: pf_hi Default mode only (never Repro/Exact)
-  return vx::arch::ampere_pf_q8::try_launch_dense_q8_imma(a, s, cc);
+  if (a.hilo != 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev)) return false;
+  if (vx::arch::ampere_pf_imma_dense::try_launch_dense(type, a, s, cc, pf_tpep_cublas_api_ok())) {
+    pf_tpep_cublas_sync_after_imma(dev, a.raw_x, a.y);
+    return true;
+  }
+  return false;
 #else
-  (void)a; (void)s; (void)cc;
+  (void)type; (void)a; (void)s; (void)cc;
   return false;
 #endif
 }

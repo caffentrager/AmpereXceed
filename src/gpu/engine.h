@@ -111,6 +111,9 @@ struct Config {
   int auto_prefill_bufs = 0;
   std::string auto_dense_rq;
   std::string auto_head_rq;
+  // True when multiple pipeline stages share this physical CUDA device (e.g. --stages 0,0); disables
+  // device-global single-executor prefill scratch/cuBLAS/native-IMMA routing from load time onward.
+  bool shared_device = false;
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {

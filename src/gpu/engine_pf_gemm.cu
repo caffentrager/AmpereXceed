@@ -32,6 +32,7 @@ void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s);
 void* pf_tpep_prof_begin(int cat, const char* name, cudaStream_t s);
 void pf_tpep_prof_end(void* tok);
 bool pf_ampere_q8_imma_try_dense(const PfGemmArgs& a, cudaStream_t s, int cc);
+bool pf_ampere_dense_imma_try(uint32_t type, const PfGemmArgs& a, cudaStream_t s, int cc);
 
 namespace {
 
@@ -66,8 +67,13 @@ struct GemmProfGuard {
     } else if (type == T_F32) {
       cat = 21; name = "dense_f32";
     } else if (a.M == 4 && (a.K == 10240 || a.K == 8192)) { cat = 15; name = "dense_hc_inj"; }
-    else if ((a.M == 512 && (a.K == 2560 || a.K == 2048)) || (a.M == 256 && a.K == 2048)) { cat = 16; name = "dense_router_iq"; }
-    else if (a.M == 160 || a.K == 160 || a.M == 128 || a.K == 128) { cat = 17; name = "dense_shared"; }
+    else if (a.M == 8192 && a.K == 2048) { cat = 22; name = "dense_qkv_or_q"; }
+    else if (a.M == 4096 && a.K == 2048) { cat = 23; name = "dense_gdn_z"; }
+    else if (a.M == 2048 && a.K == 4096) { cat = 24; name = "dense_out_proj"; }
+    else if (a.M == 512 && a.K == 2048) { cat = 25; name = "dense_512x2048"; }
+    else if (a.M == 2048 && a.K == 512) { cat = 26; name = "dense_sh_down"; }
+    else if ((a.M == 512 && a.K == 2560) || (a.M == 256 && a.K == 2048)) { cat = 16; name = "dense_router"; }
+    else if (a.M == 160 || a.K == 160 || a.M == 128 || a.K == 128) { cat = 17; name = "dense_shared_ix"; }
     else if (a.M == 2560 || a.M == 2048 || a.M == 1536 || a.M == 3072 || a.M == 1024 || a.M == 256 || a.M == 12) {
       cat = 19; name = "dense_attn_proj";
     } else if (a.M > 8000) { cat = 20; name = "dense_head"; }
@@ -529,8 +535,8 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
 
 template <int T, bool HILO, bool L4 = false>
 void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
-  if constexpr (!L4 && T == T_Q8_0 && !HILO) {
-    if (cc >= 80 && pf_ampere_q8_imma_try_dense(a, s, cc)) return;
+  if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
+    if (cc >= 80 && pf_ampere_dense_imma_try(T, a, s, cc)) return;
   }
   if constexpr (!L4) {
     if (!a.tiles && cc >= 70 && pf_try_tpep_cublas_dense<T>(a, HILO && (a.xl != nullptr), s)) return;

@@ -143,11 +143,21 @@ struct PfGdnAmpereDevWs {
   std::mutex mu;
   void* base = nullptr;
   size_t bytes = 0;
+  void* ext_base = nullptr;
+  size_t ext_bytes = 0;
 };
 
 inline PfGdnAmpereDevWs& gdn_ws_dev(int dev) {
   static PfGdnAmpereDevWs ws[64]{};
   return ws[dev];
+}
+
+inline void bind_ext_gdn_ws(int dev, void* base, size_t bytes) {
+  if (dev < 0 || dev >= 64) return;
+  auto& W = gdn_ws_dev(dev);
+  std::lock_guard<std::mutex> lk(W.mu);
+  W.ext_base = base;
+  W.ext_bytes = base ? bytes : 0;
 }
 
 inline bool ensure_gdn_ws(int dev, int HK, int HV, int total_slots, int nch_max, PfGdnAmpereBufs& out,
@@ -168,27 +178,35 @@ inline bool ensure_gdn_ws(int dev, int HK, int HV, int total_slots, int nch_max,
 
   auto& W = gdn_ws_dev(dev);
   std::lock_guard<std::mutex> lk(W.mu);
-  if (need > W.bytes) {
-    size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
+  uint8_t* p = nullptr;
+  if (W.ext_base) {
+    // Stay strictly inside the budgeted external S4 scratch slice; fall back cleanly to GCH6
+    // when multi-request slots exceed the reserved slice (zero unbudgeted cudaMalloc).
+    if (need > W.ext_bytes) return false;
+    p = reinterpret_cast<uint8_t*>(W.ext_base);
+  } else {
+    if (need > W.bytes) {
+      size_t free_b = 0, tot_b = 0;
+      if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      constexpr size_t kGuardB = (64ull << 20);
+      if (free_b + W.bytes < need + kGuardB) return false;
+      if (W.base) {
+        (void)cudaStreamSynchronize(s);
+        (void)cudaFree(W.base);
+        W.base = nullptr;
+        W.bytes = 0;
+      }
+      if (cudaMalloc(&W.base, need) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      W.bytes = need;
     }
-    constexpr size_t kGuardB = (64ull << 20);
-    if (free_b + W.bytes < need + kGuardB) return false;
-    if (W.base) {
-      (void)cudaStreamSynchronize(s);
-      (void)cudaFree(W.base);
-      W.base = nullptr;
-      W.bytes = 0;
-    }
-    if (cudaMalloc(&W.base, need) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
-    }
-    W.bytes = need;
+    p = reinterpret_cast<uint8_t*>(W.base);
   }
-  uint8_t* p = reinterpret_cast<uint8_t*>(W.base);
   out.W = reinterpret_cast<__half*>(p); p += sz_W;
   out.U0 = reinterpret_cast<__half*>(p); p += sz_U0;
   out.Pm = reinterpret_cast<__half*>(p); p += sz_Pm;
@@ -1755,9 +1773,11 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
     ensure_qsa_ampere_smem_attrs(optin_smem);
   }
 
-  // Dense causal FlashAttention-2 (Br=64, Bc=32) when all rows attend to 0..pos (bk.nb <= ix_top_blocks)
+  // Dense causal FlashAttention-2 (Br=64, Bc=32) when all rows attend to 0..pos (bk.nb <= ix_top_blocks).
+  // NEVER fall through to the sparse kernel when is_dense_causal is true (sel/n_sel may not be populated yet).
   const size_t fa2_smem = hilo ? sizeof(PfFa2DenseSmem<true>) : sizeof(PfFa2DenseSmem<false>);
-  if (is_dense_causal && n_rows >= 16 && optin_smem >= static_cast<int>(fa2_smem)) {
+  if (is_dense_causal) {
+    if (n_rows < 16 || optin_smem < static_cast<int>(fa2_smem)) return false;
     const dim3 g_fa2(static_cast<unsigned>((n_rows + 63) / 64), static_cast<unsigned>(d.q_heads));
     if (p.kv_mode == vx::KvMode::F16) {
       if (hilo)
@@ -1783,6 +1803,8 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
     }
     return true;
   }
+
+  if (!sel || !n_sel) return false;
 
   // Sparse (or tiny-n) coalesced cp.async + ldmatrix.trans path (BC=64 256T for !hilo).
   // Auto: only pick 75 KiB BC=64 when >= 2 CTAs/SM fit (e.g. A100 164 KiB); on sm_86 (100 KiB SMEM), BC=32 gets 2 CTAs/SM.

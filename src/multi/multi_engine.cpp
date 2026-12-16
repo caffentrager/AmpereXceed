@@ -479,6 +479,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
     }
   }
+  std::map<int, int> dev_stage_counts;
+  for (const auto& st : cfg_.stages) ++dev_stage_counts[st.device];
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -489,6 +491,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     const bool in_terminal_group = (gi + 1 == groups_.size());
     gpu::Config sc = cfg_.base;
     sc.device = s.device;
+    sc.shared_device = sc.shared_device || (dev_stage_counts[s.device] >= 2);
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
     if (is_tp_rank) {

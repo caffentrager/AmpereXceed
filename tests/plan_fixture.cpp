@@ -5328,6 +5328,222 @@ int main(int argc, char** argv) {
       std::puts("PASS 41 PR #17 Round 3+4 regressions (explicit RQ savings, reproducible Tier 0, --disable kv_fp16 pin, --track-off s4, --prefill-ws-mb/--draft validation, unified effective VRAM, TP+EP/PP topology gating, DFlash2 engine2 DraftPlanOverride) verified");
     }
 
+    // PASS 42: Track A (sm_86 high-speed prefill) invariants:
+    //   42.1: Strict sm_80 (8.0) vs sm_86 (8.6) workspace isolation + unified FITQ IMMA savings + MTP/non-MTP PG parity
+    //   42.2: Strict arch_traits_for & pf_use_sm86_opt_cc 1:1 parity across all GPU architectures
+    //   42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB
+    {
+      // 42.1: Unified PfArchWsPolicy & pf_workspace_bytes parity across sm_70/sm_80/sm_86/sm_89/sm_90,
+      //       shared GPU (--stages 0,0), lower-arch PTX (75-virtual), and env toggles (FITQ/GDN/Q8)
+      {
+        ScopedEnv clear_imma("VX_PF_FITQ_IMMA", nullptr);
+        ScopedEnv clear_gdn("VX_PF_AMPERE_GDN", nullptr);
+        ScopedEnv clear_q8("VX_PF_Q8_IMMA", nullptr);
+        ScopedEnv clear_mtp("VX_S4_MTP_BATCH", nullptr);
+        vx::gguf::TensorInfo fitq_ti{};
+        fitq_ti.name = "blk.0.ffn_gate_exps.weight";
+        fitq_ti.type = static_cast<uint32_t>(vx::quant::fitq::kFITQ_T4);
+        fitq_ti.shape = {2048ULL, 512ULL, 256ULL};
+        fitq_ti.nbytes = 415'000'000ULL;
+
+        vx::model::ModelBinding mb{};
+        mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.expert_ff = 512;
+        mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.n_head = 16;
+        mb.hp.n_head_kv = 2; mb.hp.key_length = 256; mb.hp.ssm_group = 16;
+        mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_dt_rank = 32;
+        mb.hp.n_vocab = 248320; mb.hp.hc_low_rank = 64;
+        mb.hp.indexer_heads = 16; mb.hp.indexer_key_length = 64;
+        mb.hp.compress_ratios.assign(10, 4);
+        mb.bytes.routed_expert_per_layer = {415'000'000ULL};
+        mb.bytes.mtp = 0ULL;
+        mb.tensors.push_back(vx::model::BoundTensor{&fitq_ti, 0, "ffn_gate_exps", vx::model::Category::RoutedExpert});
+
+        // 42.1a: Compiled CUDA arch parser (NVIDIA SASS same-major minor-compat, 'a'/'f' suffixes, PTX forward-compat)
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, "75-virtual"),
+              "PASS 42.1a: 75-virtual PTX must disable sm_80+ kernels on sm_86");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 0, "75-virtual"),
+              "PASS 42.1a: 75-virtual PTX must disable sm_80+ kernels on sm_80");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, "80-real,75-virtual"),
+              "PASS 42.1a: regular SASS 80-real is binary-compatible with same-major higher-minor sm_86");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 9, "80-real,75-virtual"),
+              "PASS 42.1a: regular SASS 80-real is binary-compatible with same-major higher-minor sm_89");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(9, 0, "80-real,75-virtual"),
+              "PASS 42.1a: regular SASS 80-real does not run across major versions on sm_90 (falls back to 75-virtual)");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 0, "86-real,75-virtual"),
+              "PASS 42.1a: regular SASS 86-real does not run backward on lower-minor sm_80");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(9, 0, "90a-real,75-virtual"),
+              "PASS 42.1a: arch-accelerated 90a-real matches exact sm_90");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(9, 1, "90a-real,75-virtual"),
+              "PASS 42.1a: arch-accelerated 90a-real must not match higher-minor sm_91");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(10, 3, "100f-real,75-virtual"),
+              "PASS 42.1a: family-specific 100f-real matches same-major higher-minor sm_103");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(12, 0, "100f-virtual,75-virtual"),
+              "PASS 42.1a: family-specific 100f-virtual must not match higher-major sm_120");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, "80-virtual"),
+              "PASS 42.1a: 80-virtual PTX must support sm_86");
+        check(vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 9, "86"),
+              "PASS 42.1a: fat arch 86 (SASS+PTX) must support sm_89");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 0, "86"),
+              "PASS 42.1a: arch 86 must not claim support for older sm_80");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, ""),
+              "PASS 42.1a: empty compiled arch list must conservatively disable sm_80+ policy");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(7, 5, "86"),
+              "PASS 42.1a: pre-Ampere GPU sm_75 must always return false");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, "80-bogus"),
+              "PASS 42.1a: malformed arch suffix must be rejected");
+        check(!vx::gpu::pf_host::pf_compiled_arch_supports_sm80(8, 6, "sm_80-virtual"),
+              "PASS 42.1a: contradictory sm_ + -virtual token must be rejected");
+        check(vx::core::cuda_arch_list_supports(8, 6, 0, "80-real", true) &&
+              !vx::core::cuda_arch_list_supports(7, 5, 0, "80-real", true) &&
+              vx::core::cuda_arch_list_supports(7, 5, 0, "", true),
+              "PASS 42.1a: probe_cuda shared matcher (min_arch=0, empty_means_supported=true) matches NVIDIA SASS compatibility");
+
+        // 42.1b: PfArchWsPolicy single-source-of-truth matrix
+        const auto pol_sm70 = vx::gpu::pf_host::pf_arch_ws_policy(7, 0, false, false, true, true, "80,86", true);
+        const auto pol_sm80 = vx::gpu::pf_host::pf_arch_ws_policy(8, 0, false, false, true, true, "80,86", true);
+        const auto pol_sm86 = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "80,86", true);
+        const auto pol_mix86 = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "80-real,75-virtual", true);
+        const auto pol_sh86 = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, true, true, true, "80,86", true);
+        const auto pol_ptx75 = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "75-virtual", true);
+        const auto pol_nonamp = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "86", false);
+        check(!pol_sm70.sm80_compiled && !pol_sm70.fitq_imma_ws && !pol_sm70.gdn_amp_ws && !pol_sm70.q8_imma_ws,
+              "PASS 42.1b: sm_70 must keep all Ampere workspace flags off");
+        check(pol_sm80.sm80_compiled && !pol_sm80.sm86_opt && pol_sm80.fitq_imma_ws && pol_sm80.gdn_amp_ws && !pol_sm80.q8_imma_ws,
+              "PASS 42.1b: sm_80 default must budget FITQ+GDN external scratch, keep sm86_opt=false, and leave Q8 IMMA off");
+        check(pol_sm86.sm80_compiled && pol_sm86.sm86_opt && pol_sm86.fitq_imma_ws && pol_sm86.gdn_amp_ws && pol_sm86.q8_imma_ws,
+              "PASS 42.1b: sm_86 default must enable FITQ+GDN+Q8 budgeted external workspaces");
+        check(pol_mix86.sm80_compiled && pol_mix86.fitq_imma_ws && pol_mix86.gdn_amp_ws && pol_mix86.q8_imma_ws,
+              "PASS 42.1b: mixed 80-real,75-virtual on sm_86 must recognize compatible sm_80 SASS and budget all external workspaces");
+        check(!pol_sh86.fitq_imma_ws && !pol_sh86.gdn_amp_ws && !pol_sh86.q8_imma_ws,
+              "PASS 42.1b: shared_device=true (--stages 0,0) must disable all single-executor external workspaces");
+        check(!pol_ptx75.sm80_compiled && !pol_ptx75.fitq_imma_ws && !pol_ptx75.gdn_amp_ws && !pol_ptx75.q8_imma_ws,
+              "PASS 42.1b: 75-virtual PTX must disable all sm_80+ external workspaces");
+        check(!pol_nonamp.sm80_compiled && !pol_nonamp.fitq_imma_ws && !pol_nonamp.gdn_amp_ws && !pol_nonamp.q8_imma_ws,
+              "PASS 42.1b: non-Ampere pack must disable all Ampere external workspaces");
+
+        vx::gpu::PfConfig p_hi{}, p_hilo{};
+        p_hi.chunk = 16384; p_hi.sub = 4096; p_hi.bufs = 2; p_hi.hilo = false;
+        p_hilo = p_hi; p_hilo.hilo = true;
+
+        const double ws_sm70_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 7, 0, false, "80,86");
+        const double ws_sm80_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0, false, "80,86");
+        const double ws_sm86_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
+        const double ws_sm89_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 9, false, "80,86");
+        const double ws_sm90_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 9, 0, false, "80,86");
+        const double ws_sm86_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hilo, 16896, 1, -1.0, 8, 6, false, "80,86");
+        const double ws_sm86_shared = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, true, "80,86");
+        const double ws_sm86_ptx75 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "75-virtual");
+        const double ws_sm86_mix80 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80-real,75-virtual");
+
+        check(ws_sm86_shared == ws_sm70_hi,
+              "PASS 42.1c: shared GPU (--stages 0,0) must reserve full legacy PB/PG/yfx workspace identical to sm_70");
+        check(ws_sm86_ptx75 == ws_sm70_hi,
+              "PASS 42.1c: lower-arch PTX (75-virtual) on sm_86 must reserve full legacy PB/PG/yfx workspace identical to sm_70");
+        check(ws_sm86_mix80 == ws_sm86_hi,
+              "PASS 42.1c: compatible mixed 80-real,75-virtual on sm_86 must match native sm_86 workspace sizing");
+        check(ws_sm86_hilo > ws_sm70_hi,
+              "PASS 42.1c: hilo=true (Repro/Exact) must keep full 2-limb PB/PG workspace and never activate unified !hilo scratch");
+
+        // Verify non-MTP and MTP FITQ models have identical PG-free workspace sizing (0-byte discrepancy)
+        vx::model::ModelBinding mb_mtp = mb;
+        mb_mtp.bytes.mtp = 950'000'000ULL;
+        const double ws_sm86_mtp_hi = vx::gpu::pf_host::pf_workspace_bytes(mb_mtp, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
+        check(ws_sm86_mtp_hi == ws_sm86_hi,
+              "PASS 42.1d: workspace sizing must match for MTP and non-MTP models (0-byte discrepancy)");
+
+        if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
+          check(ws_sm80_hi == ws_sm90_hi && ws_sm86_hi == ws_sm89_hi,
+                "PASS 42.1c: sm_80/sm_90 and sm_86/sm_89 must share their respective workspace profiles");
+          check(ws_sm86_hi > ws_sm80_hi + 35'000'000.0 && ws_sm86_hi < ws_sm80_hi + 42'000'000.0,
+                "PASS 42.1c: sm_86 vs sm_80 delta must equal budgeted Q8 IMMA workspace (~37.8 MB at S=4096)");
+          check(ws_sm70_hi - ws_sm86_hi > 150'000'000.0 && ws_sm70_hi - ws_sm80_hi > 190'000'000.0,
+                "PASS 42.1c: unified FITQ IMMA scratch on sm_80/sm_86 (!hilo) must save >150 MB net vs legacy PB/PG/yfx");
+
+          // Verify env toggles (VX_PF_FITQ_IMMA=0, VX_PF_Q8_IMMA=1 on sm_80, VX_PF_Q8_IMMA=0 on sm_86, VX_PF_AMPERE_GDN=0)
+          {
+            ScopedEnv disable_imma("VX_PF_FITQ_IMMA", "0");
+            const double ws_sm86_no_imma = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
+            check(ws_sm86_no_imma > ws_sm86_hi + 240'000'000.0,
+                  "PASS 42.1e: VX_PF_FITQ_IMMA=0 must revert pf_workspace_bytes to legacy non-IMMA PB/PG/yfx sizing (>240 MB delta)");
+          }
+          {
+            ScopedEnv force_q8("VX_PF_Q8_IMMA", "1");
+            const double ws_sm80_q8 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0, false, "80,86");
+            check(ws_sm80_q8 == ws_sm86_hi,
+                  "PASS 42.1e: VX_PF_Q8_IMMA=1 on sm_80 must explicitly budget Q8 IMMA workspace matching sm_86");
+          }
+          {
+            ScopedEnv disable_q8("VX_PF_Q8_IMMA", "0");
+            const double ws_sm86_no_q8 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
+            check(ws_sm86_no_q8 == ws_sm80_hi,
+                  "PASS 42.1e: VX_PF_Q8_IMMA=0 on sm_86 must omit Q8 IMMA workspace matching sm_80 default");
+          }
+          {
+            ScopedEnv disable_gdn("VX_PF_AMPERE_GDN", "0");
+            const double ws_sm80_no_gdn = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0, false, "80,86");
+            check(ws_sm80_no_gdn < ws_sm80_hi - 5'000'000.0,
+                  "PASS 42.1e: VX_PF_AMPERE_GDN=0 must remove Ampere GDN scratch slice from budget");
+          }
+        } else {
+          // Non-Ampere packs (portable / volta / blackwell): Ampere external workspaces stay inactive across all CCs & env toggles
+          check(ws_sm80_hi == ws_sm70_hi && ws_sm86_hi == ws_sm70_hi && ws_sm89_hi == ws_sm70_hi && ws_sm90_hi == ws_sm70_hi,
+                "PASS 42.1c (non-Ampere pack): pf_workspace_bytes must stay strictly on legacy workspace sizing across all CCs");
+          {
+            ScopedEnv force_q8("VX_PF_Q8_IMMA", "1");
+            ScopedEnv disable_imma("VX_PF_FITQ_IMMA", "0");
+            ScopedEnv disable_gdn("VX_PF_AMPERE_GDN", "0");
+            const double ws_env_86 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
+            check(ws_env_86 == ws_sm70_hi,
+                  "PASS 42.1e (non-Ampere pack): Ampere workspace env toggles must leave non-Ampere budget invariant");
+          }
+        }
+      }
+
+      // 42.2: Strict arch_traits_for & pf_use_sm86_opt_cc branch isolation for sm_80 (A100 / CMP 170HX) vs sm_86/87/89/120
+      {
+        const struct { int maj; int minr; bool expect_sm86_opt; } cases[] = {
+            {6, 1, false}, {7, 0, false}, {7, 5, false}, {8, 0, false},
+            {8, 6, true},  {8, 7, true},  {8, 9, true},
+            {9, 0, false}, {10, 0, false}, {12, 0, true},
+        };
+        for (const auto& c : cases) {
+          const int cc = c.maj * 10 + c.minr;
+          const bool trait_opt = (cc >= 80) && vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+          const bool host_opt = vx::gpu::pf_host::pf_use_sm86_opt_cc(c.maj, c.minr);
+          check(trait_opt == c.expect_sm86_opt && host_opt == c.expect_sm86_opt,
+                "PASS 42.2: pf_use_sm86_opt_cc and arch_traits_for(cc*10) must agree and strictly isolate sm_80/90/100 from sm_86/87/89/120");
+        }
+      }
+
+      // 42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB with Stage A1 unified pf_2buf_bytes
+      {
+        auto make_dc_in = [](uint64_t avail_vram) {
+          VramBudgetInput v{};
+          v.vram_avail_bytes = avail_vram;
+          v.dense_bytes = 3'380'000'000ULL;
+          v.dense_rq_eligible_bytes = 1'490'000'000ULL;
+          v.head_rq_eligible_bytes = 540'000'000ULL;
+          v.routed_expert_bytes = 16'650'000'000ULL;
+          v.kv_fp16_bytes = 600'000'000ULL;
+          v.gdn_state_fp32_bytes = 236'000'000ULL;
+          v.runtime_fixed_bytes = 800'000'000ULL;
+          v.pf_2buf_bytes = 2'110'000'000ULL;  // Stage A1 unified 16K workspace
+          v.pf_1buf_bytes = 1'695'000'000ULL;
+          v.draft_full_bytes = 1'250'000'000ULL;
+          v.draft_emb_savings = 680'000'000ULL;
+          v.draft_cb_savings = 310'000'000ULL;
+          return v;
+        };
+        const auto p_a100 = compute_vram_budget_plan(make_dc_in(80'000'000'000ULL));
+        const auto p_cmp = compute_vram_budget_plan(make_dc_in(64'000'000'000ULL));
+        check(p_a100.max_rung_applied == 0 && !p_a100.pf_1buf && p_a100.kv_mode == vx::KvMode::F16 &&
+                  p_cmp.max_rung_applied == 0 && !p_cmp.pf_1buf && p_cmp.kv_mode == vx::KvMode::F16,
+              "PASS 42.3: A100 80GB and CMP 170HX 64GB must remain Tier 0 (max_rung=0, F16 KV, 2-buf) with Stage A1 pf_2buf_bytes");
+      }
+
+      std::puts("PASS 42 Track A sm_86 prefill invariants (unified FITQ IMMA workspace savings, sm_80/sm_86 arch_traits isolation, Tier 0 invariance) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

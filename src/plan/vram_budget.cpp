@@ -496,8 +496,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       p2.bufs = 2;
       gpu::PfConfig p1 = p2;
       p1.bufs = 1;
-      vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p2, eff_ctx, eff_slots));
-      vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p1, eff_ctx, eff_slots));
+      const int eff_cc_maj = opts.cc_major > 0 ? opts.cc_major : 8;
+      const int eff_cc_min = opts.cc_major > 0 ? opts.cc_minor : 0;
+      vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p2, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
+      vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p1, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
       double layer_max = 0.0;
       for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
       const PfBufEnv pbe = resolve_pf_buf_env(layer_max, opts.avail_vram_bytes);
