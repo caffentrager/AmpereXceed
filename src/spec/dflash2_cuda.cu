@@ -1782,7 +1782,11 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
                         int vocab_size, int max_req_slots, int max_context,
-                        int target_body_layers) {
+                        int target_body_layers,
+                        const ModelFootprintHint& model_hint_override,
+                        int target_ep_world,
+                        const DraftPlanOverride& draft_plan,
+                        const std::vector<int>& tp_group_devices) {
   if (!enabled()) return nullptr;
   int prev = -1;
   cudaGetDevice(&prev);
@@ -1976,18 +1980,65 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
       s->nonblock_handoff = false;
     }
+    // Build dynamic ModelFootprintHint from the target GGUF/stage so drafter VRAM tiering (host_emb, host_cb,
+    // q4, 128k vs 64k) adapts automatically to actual loaded model size vs GPU VRAM (no hardcoded GB walls).
+    ModelFootprintHint base_model_hint = model_hint_override;
+    const int ep_div = std::max(1, target_ep_world);
+    if (base_model_hint.total_model_vram_bytes == 0) {
+      uint64_t dense_b = 0, exp_b = 0;
+      for (const auto* ti : mf.tensors()) {
+        if (!ti) continue;
+        const std::string_view nm(ti->name);
+        if (nm.find("token_embd") != std::string_view::npos || nm.find("ple") != std::string_view::npos) continue;
+        if (nm.find("_exps") != std::string_view::npos || nm.find("ffn_gate_exp") != std::string_view::npos ||
+            nm.find("ffn_up_exp") != std::string_view::npos || nm.find("ffn_down_exp") != std::string_view::npos) {
+          exp_b += ti->nbytes;
+        } else {
+          dense_b += ti->nbytes;
+        }
+      }
+      int tp_div = ep_div;
+      if (const char* ew = std::getenv("VX_TP_EP_WORLD"); ew && *ew) tp_div = std::max(tp_div, std::atoi(ew));
+      base_model_hint.dense_bytes = dense_b / static_cast<uint64_t>(tp_div);
+      base_model_hint.routed_expert_bytes = exp_b / static_cast<uint64_t>(tp_div);
+      base_model_hint.total_model_vram_bytes = base_model_hint.dense_bytes + base_model_hint.routed_expert_bytes;
+    }
+    auto is_dedicated_aux_dev = [&](int d_dev) -> bool {
+      if (!tp_group_devices.empty()) {
+        return std::find(tp_group_devices.begin(), tp_group_devices.end(), d_dev) == tp_group_devices.end();
+      }
+      return d_dev != s->target_device && ep_div <= 1;
+    };
+    auto hint_for_draft_dev = [&](int d_dev) -> ModelFootprintHint {
+      // Dedicated auxiliary card (outside target / TP group): holds only the drafter, zero target weights.
+      if (is_dedicated_aux_dev(d_dev)) {
+        ModelFootprintHint aux{};
+        aux.total_model_vram_bytes = 1ULL;
+        aux.non_draft_overhead_bytes = 512'000'000ULL;
+        return aux;
+      }
+      return base_model_hint;
+    };
+    auto plan_for_draft_dev = [&](int d_dev) -> DraftPlanOverride {
+      return is_dedicated_aux_dev(d_dev) ? DraftPlanOverride{} : draft_plan;
+    };
+    const ModelFootprintHint model_hint = hint_for_draft_dev(s->draft_device);
+    const DraftPlanOverride plan_ov1 = plan_for_draft_dev(s->draft_device);
     const bool auto_vocab_enable = s->vocab_file.empty() && !vocab_explicit_off;
     bool prefer_128k = true;
     std::filesystem::path gdir;
     if (auto_vocab_enable) {
-      // Auto-discover EN+KO 128K compact vocab (>=10 GB physical VRAM on draft_device) or 64K fallback,
-      // deferred into DFlash2Engine::init() once effective kActiveVocab is finalized (matching split_plan.cpp).
-      cudaDeviceProp dprop{};
-      const uint64_t phys_b = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
-                                  ? static_cast<uint64_t>(dprop.totalGlobalMem)
-                                  : 0ULL;
-      const uint64_t eff_vram_b = effective_draft_vram_bytes(s->draft_device, phys_b);
-      prefer_128k = (eff_vram_b == 0 || eff_vram_b >= kPrefer128kVramBytes);
+      // Auto-discover EN+KO 128K compact vocab or 64K fallback from resolved VramBudgetPlan or dynamic model footprint.
+      if (plan_ov1.active) {
+        prefer_128k = plan_ov1.prefer_128k;
+      } else {
+        cudaDeviceProp dprop{};
+        const uint64_t phys_b = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
+                                    ? static_cast<uint64_t>(dprop.totalGlobalMem)
+                                    : 0ULL;
+        const uint64_t eff_vram_b = effective_draft_vram_bytes(s->draft_device, phys_b);
+        prefer_128k = auto_prefer_128k_vocab(eff_vram_b, model_hint);
+      }
       gdir = mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     }
     auto resolve_unique_gguf_tensor_name = [](const gguf::ModelFiles& f, const std::string& base) -> std::string {
@@ -2022,7 +2073,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
     s->engine->init(s->draft_device, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs,
-                    s->vocab, gdir, auto_vocab_enable, prefer_128k);
+                    s->vocab, gdir, auto_vocab_enable, prefer_128k, model_hint, plan_ov1);
     s->vocab_file = s->engine->resolved_vocab_file;
     bool cfg_has_bs = false;
     if (!bs_explicit) {
@@ -2104,7 +2155,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Optional 2nd DFlash2 GPU (e.g. A1 in 4+2 hybrid!)
       if (s->draft_device2 >= 0) {
         s->engine2 = std::make_unique<DFlash2Engine>();
-        s->engine2->init(s->draft_device2, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, 1, s->vocab);
+        s->engine2->init(s->draft_device2, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, 1,
+                         s->vocab, {}, false, true, hint_for_draft_dev(s->draft_device2),
+                         plan_for_draft_dev(s->draft_device2));
         D2_CK(cudaSetDevice(s->draft_device2));
         D2_CK(cudaEventCreateWithFlags(&s->ingest_done_ev2, cudaEventDisableTiming));
         s->worker2_thr = std::thread([s] { s->worker2_loop(); });
@@ -2117,16 +2170,17 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const auto& tl = s->tap_cfg.layers;
     std::fprintf(stderr,
-                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d q4=%d host_emb=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
+                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d(ring=%d) dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d q4=%d host_emb=%d host_cb=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
                  s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(),
                  s->tap_cfg.attn_mix ? "attn_mix" : "hc4_mean",
                  tl[0], tl[1], tl[2], tl[3], tl[4],
-                 s->max_ctx, s->is_dmtp ? 1 : 0,
+                 s->max_ctx, s->engine->kv_ring_cap, s->is_dmtp ? 1 : 0,
                  s->engine->kv_slots,
                  s->dmtp_p2p_ok ? 1 : 0, s->dmtp_early_kick ? 1 : 0, s->dmtp_bucket_cost ? 1 : 0,
                  s->dmtp_min_t1_p, s->dmtp_min_t1_p_relax,
                  s->engine->vocab_head,
                  s->use_q8 ? 1 : 0, s->engine->quant_q4_mode, s->engine->emb_is_host_mapped ? 1 : 0,
+                 s->engine->cb_is_host_mapped ? 1 : 0,
                  s->block_size, s->cutoff_mode, s->gamma, s->gamma_relax,
                  s->gamma_hyb, s->gamma_hyb_relax, s->gamma_dmtp, s->gamma_dmtp_relax, s->dmtp_full ? 1 : 0,
                  s->t0_ms, s->trow_ms, s->legacy_cost ? 1 : 0,
@@ -2862,6 +2916,11 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
         }
         s->draft_inflight = false;
         s->engine->reset_slot(kv_slot);
+      } else if (positions[0] > 0 && !s->engine->kv_ring_covers(kv_slot, positions[0])) {
+        s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+        s->slot_kv_end[static_cast<size_t>(req)] = 0;
+        s->engine->reset_slot(kv_slot);
+        return;
       }
       if (kv_slot >= 0 && kv_slot < kMaxBatchReqs) s->engine->slot_ctx_len[kv_slot] = positions[0];
       if (kv_slot == 0) s->engine->ctx_len = positions[0];
@@ -3003,6 +3062,11 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
             s->engine2->reset();
           }
         }
+      } else if (positions[0] > 0 && !s->engine->kv_ring_covers(kv_slot, positions[0])) {
+        s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+        s->slot_kv_end[static_cast<size_t>(req)] = 0;
+        s->engine->reset_slot(kv_slot);
+        return;
       }
       if (kv_slot >= 0 && kv_slot < kMaxBatchReqs) s->engine->slot_ctx_len[kv_slot] = positions[0];
       if (kv_slot == 0) s->engine->ctx_len = positions[0];

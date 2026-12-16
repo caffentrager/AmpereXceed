@@ -877,6 +877,16 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
           const uint4 val = valid ? kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
           *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
         }
+      } else if constexpr (KvTypes<KM>::is_q4) {
+        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
+        const uint8_t* src = is_v ? p.v_as<const uint8_t>() : p.k_as<const uint8_t>();
+        const uint8_t* sc = is_v ? p.v_scale_u8() : p.k_scale_u8();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int col = u * 64 + sl * 8;
+          const uint4 val = valid ? kvq4_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
+        }
       } else {
         const __half* base_h = is_v ? p.v_as<const __half>() : p.k_as<const __half>();
         const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
@@ -887,7 +897,7 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
         }
       }
     }
-    if constexpr (!KvTypes<KM>::is_int8) {
+    if constexpr (!KvTypes<KM>::is_quantized) {
       cp_async_commit();
       cp_async_wait<0>();
     }
@@ -953,7 +963,7 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
 
     // 3. Stage V[32][256] while preparing in-register softmax? Launch stage_kv(V), then compute softmax after or before!
     //    For F16 cp.async we can issue cp.async BEFORE softmax so V loads overlap 100% with exp2f + O-rescale!
-    if constexpr (!KvTypes<KM>::is_int8) {
+    if constexpr (!KvTypes<KM>::is_quantized) {
 #pragma unroll
       for (int pass = 0; pass < 2; ++pass) {
         const int tok_local = pass * 16 + w * 4 + sg;
@@ -1054,7 +1064,7 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
     l0 = fmaf(l0, alpha0, sum0);
     l1 = fmaf(l1, alpha1, sum1);
 
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_wait<0>();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_wait<0>();
     __syncthreads();  // V[32][256] ready in sm.kv
 
     // 5. O += P * V via hardware ldmatrix.x4.trans directly on row-major V
@@ -1190,6 +1200,16 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
           const uint4 val = valid ? kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
           *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
         }
+      } else if constexpr (KvTypes<KM>::is_q4) {
+        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
+        const uint8_t* src = is_v ? p.v_as<const uint8_t>() : p.k_as<const uint8_t>();
+        const uint8_t* sc = is_v ? p.v_scale_u8() : p.k_scale_u8();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int col = u * 64 + sl * 8;
+          const uint4 val = valid ? kvq4_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
+        }
       } else {
         const __half* base_h = is_v ? p.v_as<const __half>() : p.k_as<const __half>();
         const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
@@ -1200,7 +1220,7 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
         }
       }
     }
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_commit();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_commit();
   };
 
   // Prefetch chunk 0 K while staging Q
@@ -1266,7 +1286,7 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
 
   for (int c0 = 0; c0 < n; c0 += BC) {
     const int nh = min(BC, n - c0);
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_wait<0>();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_wait<0>();
     __syncthreads();  // K[c0] ready & previous P*V done with V
 
     // Prefetch V[c0] in background while computing Q*K^T + softmax
@@ -1347,7 +1367,7 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
     const float a0 = (m_old0 == -INFINITY) ? 0.f : exp2f(m_old0 - m_new0);
     const float a1 = (m_old1 == -INFINITY) ? 0.f : exp2f(m_old1 - m_new1);
 
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_wait<0>();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_wait<0>();
     __syncthreads();  // V[c0], sm.ph, sm.l_w all ready; all warps done reading K[c0]
 
     // Update running mrow, lsum (warp 0 lanes 0..15; consumed next chunk after top __syncthreads())
@@ -1481,6 +1501,16 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
           const uint4 val = valid ? kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
           *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
         }
+      } else if constexpr (KvTypes<KM>::is_q4) {
+        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
+        const uint8_t* src = is_v ? p.v_as<const uint8_t>() : p.k_as<const uint8_t>();
+        const uint8_t* sc = is_v ? p.v_scale_u8() : p.k_scale_u8();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int col = u * 64 + sl * 8;
+          const uint4 val = valid ? kvq4_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
+        }
       } else {
         const __half* base_h = is_v ? p.v_as<const __half>() : p.k_as<const __half>();
         const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
@@ -1491,7 +1521,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
         }
       }
     }
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_commit();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_commit();
   };
 
   if (n > 0) issue_load_kv(0, sm.k, false);
@@ -1546,7 +1576,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
 
   for (int c0 = 0; c0 < n; c0 += BC) {
     const int nh = min(BC, n - c0);
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_wait<0>();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_wait<0>();
     __syncthreads();
 
     issue_load_kv(c0, sm.v, true);
@@ -1608,7 +1638,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
     const float a0 = (m_old0 == -INFINITY) ? 0.f : exp2f(m_old0 - m_new0);
     const float a1 = (m_old1 == -INFINITY) ? 0.f : exp2f(m_old1 - m_new1);
 
-    if constexpr (!KvTypes<KM>::is_int8) cp_async_wait<0>();
+    if constexpr (!KvTypes<KM>::is_quantized) cp_async_wait<0>();
     __syncthreads();
 
     if (tid < 16) {
@@ -1681,18 +1711,26 @@ inline void ensure_qsa_ampere_smem_attrs(int optin_smem) {
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::F16, true>), sizeof(PfFa2DenseSmem<true>));
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, false>), sizeof(PfFa2DenseSmem<false>));
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, true>), sizeof(PfFa2DenseSmem<true>));
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Q4, false>), sizeof(PfFa2DenseSmem<false>));
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Q4, true>), sizeof(PfFa2DenseSmem<true>));
 #define X_QSA_SP(G_)                                                                                                 \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::F16, false>),             \
            sizeof(PfQsaSparseSmem<false>));                                                                          \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Int8, false>),            \
            sizeof(PfQsaSparseSmem<false>));                                                                          \
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Q4, false>),              \
+           sizeof(PfQsaSparseSmem<false>));                                                                          \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::F16, true>),              \
            sizeof(PfQsaSparseSmem<true>));                                                                           \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Int8, true>),             \
            sizeof(PfQsaSparseSmem<true>));                                                                           \
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Q4, true>),               \
+           sizeof(PfQsaSparseSmem<true>));                                                                           \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_bc64_ampere_kernel<G_, vx::KvMode::F16>),               \
            sizeof(PfQsaSparse64Smem));                                                                               \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_bc64_ampere_kernel<G_, vx::KvMode::Int8>),              \
+           sizeof(PfQsaSparse64Smem));                                                                               \
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_bc64_ampere_kernel<G_, vx::KvMode::Q4>),                \
            sizeof(PfQsaSparse64Smem));
   X_QSA_SP(2) X_QSA_SP(4) X_QSA_SP(6) X_QSA_SP(8) X_QSA_SP(12)
 #undef X_QSA_SP
@@ -1704,7 +1742,7 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
                                   const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, float* att,
                                   bool hilo) {
   if (!pf_ampere_qsa_enabled() || cc_major < 8 || d.hd != 256 || n_rows <= 0) return false;
-  if (p.kv_mode != vx::KvMode::F16 && p.kv_mode != vx::KvMode::Int8) return false;
+  if (p.kv_mode != vx::KvMode::F16 && p.kv_mode != vx::KvMode::Int8 && p.kv_mode != vx::KvMode::Q4) return false;
   if (d.kv_heads <= 0 || (d.q_heads % d.kv_heads) != 0) return false;
   const int G = d.q_heads / d.kv_heads;
   if (G != 2 && G != 4 && G != 6 && G != 8 && G != 12) return false;
@@ -1728,12 +1766,19 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
       else
         pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::F16, false><<<g_fa2, 128, fa2_smem, s>>>(
             hdr, rows, slots, p, ql, q, qg, d, att, n_rows);
-    } else {
+    } else if (p.kv_mode == vx::KvMode::Int8) {
       if (hilo)
         pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, true><<<g_fa2, 128, fa2_smem, s>>>(
             hdr, rows, slots, p, ql, q, qg, d, att, n_rows);
       else
         pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, false><<<g_fa2, 128, fa2_smem, s>>>(
+            hdr, rows, slots, p, ql, q, qg, d, att, n_rows);
+    } else {
+      if (hilo)
+        pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Q4, true><<<g_fa2, 128, fa2_smem, s>>>(
+            hdr, rows, slots, p, ql, q, qg, d, att, n_rows);
+      else
+        pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Q4, false><<<g_fa2, 128, fa2_smem, s>>>(
             hdr, rows, slots, p, ql, q, qg, d, att, n_rows);
     }
     return true;
@@ -1765,7 +1810,7 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
       else                                                                                                           \
         pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::F16, false><<<g_sp, 128, sp_smem, s>>>(                     \
             hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
-    } else {                                                                                                         \
+    } else if (p.kv_mode == vx::KvMode::Int8) {                                                                      \
       if (use_bc64)                                                                                                  \
         pf_qsa_attn_sparse_bc64_ampere_kernel<G_, vx::KvMode::Int8><<<g_sp, 256, sp_smem, s>>>(                      \
             hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
@@ -1774,6 +1819,16 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
             hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
       else                                                                                                           \
         pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Int8, false><<<g_sp, 128, sp_smem, s>>>(                    \
+            hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
+    } else {                                                                                                         \
+      if (use_bc64)                                                                                                  \
+        pf_qsa_attn_sparse_bc64_ampere_kernel<G_, vx::KvMode::Q4><<<g_sp, 256, sp_smem, s>>>(                        \
+            hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
+      else if (hilo)                                                                                                 \
+        pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Q4, true><<<g_sp, 128, sp_smem, s>>>(                       \
+            hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
+      else                                                                                                           \
+        pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Q4, false><<<g_sp, 128, sp_smem, s>>>(                      \
             hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);                                         \
     }                                                                                                                \
     return true;

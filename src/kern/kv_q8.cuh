@@ -77,6 +77,62 @@ __device__ __forceinline__ uint4 kvq8_half8(const int8_t* codes, const __half* s
   return make_uint4(pair(0), pair(1), pair(2), pair(3));
 }
 
+// Quantize a lane's 8 query dims into a 64-element (8-lane subgroup) symmetric int8 vector + fp32 subgroup scale
+// for vectorized __dp4a INT8 KV attention (replaces 96 fp32 qv regs with 36 regs and removes I2F/FMUL from the K loop).
+__device__ __forceinline__ void kvq8_quant_q_sub64(const float (&qf)[8], int2& q_i8, float& q_scale) {
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(qf[i]));
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 8));
+  const float s = (isfinite(amax) && amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  const float inv = s > 0.0f ? (1.0f / s) : 0.0f;
+  q_scale = s;
+  uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int q0 = s > 0.0f ? __float2int_rn(qf[i] * inv) : 0;
+    q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+    w0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) << (8 * i));
+    int q1 = s > 0.0f ? __float2int_rn(qf[4 + i] * inv) : 0;
+    q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+    w1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << (8 * i));
+  }
+  q_i8.x = static_cast<int>(w0);
+  q_i8.y = static_cast<int>(w1);
+}
+
+// Load raw 8 int8 K codes + fp32 subgroup scale without per-element I2F/FMUL dequantization.
+__device__ __forceinline__ void kvq8_load8_raw(const int8_t* codes, const __half* scales, int64_t e,
+                                               uint2& k_raw, float& k_scale) {
+  k_raw = __ldg(reinterpret_cast<const uint2*>(codes + e));
+  const float s_raw = __half2float(__ldg(scales + (e >> 6)));
+  k_scale = isfinite(s_raw) ? s_raw : 0.0f;
+}
+
+// Warp-level 256-dim dot product via __dp4a over four 64-element (8-lane) scale groups.
+__device__ __forceinline__ float kvq8_dot_dp4a_sub64(int2 q_i8, float q_scale, uint2 k_raw, float k_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+  int dot = __dp4a(q_i8.x, static_cast<int>(k_raw.x), 0);
+  dot = __dp4a(q_i8.y, static_cast<int>(k_raw.y), dot);
+#else
+  int dot = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    dot += static_cast<int>(static_cast<int8_t>((q_i8.x >> (8 * i)) & 0xff)) *
+           static_cast<int>(static_cast<int8_t>((k_raw.x >> (8 * i)) & 0xff));
+    dot += static_cast<int>(static_cast<int8_t>((q_i8.y >> (8 * i)) & 0xff)) *
+           static_cast<int>(static_cast<int8_t>((k_raw.y >> (8 * i)) & 0xff));
+  }
+#endif
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o, 8);
+  float gsum = static_cast<float>(dot) * (q_scale * k_scale);
+  gsum += __shfl_xor_sync(0xffffffffu, gsum, 8);
+  gsum += __shfl_xor_sync(0xffffffffu, gsum, 16);
+  return gsum;
+}
+
 // FP8 (e4m3) KV conversion & cache helpers (hardware cvt on sm_89+, exact software e4m3 on sm_70)
 __device__ __forceinline__ uint16_t kvfp8_pack2(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890

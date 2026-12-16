@@ -92,11 +92,21 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   const uint64_t kv_page = static_cast<uint64_t>(std::max(c.kv_page, 1));
   const uint64_t ctx = static_cast<uint64_t>(std::max(c.ctx, 0));
   const uint64_t reqs = static_cast<uint64_t>(std::max(c.requests, 0));
-  const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) *
-                      (static_cast<uint64_t>(std::max(s.key_len, 0)) * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
-                       static_cast<uint64_t>(std::max(s.value_len, 0)) * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +
-                       (static_cast<uint64_t>(std::max(s.key_len, 0)) + static_cast<uint64_t>(std::max(s.value_len, 0))) / 64 *
-                           static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0)));  // kv_q8 patch
+  const uint64_t kl = static_cast<uint64_t>(std::max(s.key_len, 0));
+  const uint64_t vl = static_cast<uint64_t>(std::max(s.value_len, 0));
+  uint64_t kv_per_head = 0;
+  if (c.kv_mode.has_value()) {
+    kv_per_head = kv_k_span_bytes(*c.kv_mode, kl) + kv_v_span_bytes(*c.kv_mode, vl) +
+                  kv_scale_span_bytes(*c.kv_mode, kl) + kv_scale_span_bytes(*c.kv_mode, vl);
+  } else if (c.kv_k_bytes == 0 && c.kv_v_bytes == 0 && c.kv_group_scale_bytes == 4) {
+    kv_per_head = kv_k_span_bytes(KvMode::Q4, kl) + kv_v_span_bytes(KvMode::Q4, vl) +
+                  kv_scale_span_bytes(KvMode::Q4, kl) + kv_scale_span_bytes(KvMode::Q4, vl);
+  } else {
+    kv_per_head = kl * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
+                  vl * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +
+                  (kl + vl) / 64 * static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0));
+  }
+  const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) * kv_per_head;
   const uint64_t ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
                                                            : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
   b.kv_per_token = kv + ix;
@@ -199,6 +209,17 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   in.state_bytes = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
   in.hit_curve = default_hit_curve();
   in.hit_curve_label = "replay routing traces, short context [exploratory]";
+  return in;
+}
+
+Inputs inputs_from_model(const model::ModelBinding& mb, KvMode kv_mode) {
+  Inputs in = inputs_from_model(mb, kv_k_bytes(kv_mode), kv_v_bytes(kv_mode));
+  StateConfig kc;
+  kc.set_kv(kv_mode);
+  kc.n_used = mb.hp.n_expert_used;
+  kc.n_expert = mb.hp.n_expert;
+  const StateBytes sb = state_bytes(state_shape(mb), kc);
+  in.kv_bytes_per_token = sb.kv_per_token;
   return in;
 }
 

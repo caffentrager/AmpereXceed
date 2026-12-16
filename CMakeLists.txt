@@ -550,6 +550,7 @@ add_library(vxhost STATIC
   src/model/qwen4exp.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
+  src/plan/vram_budget.cpp
   src/plan/loss_identity.cpp
   src/plan/loss_provenance.cpp
   src/ref/ref_model.cpp

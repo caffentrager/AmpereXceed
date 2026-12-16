@@ -46,6 +46,8 @@
 #include "vision/vision_model.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
@@ -97,7 +99,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -110,7 +112,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel"};
+    "stages", "split", "parallel", "draft", "prefill-ws-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -135,18 +137,22 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
           if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
           return std::nullopt;
         };
+        auto set_bool01 = [&](const std::string& v) {
+          if (key == "no-drafter" && v == "0") a.opt.erase(key);
+          else a.opt[key] = v;
+        };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = norm_bool01(*eq_val)) set_bool01(*nb);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
           if (auto nb = norm_bool01(argv[k + 1])) {
-            a.opt[key] = *nb;
+            set_bool01(*nb);
             ++k;
           } else {
-            a.opt[key] = "1";
+            set_bool01("1");
           }
         } else {
-          a.opt[key] = "1";
+          set_bool01("1");
         }
       } else if (flags.count(key)) {
         if (!eq_val.has_value()) {
@@ -173,6 +179,7 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
       a.pos.push_back(s);
     }
   }
+  plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
 }
 
@@ -438,7 +445,7 @@ int cmd_probe(const Args& a) {
 // ---- plan ---------------------------------------------------------------------------------------
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
-    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
+    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::optional<vx::KvMode> explicit_kv;
@@ -447,7 +454,7 @@ int cmd_plan(const Args& a) {
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = vx::parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
       }
     }
   }
@@ -459,6 +466,8 @@ int cmd_plan(const Args& a) {
   sel.mode = mode_str == "exact" ? kern::Mode::Exact
            : mode_str == "reproducible" ? kern::Mode::Reproducible
            : kern::Mode::Default;
+  sel.verify = a.has("verify") && a.get("verify", "0") != "0";
+  sel.require_batch_invariance = a.has("reproducible") && a.get("reproducible", "0") != "0";
   kern::validate_selection_csv(a.get("opt-in"), a.has("opt-in"), a.get("disable"), a.has("disable"));
   if (a.has("opt-in")) {
     sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
@@ -470,13 +479,13 @@ int cmd_plan(const Args& a) {
     }
   }
   kern::validate_selection_options(sel);
-  const vx::KvMode km = gpu::resolve_kv_mode(sel, explicit_kv);
-  auto in = plan::inputs_from_model(mb, vx::kv_k_bytes(km), vx::kv_v_bytes(km));
+  const bool kv_cli_set = explicit_kv.has_value();
+  const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, kv_cli_set);
+  vx::KvMode km = rkv.mode;
+  auto in = plan::inputs_from_model(mb, km);
   {
     plan::StateConfig kc;
-    kc.kv_k_bytes = vx::kv_k_bytes(km);
-    kc.kv_v_bytes = vx::kv_v_bytes(km);
-    kc.kv_group_scale_bytes = vx::kv_group_scale_bytes(km);
+    kc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }
@@ -526,24 +535,42 @@ int cmd_plan(const Args& a) {
       if (est_hbm > 0.0) in.bw_hbm = est_hbm;
     }
   }
+  int min_cc_major = 8, min_cc_minor = 0;
+  std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
     const auto r = run_probe(a);
+    std::vector<int> sel_devs;
+    if (!a.has("cards")) {
+      const std::string st_s = a.get("stages", "");
+      const std::string dv_s = a.get("device", "");
+      sel_devs = plan::resolve_cli_selected_gpu_indices(
+          a.has("stages") ? std::optional<std::string_view>(st_s) : std::nullopt,
+          a.has("device") ? std::optional<std::string_view>(dv_s) : std::nullopt,
+          r.gpus);
+    }
+    auto dev_selected = [&](int dev_idx) -> bool {
+      return sel_devs.empty() || std::find(sel_devs.begin(), sel_devs.end(), dev_idx) != sel_devs.end();
+    };
     double est_hbm = 0.0;
+    bool have_cc = false;
     for (const auto& g : r.gpus) {
-      if (g.error.empty()) {
+      if (g.error.empty() && dev_selected(g.index)) {
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
                                         g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
+        if (g.cc_major > 0 && (!have_cc || g.cc_major < min_cc_major || (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor))) {
+          min_cc_major = g.cc_major;
+          min_cc_minor = g.cc_minor;
+          have_cc = true;
+        }
       }
     }
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
-        if (g.error.empty()) {
-          const uint64_t raw_free = g.vram_free > 0 ? g.vram_free : g.vram_total;
+        if (g.error.empty() && dev_selected(g.index)) {
           const uint64_t eff_vram =
-              g.driver_model == "WDDM"
-                  ? std::min<uint64_t>(raw_free, static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(g.vram_total)))
-                  : raw_free;
+              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+          probed_card_devs.push_back(g.index);
         }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
       const auto rp = platform::ram_probe();
@@ -554,6 +581,7 @@ int cmd_plan(const Args& a) {
       if (m.node < 0) in.bw_cpu = m.read_gbs * 0.55;  // estimated engine-side share of streaming bandwidth
     double h2d = 0.0, probed_hbm = 0.0;
     for (const auto& l : r.links) {
+      if (!dev_selected(l.gpu)) continue;
       h2d = std::max(h2d, l.h2d_gbs);
       if (l.hbm_gbs > 0.0) probed_hbm = std::max(probed_hbm, l.hbm_gbs);
     }
@@ -566,6 +594,40 @@ int cmd_plan(const Args& a) {
     if (in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
+  {
+    const std::string track_off_s = a.get("track-off", "none");
+    const std::string pf_ws_s = a.get("prefill-ws-mb", "");
+    const std::string draft_s = a.get("draft", "");
+    const std::string par_s = a.get("parallel", "");
+    plan::CliVramPlanInputs cli_vp{};
+    cli_vp.slots = in.requests;
+    cli_vp.ctx = in.ctx;
+    cli_vp.cli_kv = explicit_kv;
+    cli_vp.cli_kv_was_set = kv_cli_set;
+    cli_vp.no_prefill = a.has("no-prefill") && a.get("no-prefill", "0") != "0";
+    cli_vp.track_off = track_off_s;
+    if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
+    cli_vp.no_drafter = a.has("no-drafter");
+    if (a.has("draft")) cli_vp.draft_opt = draft_s;
+    cli_vp.parallel_opt = par_s;
+    cli_vp.cc_major = min_cc_major;
+    cli_vp.cc_minor = min_cc_minor;
+    cli_vp.card_devs = probed_card_devs;
+    const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
+    if (mvp.total_dense_rq_savings > 0) {
+      in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
+    }
+    if (mvp.active && mvp.plan.max_rung_applied > 0) {
+      if (!mvp.kv_explicit && mvp.plan.kv_mode != km) {
+        km = mvp.plan.kv_mode;
+        plan::StateConfig kc_new;
+        kc_new.set_kv(km);
+        const plan::StateBytes sb_new = plan::state_bytes(plan::state_shape(mb), kc_new);
+        if (sb_new.kv_per_token > 0) in.kv_bytes_per_token = sb_new.kv_per_token;
+      }
+      std::printf("plan: [VRAM-PLAN] %s\n", mvp.plan.summary.c_str());
+    }
+  }
   const auto r = plan::compute(in);
   plan::print(in, r);
   plan::BranchInputs policy;
@@ -1993,14 +2055,14 @@ void usage() {
       "vx — " CX_BRAND_NAME "\n"
       "  vx inspect <model.gguf> [--json FILE]          model files: tensors, roles, bytes\n"
       "  vx probe [--no-mem] [--no-link] [--no-gpu] [--cpus LIST] [--model PATH] [--json FILE] [--remeasure]\n"
-      "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--notice] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s]\n"
+      "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--notice] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s]\n"
       "  vx stage-plan <model.gguf> --cards D0,D1,.. | --what-if 16x8,32x8,.. [--max-context N] [--max-requests N] [--keep K]\n"
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
-      "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
-      "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8]\n"
+      "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8|q4]\n"
+      "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8|q4]\n"
       "  vx gpu-kcheck <model.gguf> [--device D] [--rows N]\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--max-active N]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system <text>] [--max-tokens <N>]\n"
+      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--max-active N]\n"
+      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
@@ -2148,7 +2210,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();
@@ -2163,7 +2225,7 @@ int main(int argc, char** argv) {
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
       if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
       }
     }
     if (a.has("opt-in") || a.has("disable")) {

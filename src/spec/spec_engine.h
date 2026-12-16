@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "gpu/engine.h"
+#include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
@@ -104,6 +105,11 @@ struct SpecConfig {
   std::string pp_fallback_draft_vocab;
   bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
   std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
+  // Resolved DFlash2/DMTP policy & per-rank footprint propagated from planner/pipeline -> create_session() -> DFlash2Engine::init().
+  dflash2::DraftPlanOverride dflash2_plan;
+  dflash2::ModelFootprintHint dflash2_model_hint;
+  int dflash2_ep_world = 1;
+  std::vector<int> dflash2_tp_devices;  // CUDA device indices in the terminal TP+EP group (for dedicated-aux detection)
 };
 
 struct RowOut {

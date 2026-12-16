@@ -1090,6 +1090,11 @@ struct MoeStage::Impl {
         const size_t wddm_proc_cap = ::vx::gpu::wddm_proc_cap_bytes(total_b, false);
         const size_t cap_left = wddm_proc_cap > stage_used ? static_cast<size_t>(wddm_proc_cap - stage_used) : 0;
         f0 = std::min(f0, cap_left);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), device) == cudaSuccess) {
+          const uint64_t nvml_free = ::vx::plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) f0 = std::min<size_t>(f0, static_cast<size_t>(nvml_free));
+        }
         if (raw_f0 > f0) wddm_clamped_off = static_cast<double>(raw_f0 - f0);
       }
     }

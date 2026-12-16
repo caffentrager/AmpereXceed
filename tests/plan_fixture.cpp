@@ -4,6 +4,8 @@
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
 #include "offload/s3_registry.h"
@@ -1561,8 +1563,28 @@ int main(int argc, char** argv) {
         } catch (const vx::Error&) {
           i8_no_optin_rejected = true;
         }
-        check(exact_f16_rejected && i8_no_optin_rejected,
-              "PASS 19 (VX-16): resolve_kv_mode must reject --mode exact --kv f16 and --kv i8 without --opt-in kv_int8");
+        bool q4_no_optin_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_def_kv, vx::KvMode::Q4);
+        } catch (const vx::Error&) {
+          q4_no_optin_rejected = true;
+        }
+        auto sel_q4_kv = sel_def_kv;
+        sel_q4_kv.opt_in.push_back("kv_q4");
+        auto sel_repro_q4 = sel_q4_kv;
+        sel_repro_q4.require_batch_invariance = true;
+        bool q4_repro_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_repro_q4, vx::KvMode::Q4);
+        } catch (const vx::Error&) {
+          q4_repro_rejected = true;
+        }
+        check(exact_f16_rejected && i8_no_optin_rejected && q4_no_optin_rejected && q4_repro_rejected &&
+              vx::parse_kv_mode("q4") == vx::KvMode::Q4 &&
+              vx::parse_kv_mode("nvfp4") == vx::KvMode::Q4 &&
+              vx::gpu::resolve_kv_mode(sel_q4_kv) == vx::KvMode::Q4 &&
+              vx::gpu::resolve_kv_mode(sel_q4_kv, vx::KvMode::Q4) == vx::KvMode::Q4,
+              "PASS 19 (VX-16): resolve_kv_mode must reject exact --kv f16, --kv i8/q4 without opt-in, and reproducible --kv q4, while resolving --opt-in kv_q4");
       }
       {
 #if defined(_WIN32)
@@ -1598,11 +1620,10 @@ int main(int argc, char** argv) {
         StateConfig sc{};
         sc.ctx = 4096;
         sc.requests = 2;
-        sc.kv_k_bytes = vx::kv_k_bytes(m);
-        sc.kv_v_bytes = vx::kv_v_bytes(m);
-        sc.kv_group_scale_bytes = vx::kv_group_scale_bytes(m);
+        sc.set_kv(m);
         return state_bytes(qshape, sc);
       };
+      const auto sb_q4 = sb_for(vx::KvMode::Q4);
       const auto sb_i8 = sb_for(vx::KvMode::Int8);
       const auto sb_f16 = sb_for(vx::KvMode::F16);
       const auto sb_k32 = sb_for(vx::KvMode::K32V16);
@@ -1610,7 +1631,10 @@ int main(int argc, char** argv) {
       check(sb_f16.kv_per_token == 26112ULL &&
             sb_k32.kv_per_token == 38400ULL &&
             sb_f32.kv_per_token == 50688ULL &&
+            sb_q4.kv_per_token < sb_i8.kv_per_token &&
+            sb_q4.kv_per_token == 8448ULL &&  // 12 * (4*128 + 4*128/16 + 128) = 8448 B/tok (-71.9% KV payload vs F16)
             sb_i8.kv_per_token > 12000ULL && sb_i8.kv_per_token < sb_f16.kv_per_token &&
+            sb_q4.kv_per_request < sb_i8.kv_per_request &&
             sb_i8.kv_per_request < sb_f16.kv_per_request &&
             sb_f16.kv_per_request < sb_k32.kv_per_request &&
             sb_k32.kv_per_request < sb_f32.kv_per_request,
@@ -4165,11 +4189,25 @@ int main(int argc, char** argv) {
         uint64_t kv2_tot = 0, peak2 = 0, fixed2 = 0;
         const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot, &peak8, &fixed8);
         const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot, &peak2, &fixed2);
-        check(kv8_tot - kv2_tot == (1920ULL << 20) &&
-                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (1920ULL << 20) &&
+        // Default SWA ring (sliding_window=2048 -> ring_cap=4096): 8x4096 -> 640 MiB vs 160 MiB (delta = 480 MiB)
+        check(kv8_tot == (640ULL << 20) && kv2_tot == (160ULL << 20) &&
+                  kv8_tot - kv2_tot == (480ULL << 20) &&
+                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (480ULL << 20) &&
                   vram8 == std::max(fixed8 + kv8_tot, peak8) &&
                   vram2 == std::max(fixed2 + kv2_tot, peak2),
-              "PASS 38.6: 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
+              "PASS 38.6: 8-KV-head vs 2-KV-head SWA-ring steady delta at 8x16384 must be 480 MiB and return max(steady, init_peak)");
+        // Unwindowed (sliding_window=0): full 8x16384 -> 2560 MiB vs 640 MiB (delta = 1920 MiB)
+        auto s8_full = s8; s8_full.sliding_window = 0;
+        auto s2_full = s2; s2_full.sliding_window = 0;
+        uint64_t kv8_f = 0, peak8_f = 0, fixed8_f = 0;
+        uint64_t kv2_f = 0, peak2_f = 0, fixed2_f = 0;
+        const uint64_t vram8_f = vx::spec::dflash2::estimate_engine_vram_bytes(s8_full, vp8, &kv8_f, &peak8_f, &fixed8_f);
+        const uint64_t vram2_f = vx::spec::dflash2::estimate_engine_vram_bytes(s2_full, vp8, &kv2_f, &peak2_f, &fixed2_f);
+        check(kv8_f - kv2_f == (1920ULL << 20) &&
+                  (fixed8_f + kv8_f) - (fixed2_f + kv2_f) > (1920ULL << 20) &&
+                  vram8_f == std::max(fixed8_f + kv8_f, peak8_f) &&
+                  vram2_f == std::max(fixed2_f + kv2_f, peak2_f),
+              "PASS 38.6: unwindowed 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
       }
 
       // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
@@ -4263,10 +4301,16 @@ int main(int argc, char** argv) {
         check(eff_sl == 6, "PASS 38.11: 16x32768 8-head effective_kv_slots must cap at 6 under 4 GiB KV budget");
         vx::spec::dflash2::EngineVramParams vp_32k = vp_fp16;
         vp_32k.max_req_slots = 16; vp_32k.max_ctx = 32768; vp_32k.use_q8 = true;
+        uint64_t kv_32k_swa = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k_swa);
+        check(kv_32k_swa == (1280ULL << 20),
+              "PASS 38.11: 16x32768 8-head SWA-ring KV VRAM must clamp to 16x4096 = 1280 MiB");
+        auto s_fn_full = s_fn;
+        s_fn_full.sliding_window = 0;
         uint64_t kv_32k = 0;
-        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn_full, vp_32k, &kv_32k);
         check(kv_32k == (3840ULL << 20),
-              "PASS 38.11: 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
+              "PASS 38.11: unwindowed 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
       }
 
       // 38.12: DeviceAssignment off-rank vs on-rank check + pinned single-card optimal_serve_kv_budget real fv
@@ -4639,8 +4683,9 @@ int main(int argc, char** argv) {
         vp_8g_vram_emb.host_emb = false;
         const uint64_t tot_8g_vram = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_8g_vram_emb);
         const uint64_t emb_q8_bytes = 248320ULL * (2048ULL / 32ULL) * 34ULL;  // 540,344,320 B
-        check(tot_8g_vram - tot_8g == emb_q8_bytes,
-              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd size (540.34 MB) on Qwen4");
+        // host_emb=true saves exact Q8_0 token_embd (540.34 MB) + 32 MB from compact max_ctx_batch=128 scratch.
+        check(tot_8g_vram - tot_8g == emb_q8_bytes + 32'000'000ULL,
+              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd (540.34 MB) + 32 MB ctx_ws on Qwen4");
 
         vx::spec::dflash2::EngineVramParams vp_12g = vp_8g;
         vp_12g.q4_mode = 0; vp_12g.head_vocab_rows = 131072;
@@ -4673,6 +4718,614 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10/low-vram) verified");
+    }
+
+    // PASS 39: Dynamic Model-Footprint x Available-VRAM Pareto Budget Planner, DFlash2 host_cb/SWA-ring/ModelFootprintHint,
+    // and host_plan !hilo savings (zero hardcoded GPU-size walls; zero regression on A100 / 2x CMP 170HX / small models).
+    {
+      using namespace vx::plan;
+      auto make_qwen4_42bpw_vbi = [](uint64_t avail_b, int sl, int ctx, bool with_d2, bool with_pf,
+                                     uint64_t world_div = 1) -> VramBudgetInput {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = avail_b;
+        in.dense_bytes = 3'550'000'000ULL / world_div;
+        in.dense_rq_eligible_bytes = 1'700'000'000ULL / world_div;
+        in.head_rq_eligible_bytes = 0ULL;  // Q6_K head in 4.2bpw
+        in.routed_expert_bytes = 16'600'000'000ULL / world_div;
+        const uint64_t toks = static_cast<uint64_t>(sl) * static_cast<uint64_t>(ctx);
+        const uint64_t kv_f16_tok = 26112ULL / std::min<uint64_t>(world_div, 2ULL);
+        const uint64_t kv_i8_tok = 14592ULL / std::min<uint64_t>(world_div, 2ULL);
+        const uint64_t kv_q4_tok = 8448ULL / std::min<uint64_t>(world_div, 2ULL);
+        in.kv_fp16_bytes = toks * kv_f16_tok;
+        in.kv_int8_bytes = toks * kv_i8_tok;
+        in.kv_q4_bytes = toks * kv_q4_tok;
+        in.gdn_state_fp32_bytes = static_cast<uint64_t>(sl) * (118'000'000ULL / world_div);
+        in.runtime_fixed_bytes = world_div > 1 ? 1'600'000'000ULL : 650'000'000ULL;
+        if (with_d2) {
+          in.draft_full_bytes = 1'520'000'000ULL;
+          in.draft_emb_savings = 540'344'320ULL;
+          in.draft_cb_savings = 254'279'680ULL;
+          in.draft_q4_head64k_savings = 430'000'000ULL;
+        }
+        if (with_pf) {
+          in.pf_2buf_bytes = 2'350'000'000ULL;
+          in.pf_1buf_bytes = 1'650'000'000ULL;
+        }
+        in.cc_major = 8;
+        in.slots = sl;
+        in.ctx = ctx;
+        return in;
+      };
+
+      // 39.1: A100 40 GiB + Qwen4-35B 4.2bpw -> Tier 0 (Surplus, zero compression)
+      const auto p_a100 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(40ULL << 30, 8, 8192, true, true, 1));
+      check(p_a100.max_rung_applied == 0 && p_a100.surplus_all_resident &&
+                p_a100.kv_mode == vx::KvMode::F16 && !p_a100.pf_1buf &&
+                !p_a100.dflash2_host_emb && !p_a100.dflash2_host_cb && p_a100.dflash2_q4 == 0 &&
+                p_a100.dense_rq == DenseRqAuto::None,
+            "PASS 39.1: A100 40G + Qwen4-35B 4.2bpw must remain Tier 0 surplus (untouched F16/2-buf/HBM)");
+
+      // 39.2: 2x CMP 170HX 16 GiB TP+EP + Qwen4-35B 4.2bpw -> Tier 0 (Surplus, zero compression)
+      const auto p_cmp2 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(16ULL << 30, 8, 8192, true, false, 2));
+      check(p_cmp2.max_rung_applied == 0 && p_cmp2.surplus_all_resident &&
+                p_cmp2.kv_mode == vx::KvMode::F16 && !p_cmp2.dflash2_host_emb && !p_cmp2.dflash2_host_cb,
+            "PASS 39.2: 2x CMP 170HX 16G TP+EP + Qwen4-35B 4.2bpw must remain Tier 0 surplus");
+
+      // 39.3: RTX 3070 8 GiB WDDM (6.92 GiB) + small 4B dense model (2.5 GB) -> Tier 0 (NO hardcoded GB wall!)
+      {
+        VramBudgetInput vbi_4b{};
+        vbi_4b.vram_avail_bytes = 7'430'000'000ULL;
+        vbi_4b.dense_bytes = 2'500'000'000ULL;
+        vbi_4b.routed_expert_bytes = 0ULL;
+        vbi_4b.kv_fp16_bytes = 214'000'000ULL;
+        vbi_4b.kv_int8_bytes = 119'000'000ULL;
+        vbi_4b.kv_q4_bytes = 69'000'000ULL;
+        vbi_4b.runtime_fixed_bytes = 500'000'000ULL;
+        vbi_4b.pf_2buf_bytes = 800'000'000ULL;
+        vbi_4b.pf_1buf_bytes = 500'000'000ULL;
+        vbi_4b.draft_full_bytes = 1'520'000'000ULL;
+        vbi_4b.draft_emb_savings = 540'000'000ULL;
+        vbi_4b.draft_cb_savings = 254'000'000ULL;
+        const auto p_4b = compute_vram_budget_plan(vbi_4b);
+        check(p_4b.max_rung_applied == 0 && p_4b.surplus_all_resident &&
+                  p_4b.kv_mode == vx::KvMode::F16 && !p_4b.pf_1buf && !p_4b.dflash2_host_emb,
+              "PASS 39.3: 8 GiB GPU + small 4B dense model must remain Tier 0 surplus (zero hardcoded GB walls)");
+      }
+
+      // 39.4: RTX 3060 12 GiB WDDM (~11.14 GB) + Qwen4-35B 4.2bpw (2x4096) -> Rung 2 (zero-loss only: F16 KV, 2-buf!)
+      const auto p_3060 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 2, 4096, true, true, 1));
+      check(p_3060.max_rung_applied == 2 && !p_3060.surplus_all_resident &&
+                p_3060.dflash2_host_emb && p_3060.dflash2_host_cb &&
+                p_3060.s3_staging_compact && p_3060.s3_auto_grow && p_3060.ws_lend_async &&
+                p_3060.kv_mode == vx::KvMode::F16 && !p_3060.pf_1buf && p_3060.dense_rq == DenseRqAuto::None,
+            "PASS 39.4: RTX 3060 12G default (2x4096) must stop at Rung 2 (zero-loss drafter/S3 diet, keep F16 KV & 2-buf)");
+
+      // 39.5: RTX 3060 12 GiB WDDM + Qwen4-35B 4.2bpw long-ctx (4x16384 -> 1.71 GB F16 KV) -> Rung 3+ (Int8/Q4 KV)
+      const auto p_3060_lc = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 4, 16384, true, true, 1));
+      check((p_3060_lc.kv_mode == vx::KvMode::Int8 || p_3060_lc.kv_mode == vx::KvMode::Q4) && p_3060_lc.max_rung_applied >= 3,
+            "PASS 39.5: RTX 3060 12G with large KV (4x16384) must dynamically activate KV compression");
+
+      // 39.6: RTX 3070 8 GiB WDDM (6.92 GiB = 7.43 GB) + Qwen4-35B 4.2bpw + DFlash2 (2x4096) -> Rungs 1-5
+      const auto p_3070 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 4096, true, true, 1));
+      check(p_3070.max_rung_applied == 5 &&
+                p_3070.dflash2_host_emb && p_3070.dflash2_host_cb &&
+                p_3070.kv_mode == vx::KvMode::Int8 && p_3070.pf_1buf &&
+                p_3070.dflash2_q4 == 2 && !p_3070.dflash2_prefer_128k &&
+                p_3070.dense_rq == DenseRqAuto::Q5_K &&
+                p_3070.planned_expert_vram_bytes > 1'000'000'000ULL,
+            "PASS 39.6: RTX 3070 8G WDDM + 35B 4.2bpw + DFlash2 must activate Rungs 1-5 and preserve >1 GB expert cache");
+
+      // 39.7: RTX 3070 8 GiB WDDM + Qwen4-35B 4.2bpw long-ctx (2x32768) -> Rung 4 (Q4 KV!)
+      const auto p_3070_q4 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1));
+      check(p_3070_q4.kv_mode == vx::KvMode::Q4 && p_3070_q4.pf_1buf,
+            "PASS 39.7: RTX 3070 8G WDDM + 2x32K context must dynamically step down to KvMode::Q4");
+
+      // 39.8: Tight 5.80 GB (6 GiB laptop / heavy desktop WDDM) -> Rung 5b steps down dense_rq to Q4_K
+      const auto p_tight = compute_vram_budget_plan(make_qwen4_42bpw_vbi(5'800'000'000ULL, 2, 4096, true, true, 1));
+      check(p_tight.dense_rq == DenseRqAuto::Q4_K && p_tight.planned_non_expert_bytes < 5'800'000'000ULL,
+            "PASS 39.8: Tight 5.8 GB VRAM must step dense_rq to Q4_K to avoid non-expert overflow");
+
+      // 39.9: A100 40 GiB + 125.7B MoE (~60 GB) -> dynamically activates Rungs 1-2 despite 40 GB card!
+      {
+        auto vbi_125b = make_qwen4_42bpw_vbi(40ULL << 30, 4, 8192, true, true, 1);
+        vbi_125b.dense_bytes = 8'000'000'000ULL;
+        vbi_125b.routed_expert_bytes = 52'000'000'000ULL;
+        const auto p_125b = compute_vram_budget_plan(vbi_125b);
+        check(p_125b.max_rung_applied >= 2 && !p_125b.surplus_all_resident &&
+                  p_125b.dflash2_host_emb && p_125b.dflash2_host_cb && p_125b.s3_auto_grow,
+              "PASS 39.9: A100 40G + 125.7B MoE must dynamically activate Rungs 1-2 (model-relative, not card-relative)");
+      }
+
+      // 39.10: Exact / Reproducible / --disable kv_int8 / --disable kv_q4 strictly respected
+      {
+        auto vbi_ex = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_ex.exact_mode = true;
+        const auto p_ex = compute_vram_budget_plan(vbi_ex);
+        check(p_ex.max_rung_applied == 0 && p_ex.kv_mode == vx::KvMode::F32 && p_ex.dense_rq == DenseRqAuto::None,
+              "PASS 39.10: Exact mode must lock F32 KV and disable all automatic lossy rungs");
+
+        auto vbi_rep = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_rep.reproducible = true;
+        const auto p_rep = compute_vram_budget_plan(vbi_rep);
+        check(p_rep.max_rung_applied == 0 && !p_rep.pf_1buf && p_rep.kv_mode == vx::KvMode::F16 &&
+                  p_rep.dense_rq == DenseRqAuto::None,
+              "PASS 39.10: Reproducible mode must disable all dynamic budget rungs (1-5)");
+
+        auto vbi_noq4 = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 32768, true, true, 1);
+        vbi_noq4.allow_kv_q4 = false;
+        const auto p_noq4 = compute_vram_budget_plan(vbi_noq4);
+        check(p_noq4.kv_mode == vx::KvMode::Int8,
+              "PASS 39.10: --disable kv_q4 must cap automatic KV compression at Int8");
+
+        auto vbi_noi8 = make_qwen4_42bpw_vbi(7'430'000'000ULL, 2, 4096, true, true, 1);
+        vbi_noi8.allow_kv_int8 = false;
+        vbi_noi8.allow_kv_q4 = false;
+        const auto p_noi8 = compute_vram_budget_plan(vbi_noi8);
+        check(p_noi8.kv_mode == vx::KvMode::F16,
+              "PASS 39.10: --disable kv_int8,kv_q4 must keep F16 KV");
+      }
+
+      // 39.11: DFlash2 SWA ring KV, host_cb exact savings (254 MB), and ModelFootprintHint dynamic tiering
+      {
+        check(vx::spec::dflash2::kv_ring_capacity(16384, 2048) == 4096 &&
+                  vx::spec::dflash2::kv_ring_capacity(2048, 2048) == 2048 &&
+                  vx::spec::dflash2::kv_ring_capacity(16384, 0) == 16384,
+              "PASS 39.11: kv_ring_capacity must clamp to 4096 for window=2048 and preserve exact ctx when window=0");
+        vx::spec::dflash2::CheckpointShape sh{};
+        sh.layers = 5; sh.hidden_size = 2048; sh.intermediate_size = 6144;
+        sh.q_heads = 16; sh.kv_heads = 2; sh.head_dim = 128; sh.vocab = 248320; sh.sel_rank = 256;
+        vx::spec::dflash2::EngineVramParams vp_cb0{};
+        vp_cb0.max_req_slots = 1; vp_cb0.max_ctx = 16384; vp_cb0.cc_major = 8;
+        vp_cb0.q4_mode = 2; vp_cb0.host_emb = true; vp_cb0.host_cb = false;
+        vp_cb0.head_vocab_rows = 65536; vp_cb0.target_vocab = 248320;
+        auto vp_cb1 = vp_cb0;
+        vp_cb1.host_cb = true;
+        uint64_t kv_sw = 0;
+        const uint64_t b0 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb0, &kv_sw);
+        const uint64_t b1 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb1);
+        const uint64_t exact_cb_b = 2ULL * 248320ULL * 256ULL * 2ULL;  // 254,279,680 B
+        check(b0 > b1 && (b0 - b1) == exact_cb_b && kv_sw == vx::spec::dflash2::kv_bytes_per_slot(5, 2, 128, 4096) &&
+                  b1 < 420'000'000ULL,
+              "PASS 39.11: host_cb=true must save exact 254.28 MB codebooks, SWA ring must cap 16K KV to 4K, total < 420 MB");
+
+        // ModelFootprintHint dynamic tiering checks
+        vx::spec::dflash2::ModelFootprintHint h_4b{2'500'000'000ULL, 2'500'000'000ULL, 0ULL, 1'500'000'000ULL};
+        vx::spec::dflash2::ModelFootprintHint h_cmp2{10'100'000'000ULL, 1'800'000'000ULL, 8'300'000'000ULL, 0ULL};
+        vx::spec::dflash2::ModelFootprintHint h_35b{20'150'000'000ULL, 3'550'000'000ULL, 16'600'000'000ULL, 0ULL};
+        vx::spec::dflash2::ModelFootprintHint h_125b{60'000'000'000ULL, 8'000'000'000ULL, 52'000'000'000ULL, 0ULL};
+        check(!vx::spec::dflash2::auto_offload_draft_tables(8ULL << 30, h_4b) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(8ULL << 30, h_4b) &&
+                  !vx::spec::dflash2::auto_offload_draft_tables(16ULL << 30, h_cmp2) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(16ULL << 30, h_cmp2) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(12ULL << 30, h_35b) &&
+                  !vx::spec::dflash2::auto_compact_draft_weights(12ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(8ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_compact_draft_weights(8ULL << 30, h_35b) &&
+                  vx::spec::dflash2::auto_offload_draft_tables(40ULL << 30, h_125b),
+              "PASS 39.11: ModelFootprintHint must dynamically separate surplus (4B@8G, 35B@2x16G) from offloading (35B@12G/8G, 125B@40G)");
+      }
+
+      // 39.12: host_plan pf_workspace_bytes !hilo (pf_hi) must reserve less than hilo=true (~245 MB limb savings)
+      {
+        vx::model::ModelBinding mb_pf{};
+        mb_pf.hp.n_embd = 2048; mb_pf.hp.hc_count = 4; mb_pf.hp.expert_ff = 512;
+        mb_pf.hp.n_expert = 256; mb_pf.hp.n_expert_used = 8; mb_pf.hp.n_head = 16;
+        mb_pf.hp.n_head_kv = 2; mb_pf.hp.key_length = 256; mb_pf.hp.ssm_group = 16;
+        mb_pf.hp.ssm_state = 128; mb_pf.hp.ssm_inner = 4096; mb_pf.hp.ssm_dt_rank = 32;
+        mb_pf.hp.n_vocab = 248320; mb_pf.hp.hc_low_rank = 64;
+        mb_pf.hp.indexer_heads = 16; mb_pf.hp.indexer_key_length = 64;
+        mb_pf.bytes.routed_expert_per_layer = {415'000'000ULL};
+        vx::gpu::PfConfig p_hi{}, p_hilo{};
+        p_hilo.hilo = true; p_hi.hilo = false;
+        const double ws_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb_pf, p_hilo, 8192, 1);
+        const double ws_hi = vx::gpu::pf_host::pf_workspace_bytes(mb_pf, p_hi, 8192, 1);
+        check(ws_hilo - ws_hi > 150'000'000.0,
+              "PASS 39.12: pf_workspace_bytes must reclaim >150 MB when hilo=false (pf_hi)");
+      }
+
+      std::puts("PASS 39 Dynamic VramBudgetPlan (Tier 0 surplus / Rungs 1-5b), KvMode::Q4, DFlash2 host_cb/SWA-ring/footprint-hint, and !hilo savings verified");
+    }
+
+    // PASS 40: Regression tests for PR #17 Round 2 fixes (Q4 kv_slice_bytes, kv_auto_selected without opt_in mutation,
+    // --disable all dense_rq/head_rq gating, explicit VX_PF_BUFS=1 / K32V16 ledger accounting, split DFlash2 savings + DraftPlanOverride).
+    {
+      using namespace vx::plan;
+      // 40.1: Sub-byte safe kv_slice_bytes() for Q4 codes + E4M3 scales (11 QSA layers x 1 page of 64 tok x 2 heads x 256 dim = 405,504 B)
+      {
+        const uint64_t page_elems = 64ULL * 2ULL * 256ULL;  // 32,768 elems/page per QSA layer
+        const auto q4_p0 = vx::kv_slice_bytes(vx::KvMode::Q4, 0ULL, page_elems);
+        const auto q4_p1 = vx::kv_slice_bytes(vx::KvMode::Q4, page_elems, page_elems);
+        const auto q4_tot0 = q4_p0.k_bytes + q4_p0.v_bytes + 2ULL * q4_p0.scale_bytes;
+        const auto q4_tot1 = q4_p1.k_bytes + q4_p1.v_bytes + 2ULL * q4_p1.scale_bytes;
+        check(q4_p0.k_off == 0ULL && q4_p0.k_bytes == 16384ULL && q4_p0.v_off == 0ULL && q4_p0.v_bytes == 16384ULL &&
+                  q4_p0.scale_off == 0ULL && q4_p0.scale_bytes == 2048ULL &&
+                  q4_tot0 == 36864ULL && (11ULL * q4_tot0 == 405504ULL),
+              "PASS 40.1: Q4 kv_slice_bytes page 0 must account for exact K/V codes + E4M3 scales (36,864 B/layer, 405,504 B across 10+1 QSA layers)");
+        check(q4_p1.k_off == 16384ULL && q4_p1.v_off == 16384ULL && q4_p1.scale_off == 2048ULL &&
+                  q4_tot1 == 36864ULL,
+              "PASS 40.1: Q4 kv_slice_bytes non-zero page offset must compute exact sub-byte code & scale offsets");
+        const auto i8_p0 = vx::kv_slice_bytes(vx::KvMode::Int8, 0ULL, page_elems);
+        const auto f16_p0 = vx::kv_slice_bytes(vx::KvMode::F16, 0ULL, page_elems);
+        const auto k32_p0 = vx::kv_slice_bytes(vx::KvMode::K32V16, 0ULL, page_elems);
+        check(i8_p0.k_bytes == 32768ULL && i8_p0.scale_bytes == 1024ULL &&
+                  f16_p0.k_bytes == 65536ULL && f16_p0.scale_bytes == 0ULL &&
+                  k32_p0.k_bytes == 131072ULL && k32_p0.v_bytes == 65536ULL,
+              "PASS 40.1: kv_slice_bytes must agree for Int8, F16, and K32V16");
+      }
+
+      // 40.2: kv_auto_selected enables Int8/Q4 without mutating cfg.sel.opt_in, while preserving explicit opt-in & disable/mode gates
+      {
+        vx::gpu::Config cfg{};
+        cfg.sel.mode = vx::kern::Mode::Default;
+        cfg.sel.opt_in = {"pf_hi"};
+        cfg.kv_mode = vx::KvMode::Q4;
+        cfg.kv_auto_selected = true;
+        check(vx::gpu::resolve_kv_mode(cfg) == vx::KvMode::Q4 && !cfg.sel.has_opt_in("kv_q4") && cfg.sel.opt_in.size() == 1,
+              "PASS 40.2: kv_auto_selected=true must authorize Q4 without mutating user cfg.sel.opt_in");
+
+        // Explicit --disable kv_q4 or --disable all must still reject even when kv_auto_selected=true
+        auto cfg_dis = cfg;
+        cfg_dis.sel.disable = {"all"};
+        bool threw_dis = false;
+        try { (void)vx::gpu::resolve_kv_mode(cfg_dis); } catch (const std::exception&) { threw_dis = true; }
+        check(threw_dis, "PASS 40.2: --disable all must still block kv_auto_selected Q4");
+
+        // Reproducible mode must still reject kv_auto_selected Q4
+        auto cfg_rep = cfg;
+        cfg_rep.sel.mode = vx::kern::Mode::Reproducible;
+        bool threw_rep = false;
+        try { (void)vx::gpu::resolve_kv_mode(cfg_rep); } catch (const std::exception&) { threw_rep = true; }
+        check(threw_rep, "PASS 40.2: Reproducible mode must still reject kv_auto_selected Q4");
+
+        // Explicit (non-auto) Q4 without --opt-in kv_q4 must STILL be rejected
+        auto cfg_exp = cfg;
+        cfg_exp.kv_auto_selected = false;
+        bool threw_exp = false;
+        try { (void)vx::gpu::resolve_kv_mode(cfg_exp); } catch (const std::exception&) { threw_exp = true; }
+        check(threw_exp, "PASS 40.2: explicit --kv q4 without --opt-in kv_q4 must still fail validation");
+      }
+
+      // 40.3: --disable all / allow_dense_rq=false / allow_head_rq=false must block Rung 5b requantization
+      {
+        VramBudgetInput vbi{};
+        vbi.vram_avail_bytes = 6'000'000'000ULL;
+        vbi.dense_bytes = 4'200'000'000ULL;
+        vbi.dense_rq_eligible_bytes = 1'600'000'000ULL;
+        vbi.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi.routed_expert_bytes = 16'600'000'000ULL;
+        vbi.kv_fp16_bytes = 180'000'000ULL;
+        vbi.kv_int8_bytes = 98'000'000ULL;
+        vbi.kv_q4_bytes = 58'000'000ULL;
+        vbi.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi.runtime_fixed_bytes = 650'000'000ULL;
+        vbi.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi.pf_1buf_bytes = 1'010'000'000ULL;
+        vbi.allow_kv_int8 = false;
+        vbi.allow_kv_q4 = false;
+        vbi.allow_dense_rq = false;
+        vbi.allow_head_rq = false;
+        const auto p_dis = compute_vram_budget_plan(vbi);
+        check(p_dis.kv_mode == vx::KvMode::F16 && p_dis.dense_rq == DenseRqAuto::None && p_dis.head_rq == DenseRqAuto::None,
+              "PASS 40.3: allow_dense_rq/allow_head_rq/allow_kv_*=false (--disable all) must prevent all lossy requantization");
+      }
+
+      // 40.4: Explicit VX_PF_BUFS=1 (pf_bufs_explicit + explicit_pf_1buf) must charge 1-buf workspace and match unset behavior;
+      // K32V16 / F32 explicit KV modes must charge exact kv_k32_bytes / kv_f32_bytes.
+      {
+        VramBudgetInput vbi_auto{};
+        vbi_auto.vram_avail_bytes = 7'194'000'000ULL;  // ~6.70 GiB
+        vbi_auto.dense_bytes = 3'850'000'000ULL;       // Qwen4-35B 4.2bpw dense: 1-buf leaves 1.265 GB >= 1.2 GB; 2-buf drops to 0.860 GB < 1.2 GB
+        vbi_auto.dense_rq_eligible_bytes = 1'600'000'000ULL;
+        vbi_auto.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi_auto.routed_expert_bytes = 16'600'000'000ULL;
+        vbi_auto.kv_fp16_bytes = 178'000'000ULL;
+        vbi_auto.kv_k32_bytes = 262'000'000ULL;
+        vbi_auto.kv_f32_bytes = 346'000'000ULL;
+        vbi_auto.kv_int8_bytes = 97'000'000ULL;
+        vbi_auto.kv_q4_bytes = 58'000'000ULL;
+        vbi_auto.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi_auto.runtime_fixed_bytes = 650'000'000ULL;
+        vbi_auto.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi_auto.pf_1buf_bytes = 1'015'000'000ULL;
+        vbi_auto.kv_explicit = true;
+        vbi_auto.explicit_kv_mode = vx::KvMode::F16;
+        const auto p_auto = compute_vram_budget_plan(vbi_auto);
+
+        auto vbi_exp1 = vbi_auto;
+        vbi_exp1.pf_bufs_explicit = true;
+        vbi_exp1.explicit_pf_1buf = true;
+        const auto p_exp1 = compute_vram_budget_plan(vbi_exp1);
+
+        auto vbi_exp2 = vbi_auto;
+        vbi_exp2.pf_bufs_explicit = true;
+        vbi_exp2.explicit_pf_1buf = false;
+        const auto p_exp2 = compute_vram_budget_plan(vbi_exp2);
+
+        check(p_auto.pf_1buf && p_exp1.pf_1buf && !p_exp2.pf_1buf &&
+                  p_auto.dense_rq == DenseRqAuto::None && p_exp1.dense_rq == DenseRqAuto::None &&
+                  p_exp2.dense_rq != DenseRqAuto::None &&
+                  p_exp1.planned_non_expert_bytes == p_auto.planned_non_expert_bytes,
+              "PASS 40.4: explicit VX_PF_BUFS=1 must charge 1-buf workspace and match unset behavior (while VX_PF_BUFS=2 charges 2-buf)");
+
+        auto vbi_k32 = vbi_exp1;
+        vbi_k32.explicit_kv_mode = vx::KvMode::K32V16;
+        vbi_k32.allow_dense_rq = false;
+        vbi_k32.allow_head_rq = false;
+        const auto p_k32 = compute_vram_budget_plan(vbi_k32);
+        check(p_k32.planned_non_expert_bytes == p_exp1.planned_non_expert_bytes + (vbi_k32.kv_k32_bytes - vbi_k32.kv_fp16_bytes),
+              "PASS 40.4: explicit KvMode::K32V16 must account for exact kv_k32_bytes delta over F16");
+      }
+
+      // 40.5: Split DFlash2 savings (partial q4=1, allow_draft_q4=false) + DraftPlanOverride propagation
+      {
+        VramBudgetInput vbi{};
+        vbi.vram_avail_bytes = 9'500'000'000ULL;
+        vbi.dense_bytes = 4'200'000'000ULL;
+        vbi.routed_expert_bytes = 16'600'000'000ULL;
+        vbi.kv_fp16_bytes = 4'200'000'000ULL;
+        vbi.kv_int8_bytes = 2'300'000'000ULL;
+        vbi.kv_q4_bytes = 1'350'000'000ULL;
+        vbi.gdn_state_fp32_bytes = 700'000'000ULL;
+        vbi.runtime_fixed_bytes = 650'000'000ULL;
+        vbi.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi.pf_1buf_bytes = 1'015'000'000ULL;
+        vbi.draft_full_bytes = 1'580'000'000ULL;
+        vbi.draft_emb_savings = 540'000'000ULL;
+        vbi.draft_cb_savings = 254'000'000ULL;
+        vbi.draft_q4_savings = 220'000'000ULL;
+        vbi.draft_head64k_savings = 160'000'000ULL;
+        // Partial explicit q4=1 must subtract ONLY explicit_draft_q4_savings (not full q4=2)
+        auto vbi_q41 = vbi;
+        vbi_q41.dflash2_q4_explicit = true;
+        vbi_q41.explicit_dflash2_q4 = 1;
+        vbi_q41.explicit_draft_q4_savings = 75'000'000ULL;
+        const auto p_q41 = compute_vram_budget_plan(vbi_q41);
+        const auto p_q42 = compute_vram_budget_plan(vbi);
+        check(p_q41.dflash2_q4 == 1 && p_q42.dflash2_q4 == 2 && !p_q41.dflash2_prefer_128k &&
+                  p_q41.planned_non_expert_bytes > p_q42.planned_non_expert_bytes,
+              "PASS 40.5: explicit partial q4=1 must preserve q4=1 and only deduct explicit_draft_q4_savings");
+
+        // VX_DFLASH2_Q8=0 (allow_draft_q4=false) must NOT claim q4=2
+        auto vbi_noq8 = vbi;
+        vbi_noq8.allow_draft_q4 = false;
+        const auto p_noq8 = compute_vram_budget_plan(vbi_noq8);
+        check(p_noq8.dflash2_q4 == 0 && !p_noq8.dflash2_prefer_128k,
+              "PASS 40.5: allow_draft_q4=false (VX_DFLASH2_Q8=0) must keep dflash2_q4=0");
+
+        // DraftPlanOverride must override auto heuristics cleanly for env_q4_mode / env_host_emb / env_host_cb
+        vx::spec::dflash2::DraftPlanOverride ov_r5{true, true, true, 2, false};
+        vx::spec::dflash2::DraftPlanOverride ov_t0{true, false, false, 0, true};
+        vx::spec::dflash2::ModelFootprintHint hint_35b{20'150'000'000ULL, 3'550'000'000ULL, 16'600'000'000ULL, 0ULL};
+        check(vx::spec::dflash2::env_q4_mode(8, 12ULL << 30, true, hint_35b, ov_r5) == 2 &&
+                  vx::spec::dflash2::env_host_emb(64ULL << 30, hint_35b, ov_r5) &&
+                  vx::spec::dflash2::env_host_cb(64ULL << 30, hint_35b, ov_r5) &&
+                  vx::spec::dflash2::env_q4_mode(8, 8ULL << 30, true, hint_35b, ov_t0) == 0 &&
+                  !vx::spec::dflash2::env_host_emb(8ULL << 30, hint_35b, ov_t0) &&
+                  !vx::spec::dflash2::env_host_cb(8ULL << 30, hint_35b, ov_t0),
+              "PASS 40.5: DraftPlanOverride must propagate VramBudgetPlan host_emb/host_cb/q4 decisions identically to loader");
+      }
+
+      std::puts("PASS 40 PR #17 Round 2 regressions (Q4 kv_slice_bytes, kv_auto_selected, --disable all, VX_PF_BUFS=1/K32V16, split DFlash2 + DraftPlanOverride) verified");
+    }
+
+    // PASS 41: PR #17 Round 3 regressions (explicit VX_DENSE_RQ/VX_HEAD_RQ savings, --disable kv_fp16 pinning,
+    // --track-off s4 prefill_allowed_from_flags, and DFlash2 engine2 DraftPlanOverride propagation).
+    {
+      using namespace vx::plan;
+      // 41.1: parse_dense_rq_env + explicit dense_rq/head_rq upfront savings prevent spurious kv=i8 downgrade
+      {
+        check(parse_dense_rq_env("q4k") == DenseRqAuto::Q4_K &&
+                  parse_dense_rq_env("Q5_K") == DenseRqAuto::Q5_K &&
+                  parse_dense_rq_env("6") == DenseRqAuto::Q6_K &&
+                  parse_dense_rq_env("invalid") == DenseRqAuto::None &&
+                  parse_dense_rq_env(nullptr) == DenseRqAuto::None,
+              "PASS 41.1: parse_dense_rq_env must match kern::dense::parse_requant_fmt");
+
+        VramBudgetInput vbi_base{};
+        vbi_base.vram_avail_bytes = 7'730'941'132ULL;  // 7.2 GiB
+        vbi_base.dense_bytes = 2'960'000'000ULL;
+        vbi_base.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        vbi_base.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi_base.routed_expert_bytes = 16'600'000'000ULL;
+        vbi_base.kv_fp16_bytes = 178'000'000ULL;
+        vbi_base.kv_int8_bytes = 97'000'000ULL;
+        vbi_base.kv_q4_bytes = 58'000'000ULL;
+        vbi_base.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi_base.runtime_fixed_bytes = 650'000'000ULL;
+        vbi_base.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi_base.pf_1buf_bytes = 1'015'000'000ULL;
+        const auto p_no_rq = compute_vram_budget_plan(vbi_base);
+
+        auto vbi_exp_rq = vbi_base;
+        vbi_exp_rq.dense_rq_explicit = true;
+        vbi_exp_rq.explicit_dense_rq = DenseRqAuto::Q5_K;
+        vbi_exp_rq.head_rq_explicit = true;
+        vbi_exp_rq.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_exp_rq = compute_vram_budget_plan(vbi_exp_rq);
+
+        check(p_no_rq.kv_mode == vx::KvMode::Int8 && p_no_rq.planned_expert_coverage < 0.25,
+              "PASS 41.1: without explicit RQ at 7.2 GiB, baseline coverage < 25% selects kv=i8");
+        check(p_exp_rq.dense_rq == DenseRqAuto::Q5_K && p_exp_rq.head_rq == DenseRqAuto::Q6_K &&
+                  p_exp_rq.kv_mode == vx::KvMode::F16 && p_exp_rq.planned_expert_coverage >= 0.25,
+              "PASS 41.1: explicit VX_DENSE_RQ=q5k + VX_HEAD_RQ=q6k savings must apply upfront, keeping kv=f16 and exp_cov >= 25%");
+      }
+
+      // 41.2: resolve_cli_kv_policy must pin F32 when --disable kv_fp16 is active
+      {
+        ScopedEnv clear_kv_env("VX_KV_DTYPE", nullptr);
+        vx::kern::Selection sel_dis_f16{};
+        sel_dis_f16.mode = vx::kern::Mode::Default;
+        sel_dis_f16.disable = {"kv_fp16"};
+        const auto r_dis = resolve_cli_kv_policy(sel_dis_f16, std::nullopt, false);
+        check(r_dis.mode == vx::KvMode::F32 && r_dis.is_explicit,
+              "PASS 41.2: --disable kv_fp16 must resolve to pinned F32 so planner cannot overwrite with F16");
+
+        vx::kern::Selection sel_def{};
+        sel_def.mode = vx::kern::Mode::Default;
+        const auto r_def = resolve_cli_kv_policy(sel_def, std::nullopt, false);
+        check(r_def.mode == vx::KvMode::F16 && !r_def.is_explicit,
+              "PASS 41.2: unset --kv in default mode must remain unpinned F16 for dynamic planner");
+
+        const auto r_pin = resolve_cli_kv_policy(sel_def, vx::KvMode::F16, true);
+        check(r_pin.mode == vx::KvMode::F16 && r_pin.is_explicit,
+              "PASS 41.2: explicit --kv f16 must mark is_explicit=true");
+      }
+
+      // 41.3: prefill_allowed_from_flags must honor both --no-prefill and --track-off s4
+      {
+        check(prefill_allowed_from_flags(false, "none") &&
+                  prefill_allowed_from_flags(false, "") &&
+                  prefill_allowed_from_flags(false, "s3") &&
+                  !prefill_allowed_from_flags(true, "none") &&
+                  !prefill_allowed_from_flags(false, "s4") &&
+                  !prefill_allowed_from_flags(false, "s3, s4") &&
+                  !prefill_allowed_from_flags(false, "s2,s4,s3"),
+              "PASS 41.3: prefill_allowed_from_flags must consistently recognize --no-prefill and --track-off s4");
+      }
+
+      // 41.4: DFlash2 engine2 DraftPlanOverride must override static <=12 GiB host-table heuristic
+      {
+        ScopedEnv clear_he("VX_DFLASH2_HOST_EMB", nullptr);
+        ScopedEnv clear_hcb("VX_DFLASH2_HOST_CB", nullptr);
+        ScopedEnv clear_q4("VX_DFLASH2_Q4", nullptr);
+        vx::spec::dflash2::CheckpointShape sh{};
+        sh.hidden_size = 2048;
+        sh.intermediate_size = 6144;
+        sh.layers = 5;
+        sh.vocab = 248320;
+        const vx::spec::dflash2::ModelFootprintHint hint_surplus{5'000'000'000ULL, 1'500'000'000ULL, 3'500'000'000ULL, 0ULL};
+        const vx::spec::dflash2::DraftPlanOverride ov_vram{true, false, false, 0, true};
+        const auto vp_static = vx::spec::dflash2::make_env_engine_vram_params(
+            "", sh, {}, 8, 248320, 1, 4096, 16ULL << 30, {}, 8, 8, 248320, 248320, 12ULL << 30);
+        const auto vp_ov = vx::spec::dflash2::make_env_engine_vram_params(
+            "", sh, {}, 8, 248320, 1, 4096, 16ULL << 30, {}, 8, 8, 248320, 248320, 12ULL << 30, hint_surplus, ov_vram);
+        check(vp_static.host_emb && vp_static.host_cb && !vp_ov.host_emb && !vp_ov.host_cb && vp_ov.q4_mode == 0 &&
+                  vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_ov) >
+                      vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_static),
+              "PASS 41.4: DFlash2 engine2 with active DraftPlanOverride(host_emb=0,host_cb=0) must charge full VRAM tables on 12 GiB card");
+      }
+
+      // 41.5: Round 4 regressions (reproducible/verify explicit RQ matching loader, effective_card_vram_budget,
+      // --prefill-ws-mb & --draft strict validation, --parallel tp_ep normalization, PP DFlash2 attach gating).
+      {
+        // Reproducible mode disables all dynamic rungs (Tier 0, pf_1buf=0) while still honoring explicit RQ when allow_*_rq=true.
+        VramBudgetInput vbi_rep_rq{};
+        vbi_rep_rq.vram_avail_bytes = 7'730'941'132ULL;
+        vbi_rep_rq.dense_bytes = 2'960'000'000ULL;
+        vbi_rep_rq.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        vbi_rep_rq.head_rq_eligible_bytes = 540'000'000ULL;
+        vbi_rep_rq.routed_expert_bytes = 16'600'000'000ULL;
+        vbi_rep_rq.kv_fp16_bytes = 178'000'000ULL;
+        vbi_rep_rq.gdn_state_fp32_bytes = 236'000'000ULL;
+        vbi_rep_rq.runtime_fixed_bytes = 650'000'000ULL;
+        vbi_rep_rq.pf_2buf_bytes = 1'420'000'000ULL;
+        vbi_rep_rq.pf_1buf_bytes = 1'015'000'000ULL;
+        vbi_rep_rq.reproducible = true;
+        vbi_rep_rq.dense_rq_explicit = true;
+        vbi_rep_rq.explicit_dense_rq = DenseRqAuto::Q5_K;
+        vbi_rep_rq.head_rq_explicit = true;
+        vbi_rep_rq.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_rep_rq = compute_vram_budget_plan(vbi_rep_rq);
+        check(p_rep_rq.max_rung_applied == 0 && !p_rep_rq.pf_1buf && p_rep_rq.kv_mode == vx::KvMode::F16 &&
+                  p_rep_rq.dense_rq == DenseRqAuto::Q5_K && p_rep_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: reproducible/verify must disable all dynamic rungs while still reflecting explicit RQ matching loader");
+
+        // effective_card_vram_budget deducts 250 MB context margin from vram_free uniformly across all entrypoints
+        {
+          ScopedEnv clear_sim("VX_SIM_VRAM_GB", nullptr);
+          const uint64_t phys = 12ULL << 30;
+          const uint64_t free_b = 11'500'000'000ULL;
+          const uint64_t b_tcc = effective_card_vram_budget(phys, free_b, "TCC", 0);
+          check(b_tcc == free_b - 250'000'000ULL,
+                "PASS 41.5: effective_card_vram_budget must deduct 250 MB kPreCtxMargin from vram_free");
+        }
+
+        // Strict validation of --prefill-ws-mb and --draft
+        check(parse_cli_prefill_ws_mb_bytes("1800") == (1800LL << 20) &&
+                  parse_cli_prefill_ws_mb_bytes("0") == 0,
+              "PASS 41.5: parse_cli_prefill_ws_mb_bytes must parse valid non-negative MB values");
+        bool bad_ws_threw = false;
+        try { (void)parse_cli_prefill_ws_mb_bytes("invalid"); } catch (const std::exception&) { bad_ws_threw = true; }
+        bool neg_ws_threw = false;
+        try { (void)parse_cli_prefill_ws_mb_bytes("-5"); } catch (const std::exception&) { neg_ws_threw = true; }
+        check(bad_ws_threw && neg_ws_threw,
+              "PASS 41.5: parse_cli_prefill_ws_mb_bytes must reject non-integer and negative values");
+
+        check(!parse_cli_draft_nodes(std::nullopt).has_value() &&
+                  !parse_cli_draft_nodes(std::string_view("auto")).has_value() &&
+                  parse_cli_draft_nodes(std::string_view("0")).value_or(-1) == 0 &&
+                  parse_cli_draft_nodes(std::string_view("4")).value_or(-1) == 4 &&
+                  parse_cli_draft_allowed(false, std::nullopt) &&
+                  parse_cli_draft_allowed(false, std::string_view("auto")) &&
+                  parse_cli_draft_allowed(false, std::string_view("4")) &&
+                  !parse_cli_draft_allowed(false, std::string_view("0")) &&
+                  !parse_cli_draft_allowed(true, std::string_view("4")),
+              "PASS 41.5: parse_cli_draft_nodes & parse_cli_draft_allowed must handle omitted/auto/0/N and --no-drafter");
+        bool neg_draft_threw = false;
+        try { (void)parse_cli_draft_allowed(false, std::string_view("-1")); } catch (const std::exception&) { neg_draft_threw = true; }
+        bool bad_draft_threw = false;
+        try { (void)parse_cli_draft_allowed(false, std::string_view("abc")); } catch (const std::exception&) { bad_draft_threw = true; }
+        check(neg_draft_threw && bad_draft_threw,
+              "PASS 41.5: parse_cli_draft_allowed must reject negative or invalid --draft values");
+
+        // Explicit --stages / --device filtering on multi-GPU probe inventory
+        {
+          vx::probe::GpuInfo g0{}, g1{};
+          g0.index = 0; g0.uuid = "GPU-aaaaaaaa-0000"; g0.pci_bus_id = "0000:01:00.0";
+          g1.index = 1; g1.uuid = "GPU-bbbbbbbb-1111"; g1.pci_bus_id = "0000:02:00.0";
+          const std::vector<vx::probe::GpuInfo> two_gpus = {g0, g1};
+          const auto s_stage0 = resolve_cli_selected_gpu_indices(std::string_view("0"), std::nullopt, two_gpus);
+          const auto s_dev1 = resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("GPU-bbbbbbbb"), two_gpus);
+          const auto s_dev_auto = resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("auto"), two_gpus);
+          const auto s_layers = resolve_cli_selected_gpu_indices(std::string_view("1:20,0:20"), std::nullopt, two_gpus);
+          const auto s_auto = resolve_cli_selected_gpu_indices(std::string_view("auto"), std::nullopt, two_gpus);
+          const auto sp_single = split_stage_token("0:40");
+          const auto sp_pci = split_stage_token("0000:01:00.0");
+          bool bad_dev_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("2"), two_gpus); } catch (const std::exception&) { bad_dev_threw = true; }
+          bool bad_dev_with_stages_auto_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::string_view("auto"), std::string_view("2"), two_gpus); } catch (const std::exception&) { bad_dev_with_stages_auto_threw = true; }
+          bool bad_dev_with_stages_0_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::string_view("0:40"), std::string_view("2"), two_gpus); } catch (const std::exception&) { bad_dev_with_stages_0_threw = true; }
+          bool bad_stage_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::string_view("0,9"), std::nullopt, two_gpus); } catch (const std::exception&) { bad_stage_threw = true; }
+          bool bad_uuid_threw = false;
+          try { (void)resolve_cli_selected_gpu_indices(std::nullopt, std::string_view("GPU-deadbeef"), two_gpus); } catch (const std::exception&) { bad_uuid_threw = true; }
+          check(s_stage0 == std::vector<int>({0}) &&
+                    s_dev1 == std::vector<int>({1}) &&
+                    s_dev_auto.empty() &&
+                    s_layers == std::vector<int>({1, 0}) &&
+                    s_auto.empty() &&
+                    sp_single.dev_tok == "0" && sp_single.layer_suffix == ":40" &&
+                    sp_pci.dev_tok == "0000:01:00.0" && sp_pci.layer_suffix.empty() &&
+                    bad_dev_threw && bad_dev_with_stages_auto_threw && bad_dev_with_stages_0_threw &&
+                    bad_stage_threw && bad_uuid_threw,
+                "PASS 41.5: resolve_cli_selected_gpu_indices must allow --device auto, validate --device alongside --stages, preserve :layers/PCI IDs, and reject missing GPUs");
+
+          std::map<std::string, std::string> opt_auto{{"device", " Auto "}, {"stages", " AUTO "}};
+          normalize_cli_gpu_selection_opts(opt_auto);
+          std::map<std::string, std::string> opt_pin{{"device", " GPU-bbbbbbbb "}, {"stages", " 0:20,1:20 "}};
+          normalize_cli_gpu_selection_opts(opt_pin);
+          check(opt_auto.count("device") == 0 && opt_auto["stages"] == "auto" &&
+                    opt_pin["device"] == "GPU-bbbbbbbb" && opt_pin["stages"] == "0:20,1:20",
+                "PASS 41.5: normalize_cli_gpu_selection_opts must erase device=auto, lowercase stages=Auto, and preserve explicit GPU specs");
+        }
+
+        // --parallel tp_ep normalization & PP topology_allows_attach gating
+        check(resolve_cli_parallel_is_tp_ep("tp_ep", 2) &&
+                  resolve_cli_parallel_is_tp_ep("TP-EP", 2) &&
+                  resolve_cli_parallel_is_tp_ep("tp+ep", 4) &&
+                  !resolve_cli_parallel_is_tp_ep("tp_ep", 1) &&
+                  !resolve_cli_parallel_is_tp_ep("pp", 2) &&
+                  !resolve_cli_parallel_is_tp_ep("auto", 2),
+              "PASS 41.5: resolve_cli_parallel_is_tp_ep must recognize explicit multi-GPU TP+EP modes");
+        check(!vx::spec::dflash2::topology_allows_attach(true, 2, false) &&
+                  vx::spec::dflash2::topology_allows_attach(true, 2, true) &&
+                  vx::spec::dflash2::topology_allows_attach(false, 1, false),
+              "PASS 41.5: topology_allows_attach must block multi-GPU PP while allowing single-GPU and TP+EP");
+      }
+
+      std::puts("PASS 41 PR #17 Round 3+4 regressions (explicit RQ savings, reproducible Tier 0, --disable kv_fp16 pin, --track-off s4, --prefill-ws-mb/--draft validation, unified effective VRAM, TP+EP/PP topology gating, DFlash2 engine2 DraftPlanOverride) verified");
     }
 
 #if defined(VX_HAVE_CUDA)
