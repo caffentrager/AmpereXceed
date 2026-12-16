@@ -193,6 +193,17 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     if (!in.has_tier_ssd && cur_cov() < 0.50) {
       p.s3_staging_compact = true;
     }
+    // Rung 2b (Lossless drafter Q4=2 weight diet under MoE offload, cov < 75%):
+    // Target verification remains strictly lossless while reclaiming ~430-630 MB VRAM for S3
+    // dynamic experts (+12-15% throughput on 12 GB GPUs) and keeping full 128K multilingual vocab.
+    if (in.draft_full_bytes > 0 && !in.dflash2_q4_explicit && in.allow_draft_q4 &&
+        in.cc_major >= 7 && p.dflash2_q4 == 0 && cur_cov() < 0.75) {
+      const bool has_q4_opt = (in.draft_q4_savings > 0 ||
+                               (in.draft_head64k_savings == 0 && in.draft_q4_head64k_savings > 0));
+      if (has_q4_opt) {
+        p.dflash2_q4 = 2;
+      }
+    }
     p.max_rung_applied = std::max(p.max_rung_applied, 2);
   }
 

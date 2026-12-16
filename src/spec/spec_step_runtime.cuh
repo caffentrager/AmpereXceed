@@ -3374,7 +3374,7 @@
     }
     launch_main(R, n, &vo.ms);
     if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
-      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms);
+      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms, n);
     }
     const auto t_post = std::chrono::steady_clock::now();
     const auto after = read_stats(&sb);
@@ -4820,6 +4820,13 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty()) {
       dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+    }
+    if (E) {
+      const uint64_t exp_tot = model_hint.routed_expert_bytes;
+      const double cov = (exp_tot > 0 && E->expert_vram_bytes > 0)
+                             ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
+                             : ((E->n_ram == 0) ? 1.0 : 0.45);
+      dflash2::set_offload_coverage(dflash2_sess, cov);
     }
   }
 }

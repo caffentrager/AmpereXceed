@@ -102,8 +102,34 @@ inline float clamp_ms(float v, float fallback) {
 inline float clamp_gamma(float g) {
   return std::isfinite(g) ? std::clamp(g, 0.05f, 10.0f) : 1.0f;
 }
+inline double interp_knots_ms(double r2, double r3, double r4, double r8, double r12, double r16, bool b12_on, int rows) {
+  const int r = std::max(1, rows);
+  const double y2 = r2;
+  const double y1 = std::max(0.25, 0.65 * y2);
+  const double y3 = (r3 > 0.0) ? r3 : (0.5 * (y2 + r4));
+  const double y4 = r4;
+  const double y8 = r8;
+  const double y12 = (b12_on && r12 > 0.0) ? r12 : (0.5 * (y8 + r16));
+  const double y16 = r16;
+  if (r <= 1) return y1;
+  if (r == 2) return y2;
+  if (r == 3) return y3;
+  if (r == 4) return y4;
+  if (r <= 8) return y4 + (y8 - y4) * static_cast<double>(r - 4) / 4.0;
+  if (r <= 12) return y8 + (y12 - y8) * static_cast<double>(r - 8) / 4.0;
+  if (r <= 16) return y12 + (y16 - y12) * static_cast<double>(r - 12) / 4.0;
+  const double slope = std::max(0.05, (y16 - y12) / 4.0);
+  return y16 + slope * static_cast<double>(r - 16);
+}
+
 inline double bucket_rows_ms(const DmtpBucketCostParams& p, int rows) {
   const int r = std::max(0, rows);
+  if (p.offload_mode) {
+    return interp_knots_ms(static_cast<double>(p.r2_ms), static_cast<double>(p.r3_ms),
+                           static_cast<double>(p.r4_ms), static_cast<double>(p.r8_ms),
+                           static_cast<double>(p.r12_ms), static_cast<double>(p.r16_ms),
+                           p.b12_on, r);
+  }
   const double base =
       (r <= 2) ? static_cast<double>(p.r2_ms)
                : ((r == 3 && p.r3_ms > 0.0f)
@@ -117,6 +143,10 @@ inline double bucket_rows_ms(const DmtpBucketCostParams& p, int rows) {
 }
 }  // namespace
 
+double eval_bucket_cost_ms(const DmtpBucketCostParams& p, int rows) {
+  return bucket_rows_ms(p, rows);
+}
+
 void DmtpBucketEwma::init(float r2, float r3, float r4, float r8, float r16,
                           bool lock2, bool lock3, bool lock4, bool lock8, bool lock16,
                           float r12, bool lock12) {
@@ -128,36 +158,104 @@ void DmtpBucketEwma::init(float r2, float r3, float r4, float r8, float r16,
   const float r12_def = 0.5f * (r_ms[3] + r16_c);
   r_ms[4] = (r12 > 0.0f && std::isfinite(r12)) ? clamp_ms(r12, r12_def) : r12_def;
   r_ms[5] = r16_c;
+  for (int i = 0; i < kNumBuckets; ++i) {
+    prior_ms[i] = r_ms[i];
+    first_obs[i] = 0.0f;
+    count[i] = 0;
+  }
   env_locked[0] = lock2;
   env_locked[1] = lock3;
   env_locked[2] = lock4;
   env_locked[3] = lock8;
   env_locked[4] = lock12;
   env_locked[5] = lock16;
-  for (int i = 0; i < kNumBuckets; ++i) count[i] = 0;
+  offload_mode = false;
+  offload_cov = 1.0;
 }
 
-void DmtpBucketEwma::observe(int r_bucket, double verify_ms) {
-  if (r_bucket < 2 || !std::isfinite(verify_ms) || verify_ms < 0.25 || verify_ms > 500.0) return;
-  const int idx = bucket_index(r_bucket);
-  if (env_locked[idx]) return;
-  const float x = static_cast<float>(verify_ms);
-  const uint32_t n = count[idx];
-  // Winsorize first-launch CUDA graph capture spikes (>1.75x prior) and steady-state spikes (>2.5x)
-  // rather than dropping them outright so slower GPUs/offload configs still converge monotonically.
-  float x_eff = x;
-  float a = (n == 0) ? 0.20f : ((n < 4) ? 0.15f : alpha);
-  if (n < 2 && x > 1.75f * r_ms[idx]) {
-    x_eff = 1.35f * r_ms[idx];
-    a = alpha;
-  } else if (n >= 2 && x > 2.5f * r_ms[idx]) {
-    x_eff = 2.0f * r_ms[idx];
-    a = alpha;
+void DmtpBucketEwma::configure_offload(double exp_cov, bool force_enable, bool force_disable) {
+  const double cov = std::isfinite(exp_cov) ? std::clamp(exp_cov, 0.0, 1.0) : 1.0;
+  offload_cov = cov;
+  const bool enable = !force_disable && (force_enable || cov < 0.85);
+  offload_mode = enable;
+  if (!enable) return;
+  // Blend all-VRAM flat bucket prior toward calibrated S3 PCIe+CPU-lane MoE offload curve.
+  // With hybrid CPU AVX2 lane + tail_skip absorbing a large share of misses, real R=16/R=4 ratio
+  // is ~2.3-2.5x (not 4-5x), so overly steep priors would prematurely truncate structured chains.
+  const double f_miss = std::clamp(1.0 - cov, 0.15, 1.0);
+  const float off_ref[kNumBuckets] = {16.0f, 18.5f, 21.0f, 31.0f, 41.0f, 50.0f};
+  for (int i = 0; i < kNumBuckets; ++i) {
+    if (env_locked[i]) continue;
+    const float blended = static_cast<float>((1.0 - f_miss) * static_cast<double>(prior_ms[i]) +
+                                             f_miss * static_cast<double>(off_ref[i]));
+    prior_ms[i] = std::max(prior_ms[i], blended);
+    if (count[i] == 0) {
+      r_ms[i] = prior_ms[i];
+    }
   }
-  r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
-  count[idx] = n + 1;
-  // Keep unobserved R=12 prior interpolated cleanly between R=8 and R=16 until directly observed.
-  if (idx != 4 && count[4] == 0 && !env_locked[4] && (idx == 3 || idx == 5)) {
+}
+
+void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
+  if (r_bucket < 2 || !std::isfinite(verify_ms) || verify_ms < 0.25 || verify_ms > 2000.0) return;
+  int idx = bucket_index(r_bucket);
+  float x = static_cast<float>(verify_ms);
+  if (offload_mode && live_rows >= 2) {
+    idx = bucket_index_offload(live_rows);
+    // Normalize partial-bucket live rows (e.g., live_rows=5 mapped to R=4 knot) onto the knot's canonical row count.
+    const double p_live = interp_knots_ms(prior_ms[0], prior_ms[1], prior_ms[2], prior_ms[3], prior_ms[4], prior_ms[5], true, live_rows);
+    if (p_live > 0.25) {
+      x = static_cast<float>(verify_ms * (static_cast<double>(prior_ms[idx]) / p_live));
+    }
+  }
+  if (env_locked[idx]) return;
+  const uint32_t n = count[idx];
+  if (n == 0) {
+    first_obs[idx] = x;
+    float x_eff = x;
+    float a = 0.20f;
+    if (x > 1.75f * r_ms[idx]) {
+      x_eff = 1.35f * r_ms[idx];
+      a = alpha;
+    }
+    r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
+    count[idx] = 1;
+  } else if (n == 1) {
+    // Two-sample confirmation: min(first_obs, x) rejects 1-shot graph-capture spikes on fast GPUs while
+    // snapping immediately to genuine offload latencies (30-200 ms) in 2 rounds instead of 30+ rounds.
+    const float anchor = std::min(first_obs[idx], x);
+    const float a = offload_mode ? 0.75f : ((anchor > 1.50f * r_ms[idx] || anchor < 0.65f * r_ms[idx]) ? 0.75f : 0.45f);
+    r_ms[idx] = (1.0f - a) * r_ms[idx] + a * anchor;
+    count[idx] = 2;
+  } else {
+    float x_eff = x;
+    float a = (n < 6) ? (offload_mode ? 0.22f : 0.15f) : (offload_mode ? 0.14f : alpha);
+    const float spike_cap = offload_mode ? 3.0f : 2.5f;
+    if (x > spike_cap * r_ms[idx]) {
+      x_eff = 2.0f * r_ms[idx];
+      a = alpha;
+    }
+    r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
+    count[idx] = n + 1;
+  }
+
+  // Proportionally rescale unobserved buckets from confirmed buckets so fill_params() never flat-clamps
+  // an unobserved R=8/R=16 down to an observed R=4 (which previously tricked the optimizer into always picking R=16).
+  double ratio_sum = 0.0;
+  int ratio_cnt = 0;
+  for (int i = 0; i < kNumBuckets; ++i) {
+    if (count[i] >= 2 && prior_ms[i] > 0.25f) {
+      ratio_sum += static_cast<double>(r_ms[i]) / static_cast<double>(prior_ms[i]);
+      ++ratio_cnt;
+    }
+  }
+  if (ratio_cnt > 0) {
+    const double scale = std::clamp(ratio_sum / static_cast<double>(ratio_cnt), 0.25, 25.0);
+    for (int j = 0; j < kNumBuckets; ++j) {
+      if (count[j] == 0 && !env_locked[j]) {
+        r_ms[j] = static_cast<float>(std::clamp(static_cast<double>(prior_ms[j]) * scale, 0.25, 2000.0));
+      }
+    }
+  } else if (idx != 4 && count[4] == 0 && !env_locked[4] && (idx == 3 || idx == 5)) {
     r_ms[4] = 0.5f * (r_ms[3] + r_ms[5]);
   }
 }
@@ -169,6 +267,7 @@ void DmtpBucketEwma::fill_params(DmtpBucketCostParams& p) const {
   for (int i = 1; i < kNumBuckets; ++i) {
     if (m[i] < m[i - 1]) m[i] = m[i - 1];
   }
+  p.offload_mode = offload_mode;
   p.r2_ms = m[0];
   p.r3_ms = m[1];
   p.r4_ms = m[2];

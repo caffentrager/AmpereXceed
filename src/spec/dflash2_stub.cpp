@@ -54,7 +54,8 @@ bool capture_dmtp_hidden(Session*, int, const float*, int, cudaStream_t) { retur
 float dmtp_min_t1_p(const Session*, bool) { return 0.0f; }
 void note_dmtp_skip_low_t1(Session*) {}
 bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
-void observe_verify_ms(Session*, int, int, double) {}
+void set_offload_coverage(Session*, double) {}
+void observe_verify_ms(Session*, int, int, double, int) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*,
                         std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*,

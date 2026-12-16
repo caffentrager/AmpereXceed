@@ -721,11 +721,38 @@ void test_dmtp_policy_host() {
     check(fp.r12_ms < 12.2f && fp.r12_ms > 9.5f, "EWMA converged R=12 toward live 11.2ms");
     check(fp.r16_ms < 13.6f, "EWMA converged R=16 toward live 13.0ms");
 
-    // Slow GPU / offload convergence: steady 22ms observations must converge upward instead of stalling forever
+    // Slow GPU / offload convergence: 2-sample confirmation converges rapidly without flat-clamp inversion
     DmtpBucketEwma slow_ewma;
     slow_ewma.init(6.4f, 6.75f, 7.1f, 9.3f, 13.5f);
     for (int i = 0; i < 60; ++i) slow_ewma.observe(8, 22.0);
     check(slow_ewma.r_ms[3] > 20.0f, "EWMA converges upward on genuinely slower GPUs");
+
+    // Offload-aware adaptive verify depth: rapid 2-round convergence, proportional unobserved scaling,
+    // selects shallow R<=4 on prose and deep R=16 on high-confidence structured prompts!
+    DmtpBucketEwma off_ewma;
+    off_ewma.init(6.2f, 6.5f, 6.75f, 8.4f, 12.2f);
+    off_ewma.configure_offload(0.42);  // RTX 3060 12 GB 4.2bpw offload coverage
+    check(off_ewma.offload_mode, "configure_offload(0.42) enables offload_mode");
+    off_ewma.observe(4, 38.0, 4);
+    off_ewma.observe(4, 36.0, 4);
+    DmtpBucketCostParams ofp;
+    off_ewma.fill_params(ofp);
+    check(ofp.offload_mode && ofp.r4_ms > 30.0f && ofp.r8_ms > ofp.r4_ms * 1.4f && ofp.r16_ms > ofp.r8_ms * 1.4f,
+          "Offload EWMA proportionally rescales unobserved R=8/R=16 instead of flat-clamping to R=4");
+    check(eval_bucket_cost_ms(ofp, 6) > eval_bucket_cost_ms(ofp, 4) + 5.0 &&
+          eval_bucket_cost_ms(ofp, 8) > eval_bucket_cost_ms(ofp, 6) + 5.0,
+          "Offload cost model interpolates smoothly across live rows instead of flat bucket steps");
+    ofp.cutoff_mode = 2;
+    ofp.dmtp_bucket_cost = true;
+    ofp.gamma = 1.2f;
+    ofp.draft_wait_ms = 2.5;
+    const std::array<int32_t, 14> toks14 = {1,2,3,4,5,6,7,8,9,10,11,12,13,14};
+    const std::array<float, 14> prose_p = {0.72f, 0.58f, 0.45f, 0.35f, 0.25f, 0.20f, 0.15f, 0.12f, 0.10f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f};
+    const std::array<float, 14> struct_p = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+    const int n_prose_off = choose_dmtp_ext_len(ofp, 0.80f, toks14.data(), prose_p.data(), 14, 999);
+    const int n_struct_off = choose_dmtp_ext_len(ofp, 0.99f, toks14.data(), struct_p.data(), 14, 999);
+    check(n_prose_off <= 3, "Offload adaptive policy picks shallow depth (<=R5) on low-confidence prose");
+    check(n_struct_off >= 12, "Offload adaptive policy retains deep depth (R14..16) on high-confidence structured");
 
     // NaN probabilities must not poison cutoff or knapsack selection
     const float qnan = std::numeric_limits<float>::quiet_NaN();

@@ -161,7 +161,8 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 float dmtp_min_t1_p(const Session* s, bool is_relaxed);
 void note_dmtp_skip_low_t1(Session* s);
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
-void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms);
+void set_offload_coverage(Session* s, double exp_cov);
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows = 0);
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,
                         int cap, int32_t eos_token, bool is_relaxed,

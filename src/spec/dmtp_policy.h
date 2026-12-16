@@ -1168,6 +1168,7 @@ struct DmtpBucketCostParams {
   bool dmtp_bucket_cost = true;
   bool legacy_cost = false;
   bool b12_on = true;
+  bool offload_mode = false;  // true under S3 PCIe offload (exp_cov < 0.85): piecewise-linear per live row
   float r2_ms = 12.1f;
   float r3_ms = 0.0f;   // 0 = fall back to r4_ms (legacy callers without R=3 bucket)
   float r4_ms = 14.3f;
@@ -1182,20 +1183,35 @@ struct DmtpBucketCostParams {
 };
 
 // Online EWMA tracker for target verify bucket latencies {R<=2, R=3, R=4, R<=8, R<=12, R>12}.
-// Respects explicit env overrides (env_locked[i]) and rejects startup/GC spike outliers.
+// Respects explicit env overrides (env_locked[i]), rejects 1-shot graph-capture spikes via 2-sample
+// anchor, scales unobserved buckets proportionally to prevent flat-clamp inversions, and supports
+// offload-aware piecewise-linear per-row cost interpolation when S3 expert offload is active.
 struct DmtpBucketEwma {
   static constexpr int kNumBuckets = 6;  // 0: R<=2, 1: R=3, 2: R=4, 3: R<=8, 4: R<=12, 5: R>12
   float r_ms[kNumBuckets] = {6.40f, 6.75f, 7.10f, 9.30f, 11.40f, 13.50f};
+  float prior_ms[kNumBuckets] = {6.40f, 6.75f, 7.10f, 9.30f, 11.40f, 13.50f};
+  float first_obs[kNumBuckets] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   uint32_t count[kNumBuckets] = {0, 0, 0, 0, 0, 0};
   bool env_locked[kNumBuckets] = {false, false, false, false, false, false};
+  bool offload_mode = false;
+  double offload_cov = 1.0;
   float alpha = 0.08f;
 
   static int bucket_index(int r_rows) {
     if (r_rows <= 2) return 0;
     if (r_rows == 3) return 1;
-    if (r_rows == 4) return 2;
+    if (r_rows <= 4) return 2;
     if (r_rows <= 8) return 3;
     if (r_rows <= 12) return 4;
+    return 5;
+  }
+
+  static int bucket_index_offload(int live_rows) {
+    if (live_rows <= 2) return 0;
+    if (live_rows == 3) return 1;
+    if (live_rows <= 5) return 2;
+    if (live_rows <= 9) return 3;
+    if (live_rows <= 13) return 4;
     return 5;
   }
 
@@ -1203,10 +1219,13 @@ struct DmtpBucketEwma {
             bool lock2 = false, bool lock3 = false, bool lock4 = false,
             bool lock8 = false, bool lock16 = false,
             float r12 = 0.0f, bool lock12 = false);
-  void observe(int r_bucket, double verify_ms);
+  void configure_offload(double exp_cov, bool force_enable = false, bool force_disable = false);
+  void observe(int r_bucket, double verify_ms, int live_rows = 0);
   void fill_params(DmtpBucketCostParams& p) const;
   double estimate_rows_ms(int rows) const;
 };
+
+double eval_bucket_cost_ms(const DmtpBucketCostParams& p, int rows);
 
 // Computes the optimal number of DMTP continuation tokens (0..lim) to append after MTP T1.
 // `raw_toks` and `raw_probs` must each have at least `lim` elements.

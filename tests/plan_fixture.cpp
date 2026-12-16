@@ -4838,13 +4838,24 @@ int main(int argc, char** argv) {
               "PASS 39.3: 8 GiB GPU + small 4B dense model must remain Tier 0 surplus (zero hardcoded GB walls)");
       }
 
-      // 39.4: RTX 3060 12 GiB WDDM (~11.14 GB) + Qwen4-35B 4.2bpw (2x4096) -> Rung 2 (zero-loss only: F16 KV, 2-buf!)
+      // 39.4: RTX 3060 12 GiB WDDM (~11.14 GB) + Qwen4-35B 4.2bpw (2x4096) -> Rung 2 (zero-loss only: F16 KV, 2-buf, lossless dflash2_q4=2!)
       const auto p_3060 = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 2, 4096, true, true, 1));
       check(p_3060.max_rung_applied == 2 && !p_3060.surplus_all_resident &&
-                p_3060.dflash2_host_emb && p_3060.dflash2_host_cb &&
+                p_3060.dflash2_host_emb && p_3060.dflash2_host_cb && p_3060.dflash2_q4 == 2 &&
+                p_3060.dflash2_prefer_128k &&
                 p_3060.s3_staging_compact && p_3060.s3_auto_grow && p_3060.ws_lend_async &&
                 p_3060.kv_mode == vx::KvMode::F16 && !p_3060.pf_1buf && p_3060.dense_rq == DenseRqAuto::None,
-            "PASS 39.4: RTX 3060 12G default (2x4096) must stop at Rung 2 (zero-loss drafter/S3 diet, keep F16 KV & 2-buf)");
+            "PASS 39.4: RTX 3060 12G default (2x4096) must stop at Rung 2 (lossless drafter Q4=2 + 128K vocab + S3 diet, keep F16 KV & 2-buf)");
+
+      // 39.4b: RTX 3090 24 GiB + Qwen4-35B 5.1bpw (~90% residency >= 75%) -> Rung 2 keeps full Q8 drafter (dflash2_q4 == 0)
+      {
+        auto vbi_3090_51 = make_qwen4_42bpw_vbi(23'500'000'000ULL, 2, 4096, true, true, 1);
+        vbi_3090_51.routed_expert_bytes = 19'800'000'000ULL;
+        const auto p_3090_51 = compute_vram_budget_plan(vbi_3090_51);
+        check(p_3090_51.max_rung_applied == 2 && !p_3090_51.surplus_all_resident &&
+                  p_3090_51.dflash2_q4 == 0 && p_3090_51.dflash2_prefer_128k,
+              "PASS 39.4b: RTX 3090 24G 5.1bpw (>=75% residency) must keep full Q8 drafter at Rung 2");
+      }
 
       // 39.5: RTX 3060 12 GiB WDDM + Qwen4-35B 4.2bpw long-ctx (4x16384 -> 1.71 GB F16 KV) -> Rung 3+ (Int8/Q4 KV)
       const auto p_3060_lc = compute_vram_budget_plan(make_qwen4_42bpw_vbi(11'140'000'000ULL, 4, 16384, true, true, 1));

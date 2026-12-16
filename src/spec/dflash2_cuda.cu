@@ -558,6 +558,9 @@ struct Session {
   bool dmtp_early_kick = true;
   bool dmtp_bucket_cost = true;
   bool dmtp_ewma_on = true;
+  int offload_adapt_env = -1;   // VX_DFLASH2_OFFLOAD_ADAPT: -1=auto (exp_cov < 0.85), 0=off, 1=force on
+  bool dmtp_tree_explicit = false;
+  bool d2_tree_explicit = false;
   int dmtp_tree_mode = 1;       // 0=off, 1=strict+relax free-slot top-2 branches, 2=strict-only
   float dmtp_tree_min_ev = 0.04f;
   int d2_tree_mode = 0;         // VX_DFLASH2_TREE: 0=off (pure chain), 1=free-slot top-2 sibling branches on B<=16!
@@ -2562,9 +2565,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->dmtp_min_t1_p_relax = parse_env_f("VX_DMTP_MIN_T1_P_RELAX", s->dmtp_min_t1_p_relax, 0.0f, 1.0f);
   if (const char* dbc = std::getenv("VX_DMTP_BUCKET_COST"); dbc && *dbc) s->dmtp_bucket_cost = (std::atoi(dbc) != 0);
   if (const char* dew = std::getenv("VX_DMTP_EWMA"); dew && *dew) s->dmtp_ewma_on = (std::atoi(dew) != 0);
-  if (const char* dtr = std::getenv("VX_DMTP_TREE"); dtr && *dtr) s->dmtp_tree_mode = std::clamp(std::atoi(dtr), 0, 2);
+  if (const char* doa = std::getenv("VX_DFLASH2_OFFLOAD_ADAPT"); doa && *doa) s->offload_adapt_env = (std::atoi(doa) != 0) ? 1 : 0;
+  if (const char* dtr = std::getenv("VX_DMTP_TREE"); dtr && *dtr) { s->dmtp_tree_mode = std::clamp(std::atoi(dtr), 0, 2); s->dmtp_tree_explicit = true; }
   s->dmtp_tree_min_ev = parse_env_f("VX_DMTP_TREE_MIN_EV", s->dmtp_tree_min_ev, 0.0f, 1.0f);
-  if (const char* d2tr = std::getenv("VX_DFLASH2_TREE"); d2tr && *d2tr) s->d2_tree_mode = std::clamp(std::atoi(d2tr), 0, 2);
+  if (const char* d2tr = std::getenv("VX_DFLASH2_TREE"); d2tr && *d2tr) { s->d2_tree_mode = std::clamp(std::atoi(d2tr), 0, 2); s->d2_tree_explicit = true; }
   s->d2_tree_min_ev = parse_env_f("VX_DFLASH2_TREE_MIN_EV", s->d2_tree_min_ev, 0.0f, 1.0f);
   if (const char* dd2d = std::getenv("VX_DMTP_D2D"); dd2d && *dd2d) s->d2d_same_dev_env = (std::atoi(dd2d) != 0);
   const bool lock_r2 = (std::getenv("VX_DMTP_R2_MS") != nullptr && *std::getenv("VX_DMTP_R2_MS") != '\0');
@@ -4342,16 +4346,25 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   return true;
 }
 
-void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms) {
+void set_offload_coverage(Session* s, double exp_cov) {
+  if (!s) return;
+  std::lock_guard<std::mutex> lk(s->mu);
+  const bool force_on = (s->offload_adapt_env == 1);
+  const bool force_off = (s->offload_adapt_env == 0);
+  s->dmtp_ewma.configure_offload(exp_cov, force_on, force_off);
+  s->dmtp_batch_ewma.configure_offload(exp_cov, force_on, force_off);
+}
+
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows) {
   if (s && s->round_stats && n_reqs == 1 && r_bucket >= 1 && r_bucket <= 16) {
     ++s->verify_counts[r_bucket];
     s->verify_totals[r_bucket] += verify_ms;
   }
   if (!s || !s->dmtp_ewma_on || r_bucket < 2 || r_bucket > 16) return;
   if (n_reqs <= 1) {
-    s->dmtp_ewma.observe(r_bucket, verify_ms);
+    s->dmtp_ewma.observe(r_bucket, verify_ms, live_rows);
   } else {
-    s->dmtp_batch_ewma.observe(r_bucket, verify_ms);
+    s->dmtp_batch_ewma.observe(r_bucket, verify_ms, live_rows);
   }
 }
 
@@ -4497,7 +4510,9 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   }
 
   // Free-Slot Top-2 Tree Branching: fill unused slots inside the ALREADY-CHOSEN verify bucket at 0.00 ms extra verify cost!
-  if (!want_topi && out_branches && n_ext > 0 && max_save_branches > 0 && s->dmtp_tree_mode > 0 &&
+  // Under S3 PCIe offload, extra rows trigger extra expert misses (not free), so gate unless explicitly enabled via env.
+  const bool allow_dmtp_tree = (s->dmtp_tree_mode > 0) && (!cp.offload_mode || s->dmtp_tree_explicit);
+  if (!want_topi && out_branches && n_ext > 0 && max_save_branches > 0 && allow_dmtp_tree &&
       (!is_relaxed || s->dmtp_tree_mode == 1)) {
     const int base_rows = 2 + n_ext;
     int bkt_rows = base_rows;
@@ -4526,22 +4541,15 @@ int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
                           bool is_dmtp_mode, float t1_prob, int cap) {
   const int lim = std::min(static_cast<int>(probs.size()), std::max(0, cap));
   if (!s || lim <= 0 || s->cutoff_mode != 2) return lim;
-  double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms;
-  double r8_ms = s->dmtp_r8_ms, r12_ms = s->dmtp_r12_ms, r16_ms = s->dmtp_r16_ms;
+  DmtpBucketCostParams cp;
+  cp.b12_on = s->b12_on;
   if (s->dmtp_ewma_on) {
-    DmtpBucketCostParams cp;
     s->dmtp_ewma.fill_params(cp);
-    r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms;
-    r8_ms = cp.r8_ms; r12_ms = cp.r12_ms; r16_ms = cp.r16_ms;
+  } else {
+    cp.r2_ms = s->dmtp_r2_ms; cp.r3_ms = s->dmtp_r3_ms; cp.r4_ms = s->dmtp_r4_ms;
+    cp.r8_ms = s->dmtp_r8_ms; cp.r12_ms = s->dmtp_r12_ms; cp.r16_ms = s->dmtp_r16_ms;
   }
-  auto bkt_ms = [&](int rows) -> double {
-    if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
-    if (rows == 3 && r3_ms > 0.0) return r3_ms + 0.04 * 3.0;
-    if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows);
-    if (rows <= 8) return r8_ms + 0.04 * static_cast<double>(rows);
-    if (s->b12_on && rows <= 12) return r12_ms + 0.04 * static_cast<double>(rows);
-    return r16_ms + 0.04 * static_cast<double>(rows);
-  };
+  auto bkt_ms = [&](int rows) -> double { return eval_bucket_cost_ms(cp, rows); };
   const int base_rows = is_dmtp_mode ? 2 : 1;
   const double dms_est = is_dmtp_mode
       ? ((s->total_dmtp_drafts >= 4) ? (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts)) : 0.8)
@@ -4560,7 +4568,7 @@ int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
     }
   }
   if (best_k <= 0) return std::min(lim, is_dmtp_mode ? 2 : 3);
-  if (s->bucket_pad) {
+  if (s->bucket_pad && !cp.offload_mode) {
     const int rows = best_k + base_rows;
     const int bkt = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
     return std::min(lim, std::max(best_k, bkt - base_rows));
@@ -5368,21 +5376,26 @@ bool propose_chain(Session* s, const DraftReq& req,
 
 
   int n_conf = M;
+  bool offload_mode_now = false;
   if (s->cutoff_mode == 2) {
-    double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r12_ms = s->dmtp_r12_ms, r16_ms = s->dmtp_r16_ms;
+    DmtpBucketCostParams cp;
+    cp.b12_on = s->b12_on;
     if (s->dmtp_ewma_on) {
-      DmtpBucketCostParams cp;
       s->dmtp_ewma.fill_params(cp);
-      r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r12_ms = cp.r12_ms; r16_ms = cp.r16_ms;
+    } else {
+      cp.r2_ms = s->dmtp_r2_ms; cp.r3_ms = s->dmtp_r3_ms; cp.r4_ms = s->dmtp_r4_ms;
+      cp.r8_ms = s->dmtp_r8_ms; cp.r12_ms = s->dmtp_r12_ms; cp.r16_ms = s->dmtp_r16_ms;
     }
-    auto target_ms_est = [s, r2_ms, r3_ms, r4_ms, r8_ms, r12_ms, r16_ms](int rows) -> double {
+    offload_mode_now = cp.offload_mode;
+    auto target_ms_est = [s, &cp](int rows) -> double {
       if (s->dmtp_bucket_cost) {
-        if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
-        if (rows <= 3) return r3_ms + 0.04 * static_cast<double>(rows - 2);
-        if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows - 3);
-        if (rows <= 8) return r8_ms + 0.05 * static_cast<double>(rows - 4);
-        if (s->b12_on && rows <= 12) return r12_ms + 0.05 * static_cast<double>(rows - 8);
-        return r16_ms + 0.05 * static_cast<double>(rows - 8);
+        if (cp.offload_mode) return eval_bucket_cost_ms(cp, rows);
+        if (rows <= 2) return static_cast<double>(cp.r2_ms) + 0.04 * static_cast<double>(rows);
+        if (rows <= 3) return static_cast<double>(cp.r3_ms) + 0.04 * static_cast<double>(rows - 2);
+        if (rows <= 4) return static_cast<double>(cp.r4_ms) + 0.04 * static_cast<double>(rows - 3);
+        if (rows <= 8) return static_cast<double>(cp.r8_ms) + 0.05 * static_cast<double>(rows - 4);
+        if (s->b12_on && rows <= 12) return static_cast<double>(cp.r12_ms) + 0.05 * static_cast<double>(rows - 8);
+        return static_cast<double>(cp.r16_ms) + 0.05 * static_cast<double>(rows - 8);
       }
       if (s->legacy_cost) {
         if (rows <= 4) return 8.20 + 0.90 * rows;
@@ -5395,9 +5408,11 @@ bool propose_chain(Session* s, const DraftReq& req,
       const char* e = std::getenv("VX_DFLASH2_DMS_EST");
       return (e && *e) ? std::atof(e) : -1.0;
     }();
-    const double dms_est = (env_dms_est >= 0.0) ? env_dms_est : std::min(1.25, (s->total_drafts >= 4)
+    const double raw_dms = (s->total_drafts >= 4)
         ? (s->total_draft_ms / static_cast<double>(s->total_drafts))
-        : ms);
+        : ms;
+    const double dms_cap = (offload_mode_now || !s->worker_on) ? 12.0 : 1.25;
+    const double dms_est = (env_dms_est >= 0.0) ? env_dms_est : std::min(dms_cap, raw_dms);
     const double g_eff = static_cast<double>(req.prose_now ? s->gamma : s->gamma_relax);
     double best_score = 1.0 / (target_ms_est(1) + dms_est + 0.30);
     int best_k = 0;
@@ -5448,7 +5463,8 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
 
   std::vector<DmtpFreeSlotBranch> chosen_br;
-  if (s->d2_tree_mode > 0 && (!req.relaxed_now || s->d2_tree_mode == 1) &&
+  const bool allow_d2_tree = (s->d2_tree_mode > 0) && (!offload_mode_now || s->d2_tree_explicit);
+  if (allow_d2_tree && (!req.relaxed_now || s->d2_tree_mode == 1) &&
       out_branches && max_save_branches > 0 && take > 0 && !req.has_grammar) {
     const int free_slots = std::min(std::max(0, bkt_rows - (1 + take)), max_save_branches);
     if (free_slots > 0) {
