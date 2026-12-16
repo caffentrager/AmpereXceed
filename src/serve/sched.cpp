@@ -2334,7 +2334,8 @@ void Scheduler::decode_window_sync() {
         const char* s = std::getenv("VX_DFLASH2_MODEL");
         return s && *s;
       }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+      if ((!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) ||
+          (d2_batch_on && f_res >= 0.85)) {
         static const int env_f2 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M2");
           return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
@@ -2497,7 +2498,8 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         const char* s = std::getenv("VX_DFLASH2_MODEL");
         return s && *s;
       }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+      if ((!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) ||
+          (d2_batch_on && f_res >= 0.85)) {
         static const int env_f2 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M2");
           return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);

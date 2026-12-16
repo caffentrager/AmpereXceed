@@ -452,12 +452,20 @@ class GpuBackend final : public Backend {
       return 8;
     };
     const int d2_block_hint = dflash2_block_size_hint();
-    const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots,
+                                                         bool allow_128 = false, double est_exp_cov = -1.0) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (spec::dflash2::live_enabled() && d2m && !d2m->empty()) {
         if (req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
           return std::min(cap, std::max(32, req_slots * 8));
+        }
+        if (req_slots >= 4 && plan::is_high_vram_card(vram_b) && est_exp_cov >= 0.85) {
+          // Footprint-aware batched verify window on 24-32 GB high-VRAM single GPUs (e.g. RTX 3090 / 4090 / V100 32G):
+          // unlock 64 rows at full residency (>= 96%) and 32 rows at near-full residency (85-96%) so C4/C8 batched
+          // DFlash2 is not starved to 2-4 rows/req by the static 45 GB cutoff.
+          if (est_exp_cov >= 0.96) return std::min(cap, std::max(32, req_slots * 8));
+          return std::min(cap, std::max(32, std::min(48, req_slots * 4)));
         }
         if (d2_block_hint > 8 && (multi_stages || vram_b >= 11'500'000'000ULL)) {
           return std::min(cap, std::max(d2_block_hint, plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots)));
@@ -1259,7 +1267,8 @@ class GpuBackend final : public Backend {
                                   (planned_tp_ep && tp_ep_all_resident_est_outer);
       if (!explicit_rows) {
         const int row_cap = allow_auto_128 ? gpu::kMaxWindowRows : 64;
-        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128)));
+        const double est_exp_cov = vram_plan.summary.empty() ? -1.0 : vram_plan.planned_expert_coverage;
+        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128, est_exp_cov)));
       }
     }
     gpu::resolve_max_context(mb, c);
@@ -1302,8 +1311,9 @@ class GpuBackend final : public Backend {
       const bool allow_auto_128_now = s3_disabled || (planned_tp_ep && tp_ep_all_resident_est_outer);
       if (!explicit_rows) {
         const int row_cap_now = allow_auto_128_now ? gpu::kMaxWindowRows : 64;
+        const double est_exp_cov_now = vram_plan.summary.empty() ? -1.0 : vram_plan.planned_expert_coverage;
         c.max_rows = std::min(row_cap_now,
-                              align_bucket(default_engine_max_rows(has_multi_stages, tier_vram_now, slots, allow_auto_128_now)));
+                              align_bucket(default_engine_max_rows(has_multi_stages, tier_vram_now, slots, allow_auto_128_now, est_exp_cov_now)));
       }
       if (!o.count("max-rows") && !o.count("rows")) {
         const int new_spec_rows =
@@ -1599,7 +1609,8 @@ class GpuBackend final : public Backend {
           sc.max_req = slots;
           c.max_context = fit.ctx;
           if (!explicit_rows) {
-            c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots));
+            const double est_exp_cov = vram_plan.summary.empty() ? -1.0 : vram_plan.planned_expert_coverage;
+            c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, false, est_exp_cov));
           }
         }
       }
@@ -1788,11 +1799,12 @@ class GpuBackend final : public Backend {
         }
       }
       if (!explicit_rows) {
-        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
+        const double est_exp_cov_fb = vram_plan.summary.empty() ? -1.0 : vram_plan.planned_expert_coverage;
+        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots, false, est_exp_cov_fb));
         if (!o.count("max-rows") && !o.count("rows")) {
           sc.max_rows = align_bucket((fb_tier_vram > 0 && plan::is_small_vram_card(fb_tier_vram))
                                          ? std::max(8, c.max_rows)
-                                         : 40);
+                                         : (d2_model_on ? std::max(40, c.max_rows) : 40));
         }
         if (!o.count("mtp-rows") && !o.count("rows")) {
           sc.mtp_max_rows = align_bucket((fb_tier_vram > 0 && plan::is_small_vram_card(fb_tier_vram)) ? 16 : 32);
@@ -1864,7 +1876,8 @@ class GpuBackend final : public Backend {
           sc.max_req = slots;
           c.max_context = fit.ctx;
           if (!explicit_rows) {
-            c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
+            const double est_exp_cov_fb = vram_plan.summary.empty() ? -1.0 : vram_plan.planned_expert_coverage;
+            c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots, false, est_exp_cov_fb));
           }
         }
       }
@@ -1935,7 +1948,7 @@ class GpuBackend final : public Backend {
         const char* env_tpep_c = std::getenv("VX_TPEP_AUTO_CONF");
         const float tpep_c = (env_tpep_c && *env_tpep_c) ? static_cast<float>(std::atof(env_tpep_c)) : 0.4f;
         const bool d2_attached = d2_live_attached;
-        const double fv_thresh = d2_attached ? 0.80 : 0.95;
+        const double fv_thresh = d2_attached ? 0.80 : 0.88;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
         const int d2_bs = d2_attached ? d2_block_hint : 8;

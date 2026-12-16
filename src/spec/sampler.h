@@ -26,6 +26,35 @@ class Grammar {
   // allowed[t] = 1 if token t may follow in `state` (size = vocabulary)
   virtual void allowed(uint64_t state, std::vector<uint8_t>& allowed) const = 0;
   virtual uint64_t advance(uint64_t state, int32_t token) const = 0;
+  // Single-token membership query; implementations may avoid full-vocabulary trie walks.
+  virtual bool is_allowed(uint64_t state, int32_t token) const {
+    if (token < 0) return false;
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    return static_cast<size_t>(token) < ok.size() && ok[static_cast<size_t>(token)] != 0;
+  }
+  // Copies the packed uint32_t bitmask for [0, n_vocab) directly into `out` (length >= (n_vocab + 31) / 32).
+  // Returns false to fall back to `allowed()`.
+  virtual bool copy_allowed_u32(uint64_t state, uint32_t* out, int32_t n_vocab) const {
+    (void)state;
+    (void)out;
+    (void)n_vocab;
+    return false;
+  }
+  // If exactly one token in [0, vocab) is allowed from `state`, returns its id; otherwise returns -1.
+  virtual int32_t unique_allowed_token(uint64_t state) const {
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    int32_t single = -1;
+    int cnt = 0;
+    for (size_t tid = 0; tid < ok.size(); ++tid) {
+      if (ok[tid] != 0) {
+        single = static_cast<int32_t>(tid);
+        if (++cnt > 1) return -1;
+      }
+    }
+    return cnt == 1 ? single : -1;
+  }
 };
 
 struct SamplerConfig {

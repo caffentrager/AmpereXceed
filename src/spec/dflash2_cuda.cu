@@ -2825,9 +2825,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     D2_CK(cudaEventCreateWithFlags(&s->tap_copy_done_ev, cudaEventDisableTiming));
     D2_CK(cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming));
 
-    if (!worker_explicit && !s->is_dmtp && s->draft_device == target_device && s->draft_device2 < 0) {
-      // Same-GPU Zero-Copy direct mode for standalone DFlash2: skip worker thread wakeup and PCIe staging.
-      // (DMTP keeps worker_on + early_l45_on + d2d_same_dev for kick_dmtp_async and 16-slot async ring.)
+    if (!worker_explicit && s->draft_device == target_device && s->draft_device2 < 0) {
+      // Same-GPU Zero-Copy direct mode for standalone DFlash2 and DMTP: skip worker thread wakeup,
+      // 16-slot staging ring, and concurrent same-GPU stream contention (keep async worker + early_l45
+      // only for dedicated aux-GPU or dual-GPU drafter topologies where true cross-GPU overlap exists).
       s->worker_on = false;
       s->early_l45_on = false;
     }
