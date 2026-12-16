@@ -1839,7 +1839,7 @@
       static const float tpep_b16_qc = [] { const char* s = std::getenv("VX_TPEP_BURST16_QC"); return (s && *s) ? static_cast<float>(std::atof(s)) : 0.65f; }();
       if (!batch_inv && tpep_b16_nodes > 7 && !any_stage_tier &&
           ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
-           (!pipeline && stage_fv >= 0.88)) &&
+           (!pipeline && stage_fv >= 0.95)) &&
           N == 1 && ep.chain() && !ep.prose_now &&
           std::min(Rm, Rw) >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
         ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tpep_b16_nodes);
@@ -1894,7 +1894,7 @@
                                         (pipe_all_vram || (!any_stage_tier && stage_fv >= conc_fv_min)));
         const bool tpep_all_vram = !any_stage_tier &&
                                    ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
-                                    (!pipeline && stage_fv >= (dflash2_sess ? 0.85 : 0.95)));
+                                    (!pipeline && stage_fv >= 0.999));
         if (!tpep_all_vram && (low_residency || n_active >= 3)) {
           if (low_residency) ep.row_scale *= static_cast<double>(n_active);
           const int32_t max_conc_spec = multi_spec_on ? 8 : 4;
