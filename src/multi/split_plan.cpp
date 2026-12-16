@@ -181,9 +181,17 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
-uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false) {
+bool dflash2_primary_on_card(const PlanIn& in, int card_dev, int target_dev) {
+  if (!in.dflash2_devices.empty()) {
+    return std::find(in.dflash2_devices.begin(), in.dflash2_devices.end(), card_dev) != in.dflash2_devices.end();
+  }
+  const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  return card_dev == d2_dev;
+}
+
+uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false, int primary_card_dev = -1) {
   if (!in.prefer_tp_for_dflash2) return 0ull;
-  const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  const int d1_dev = (primary_card_dev >= 0) ? primary_card_dev : ((in.dflash2_device >= 0) ? in.dflash2_device : target_dev);
   const int exec_dev = (for_engine2 && in.dflash2_device2 >= 0) ? in.dflash2_device2 : d1_dev;
   uint64_t d1_phys_vram = 0ull;
   uint64_t exec_phys_vram = 0ull;
@@ -268,8 +276,9 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     if (mtp > 0) dense_ms += static_cast<double>(mtp) * 0.15 / (in.dense_gbs * eff_speed * 1e6);
   }
   if (in.prefer_tp_for_dflash2 && a == 0 && last) {
-    const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
-    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in, cd.device, /*for_engine2=*/false);
+    if (dflash2_primary_on_card(in, cd.device, cd.device)) {
+      mtp += resolve_dflash2_plan_bytes(in, cd.device, /*for_engine2=*/false, cd.device);
+    }
   }
   if (a <= in.ple_layer && in.ple_layer < b) state += in.ple_history_bytes;
   const uint64_t base_fixed = (!in.spec_stage_bytes.empty())
@@ -1413,9 +1422,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     }
     if (in.prefer_tp_for_dflash2 && is_first && is_last) {
       const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
+      const bool on_prim = dflash2_primary_on_card(in, cd.device, target_dev);
+      if (on_prim) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false, cd.device);
       const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
-      if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false);
-      if (in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
+      if (!on_prim && in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
           in.dflash2_device2 != target_dev && cd.device == in.dflash2_device2) {
         st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
@@ -2782,8 +2792,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       in.prefer_tp_for_dflash2 = d2_eligible;
       if (d2_eligible) {
         const auto da = spec::dflash2::resolve_env_device_assignment();
+        const int eff_dev2 = da.resolved_dev2(-1);
         in.dflash2_device = da.dev1;
-        in.dflash2_device2 = da.dev2;
+        in.dflash2_devices = da.dev1_list;
+        in.dflash2_device2 = eff_dev2;
         const auto d2_shape = spec::dflash2::read_checkpoint_shape(*d2m_opt, mb.hp.n_embd, mb.hp.n_vocab);
         const std::filesystem::path gguf_dir =
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
@@ -2803,10 +2815,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             }
           }
         }
-        if (da.dev2 >= 0) {
+        if (eff_dev2 >= 0) {
           for (const auto& g : pr.gpus) {
-            if (g.index == da.dev2 && g.error.empty()) {
-              in.dflash2_dev2_phys_vram = spec::dflash2::effective_draft_vram_bytes(da.dev2, g.vram_total);
+            if (g.index == eff_dev2 && g.error.empty()) {
+              in.dflash2_dev2_phys_vram = spec::dflash2::effective_draft_vram_bytes(eff_dev2, g.vram_total);
               in.dflash2_dev2_cc_major = g.cc_major;
               break;
             }
@@ -2815,8 +2827,12 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         // Cache all 3 VRAM tiers ({>13.5 GB VRAM emb, 10-12 GiB host emb, <10 GiB 64K+host emb+auto Q4})
         // x cc_q4={cc>=7, cc<7} estimates so each candidate order evaluates exact head vocab, host_emb,
         // and Q4 mode matching dflash2_engine.cuh:init() and dflash2_cuda.cu.
-        const bool d1_is_aux = (da.dev1 >= 0) &&
-            std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev1; });
+        const bool d1_is_aux = (!da.dev1_list.empty())
+            ? std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) {
+                return std::find(da.dev1_list.begin(), da.dev1_list.end(), cd.device) != da.dev1_list.end();
+              })
+            : ((da.dev1 >= 0) &&
+               std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev1; }));
         const spec::dflash2::DraftPlanOverride sp_plan_ov =
             (spec_cfg && spec_cfg->dflash2_plan.active && !d1_is_aux) ? spec_cfg->dflash2_plan
                                                                       : spec::dflash2::DraftPlanOverride{};
@@ -2860,11 +2876,11 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         in.dflash2_bytes = dflt_q4_1
             ? (dflt_128k ? (dflt_low_128k ? in.dflash2_bytes_128k_low : in.dflash2_bytes_128k) : in.dflash2_bytes_64k)
             : (dflt_128k ? (dflt_low_128k ? in.dflash2_bytes_128k_low_noq4 : in.dflash2_bytes_128k_noq4) : in.dflash2_bytes_64k_noq4);
-        if (da.dev2 >= 0) {
+        if (eff_dev2 >= 0) {
           const uint64_t d2_vram = in.dflash2_dev2_phys_vram;
           const int d2_cc = (in.dflash2_dev2_cc_major > 0) ? in.dflash2_dev2_cc_major : 8;
           const bool d2_is_aux =
-              std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev2; });
+              std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == eff_dev2; });
           const spec::dflash2::DraftPlanOverride sp_plan_ov2 =
               (spec_cfg && spec_cfg->dflash2_plan.active && !d2_is_aux) ? spec_cfg->dflash2_plan
                                                                         : spec::dflash2::DraftPlanOverride{};

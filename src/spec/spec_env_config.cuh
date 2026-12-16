@@ -1373,7 +1373,7 @@ struct SpecEngine::Impl {
               }
               return out_v;
             };
-            const int d1_dev = da.resolved_dev1(cfg.device);
+            const int d1_dev = on_primary ? cfg.device : da.resolved_dev1(cfg.device);
             const uint64_t d1_phys = dflash2::effective_draft_vram_bytes(
                 d1_dev, query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL));
             const uint64_t exec_phys = on_secondary

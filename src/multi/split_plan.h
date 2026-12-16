@@ -126,7 +126,8 @@ struct PlanIn {
   uint64_t dflash2_bytes_64k_noq4 = 0;    // cached primary DFlash2 VRAM on cc < 7 (Pascal, Q4 disabled) for < 10 GiB
   uint64_t dflash2_dev1_phys_vram = 0;    // effective VRAM of explicit dflash2_device when not present in cards
   int dflash2_dev1_cc_major = 0;          // compute capability major of explicit dflash2_device when not in cards
-  int dflash2_device = -1;                // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
+  int dflash2_device = -1;
+  std::vector<int> dflash2_devices;       // optional comma-separated VX_DFLASH2_DEVICE pool                // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
   uint64_t dflash2_bytes2 = 0;            // estimated 2nd DFlash2 engine VRAM on dflash2_device2 (0 = inactive)
   uint64_t dflash2_bytes2_128k = 0;       // cached secondary engine2 VRAM matching primary prefer_128k=true (cc >= 7)
   uint64_t dflash2_bytes2_64k = 0;        // cached secondary engine2 VRAM matching primary prefer_128k=false (cc >= 7)

@@ -4325,6 +4325,46 @@ int main(int argc, char** argv) {
         check(da.secondary_on(0, 1) && !da.secondary_on(1, 1) && !da.secondary_on(2, 1),
               "PASS 38.12: VX_DFLASH2_DEVICE2=0 with DEVICE=2, target=1 must report secondary only on dev 0");
 
+        const auto da_rr = vx::spec::dflash2::parse_device_assignment_strs("4, 5", "5", true);
+        check(da_rr.dev1 == 4 && da_rr.dev1_list.size() == 2 && da_rr.dev1_list[0] == 4 && da_rr.dev1_list[1] == 5,
+              "PASS 38.12b: comma-separated VX_DFLASH2_DEVICE='4, 5' must populate dev1=4 and dev1_list={4,5}");
+        check(!da_rr.primary_on(0, 0) && !da_rr.primary_on(1, 1) && da_rr.primary_on(4, 0) && da_rr.primary_on(5, 0),
+              "PASS 38.12b: comma-separated VX_DFLASH2_DEVICE='4, 5' must report primary on both 4 & 5 and off-rank on 0..3");
+        check(da_rr.dev2 == -1 && da_rr.resolved_dev2(0) == -1 && !da_rr.secondary_on(5, 0),
+              "PASS 38.12b: VX_DFLASH2_DEVICE2 colliding with any entry in pool_devices/dev1_list must resolve to -1");
+        auto da_pin_pool = vx::spec::dflash2::parse_device_assignment_strs("2, 0", "0", true);
+        da_pin_pool.dev1 = 2;
+        da_pin_pool.dev1_list = {2};
+        check(da_pin_pool.dev2 == -1 && da_pin_pool.resolved_dev2(-1) == -1 && da_pin_pool.resolved_dev2(1) == -1 &&
+                  !da_pin_pool.secondary_on(0, 1),
+              "PASS 38.12b: replica-pinned GPU 2 from pool {2,0} with VX_DFLASH2_DEVICE2=0 must keep secondary disabled");
+        const auto da_bad = vx::spec::dflash2::parse_device_assignment_strs("4,,5", nullptr, true);
+        check(da_bad.dev1 == -1 && da_bad.dev1_list.empty(),
+              "PASS 38.12b: malformed comma-separated VX_DFLASH2_DEVICE='4,,5' must reject cleanly");
+
+        auto in_rr = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_rr.dflash2_device = da_pin_pool.dev1;
+        in_rr.dflash2_devices = da_pin_pool.dev1_list;
+        in_rr.dflash2_device2 = da_pin_pool.resolved_dev2(-1);
+        in_rr.dflash2_bytes = 1'200'000'000ull;
+        in_rr.dflash2_bytes2 = (in_rr.dflash2_device2 >= 0) ? 1'200'000'000ull : 0ULL;
+        const auto tp_pin_pool = vx::multi::plan_tp_ep(in_rr, {0, 1});
+        check(tp_pin_pool.fits && tp_pin_pool.stages[0].resident >= 0.999 && tp_pin_pool.stages[1].resident >= 0.999,
+              "PASS 38.12b: pool {2,0} pinned to GPU 2 with DEVICE2=0 must not deduct inactive secondary VRAM from rank 0");
+        in_rr.dflash2_device = 2;
+        in_rr.dflash2_devices = {2, 3};
+        in_rr.dflash2_device2 = -1;
+        in_rr.dflash2_bytes2 = 0ULL;
+        in_rr.dflash2_bytes = 1'200'000'000ull;
+        const auto tp_rr_off = vx::multi::plan_tp_ep(in_rr, {0, 1});
+        check(tp_rr_off.fits && tp_rr_off.stages[0].resident >= 0.999 && tp_rr_off.stages[1].resident >= 0.999,
+              "PASS 38.12b: off-rank multi-replica dflash2_devices={2,3} leaves TP ranks {0,1} 100% resident");
+        in_rr.dflash2_device = 2;
+        in_rr.dflash2_devices = {2, 1};
+        const auto tp_rr_on1 = vx::multi::plan_tp_ep(in_rr, {0, 1});
+        check(!tp_rr_on1.fits || tp_rr_on1.stages[1].resident < 0.999,
+              "PASS 38.12b: dflash2_devices={2,1} must deduct DFlash2 VRAM from rank 1 even when primary first entry is 2");
+
         // P2 fix: pinned slots+ctx on single-GPU/PP (full_residency_cliff=false) must include runtime_reserve_b in fv
         const auto bgt_single = vx::plan::optimal_serve_kv_budget(
             /*free_vram_b=*/12ULL << 30, /*dense_b=*/1'500'000'000ULL, /*routed_exp_b=*/8'000'000'000ULL,
@@ -4683,9 +4723,15 @@ int main(int argc, char** argv) {
         vp_8g_vram_emb.host_emb = false;
         const uint64_t tot_8g_vram = vx::spec::dflash2::estimate_engine_vram_bytes(s_q4, vp_8g_vram_emb);
         const uint64_t emb_q8_bytes = 248320ULL * (2048ULL / 32ULL) * 34ULL;  // 540,344,320 B
-        // host_emb=true saves exact Q8_0 token_embd (540.34 MB) + 32 MB from compact max_ctx_batch=128 scratch.
-        check(tot_8g_vram - tot_8g == emb_q8_bytes + 32'000'000ULL,
-              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd (540.34 MB) + 32 MB ctx_ws on Qwen4");
+        // host_emb=true saves Q8_0 token_embd (540.34 MB) + 32 MB ctx_ws (max_ctx_batch 512->128)
+        // + compact single-slot lookahead scratch delta (alloc_rows 80->16 logits + split-K 64->16 rows).
+        const uint64_t compact_logits_delta = (80ULL - 16ULL) * 65536ULL * 2ULL;  // 8,388,608 B
+        const uint64_t sk_full = std::max<uint64_t>(4ULL * 665'600ULL, 64ULL * (32ULL * 128ULL + 2ULL * 8ULL * 128ULL) * 2ULL);
+        const uint64_t sk_full2 = std::max<uint64_t>(sk_full, 64ULL * 2048ULL * 8ULL);
+        const uint64_t sk_comp = std::max<uint64_t>(1'500'000ULL, 16ULL * 2048ULL * 8ULL);
+        const uint64_t compact_sk_delta = (sk_full2 - sk_comp) * 4ULL;
+        check(tot_8g_vram - tot_8g == emb_q8_bytes + 32'000'000ULL + compact_logits_delta + compact_sk_delta,
+              "PASS 38.16: host_emb=true must save exact Q8_0 token_embd + 32 MB ctx_ws + compact single-slot scratch on Qwen4");
 
         vx::spec::dflash2::EngineVramParams vp_12g = vp_8g;
         vp_12g.q4_mode = 0; vp_12g.head_vocab_rows = 131072;

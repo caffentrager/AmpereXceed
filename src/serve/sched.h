@@ -243,6 +243,9 @@ class Scheduler {
   std::atomic<uint64_t> rr_seq_{0};
   std::chrono::steady_clock::time_point last_ram_check_{};
   bool admit_blocked_ = false;
+  bool clamp_depth_rem_ = false;
+  int multi_mode_ = -1;
+  int quantum_windows_ = 4;
   std::vector<std::unique_ptr<Scheduler>> peer_replicas_;
 };
 

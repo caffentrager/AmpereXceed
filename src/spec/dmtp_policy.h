@@ -382,12 +382,19 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, std::nullopt);
   const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
 
-  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh:5289-5339`).
+  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh`):
+  // Keep compact low-VRAM workspace when host table offload is active on a single slot, else size for 4-candidate batched lookahead.
+  const bool compact_ws = (p.host_emb || p.host_cb) && (kv_slots <= 1);
   const int max_blk = std::clamp(shape.block_size, 8, 16);
-  const int alloc_rows = (kv_slots > 1) ? std::max(max_blk, std::min(128, kv_slots * 8)) : max_blk;
+  const int max_batch_rows = compact_ws
+      ? max_blk
+      : std::max({max_blk, 64, (kv_slots > 1) ? std::min(128, kv_slots * 8) : 64});
+  const int alloc_rows = compact_ws ? ((max_batch_rows + 7) & ~7) : (max_batch_rows + 16);
   const uint64_t logits_b = static_cast<uint64_t>(alloc_rows) * static_cast<uint64_t>(head_vocab) * 2ull;
-  uint64_t sk_need = 1'500'000ull;
-  const uint64_t sk_rows = static_cast<uint64_t>(std::min(max_blk, 16));
+  uint64_t sk_need = compact_ws ? 1'500'000ull : (4ull * 665'600ull);
+  const uint64_t sk_rows = compact_ws
+      ? static_cast<uint64_t>(std::min(max_blk, 16))
+      : static_cast<uint64_t>(std::max(max_blk, 64));
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(Q + 2 * KV) * 2ull);
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(2 * KV) * 4ull);
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(conv_proj) * 8ull);
@@ -414,41 +421,94 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, int max
 }
 
 struct DeviceAssignment {
-  int dev1 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE, else -1 (= target_dev)
+  int dev1 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE (first entry when comma-separated), else -1 (= target_dev)
   int dev2 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE2 when worker && async && !tap_dir, else -1
+  std::vector<int> dev1_list;     // active primary drafter device(s) for this query (single pinned GPU inside replica scope)
+  std::vector<int> pool_devices;  // full comma-separated VX_DFLASH2_DEVICE pool so dev2 never overlaps another replica's primary GPU
 
   int resolved_dev1(int target_dev) const { return (dev1 >= 0) ? dev1 : target_dev; }
+  bool primary_on(int dev, int target_dev) const {
+    if (!dev1_list.empty()) {
+      return std::find(dev1_list.begin(), dev1_list.end(), dev) != dev1_list.end();
+    }
+    return dev == resolved_dev1(target_dev);
+  }
   int resolved_dev2(int target_dev) const {
     const int d1 = resolved_dev1(target_dev);
-    return (dev2 >= 0 && dev2 != d1 && dev2 != target_dev) ? dev2 : -1;
+    const bool in_pool = std::find(pool_devices.begin(), pool_devices.end(), dev2) != pool_devices.end();
+    return (dev2 >= 0 && dev2 != d1 && dev2 != target_dev && !in_pool && !primary_on(dev2, target_dev)) ? dev2 : -1;
   }
-  bool primary_on(int dev, int target_dev) const { return dev == resolved_dev1(target_dev); }
   bool secondary_on(int dev, int target_dev) const {
     const int d2 = resolved_dev2(target_dev);
     return d2 >= 0 && dev == d2;
   }
 };
 
-// Shared device placement resolver matching dflash2_cuda.cu:1946-1960,2124,2163.
-inline DeviceAssignment resolve_env_device_assignment() {
-  DeviceAssignment out;
-  auto parse_dev = [](const char* name) -> int {
-    const char* s = std::getenv(name);
-    if (!s || !*s) return -1;
+// Thread-local pinned drafter GPU ID active during a replica's GpuBackend constructor and wake() so VRAM planners
+// (gpu_backend, split_plan, spec_env_config) and dflash2_cuda::create_session all agree on the exact replica GPU.
+inline int& tls_pinned_draft_device() noexcept {
+  thread_local int dev = -1;
+  return dev;
+}
+
+inline bool parse_device_id_list(const char* s, std::vector<int>& out_list, int max_exclusive = 1024) {
+  out_list.clear();
+  if (!s || !*s) return false;
+  const char* p = s;
+  while (true) {
+    while (*p == ' ' || *p == '\t') ++p;
+    errno = 0;
     char* end = nullptr;
-    const long v = std::strtol(s, &end, 10);
-    if (end != s && *end == '\0' && v >= 0 && v < 1024) return static_cast<int>(v);
-    return -1;
-  };
-  out.dev1 = parse_dev("VX_DFLASH2_DEVICE");
+    const long v = std::strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || v < 0 || v >= static_cast<long>(max_exclusive)) {
+      out_list.clear();
+      return false;
+    }
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' && *end != ',') {
+      out_list.clear();
+      return false;
+    }
+    out_list.push_back(static_cast<int>(v));
+    if (*end == '\0') break;
+    p = end + 1;
+  }
+  return !out_list.empty();
+}
+
+inline DeviceAssignment parse_device_assignment_strs(const char* dev1_str, const char* dev2_str, bool allow_dev2 = true) {
+  DeviceAssignment out;
+  std::vector<int> list1;
+  if (parse_device_id_list(dev1_str, list1)) {
+    out.pool_devices = list1;
+    out.dev1_list = std::move(list1);
+    out.dev1 = out.dev1_list.front();
+  }
+  if (allow_dev2 && dev2_str && *dev2_str) {
+    std::vector<int> list2;
+    if (parse_device_id_list(dev2_str, list2) && list2.size() == 1 &&
+        std::find(out.pool_devices.begin(), out.pool_devices.end(), list2[0]) == out.pool_devices.end()) {
+      out.dev2 = list2[0];
+    }
+  }
+  return out;
+}
+
+// Shared device placement resolver matching dflash2_cuda.cu (single ID, comma-separated pool, or replica-pinned GPU).
+inline DeviceAssignment resolve_env_device_assignment() {
   const auto tap_dir = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR");
   const char* wk_env = std::getenv("VX_DFLASH2_WORKER");
   const char* ap_env = std::getenv("VX_DFLASH2_ASYNC");
   const bool worker_on = (!wk_env || !*wk_env) ? true : (std::atoi(wk_env) != 0);
   const bool async_on = (!ap_env || !*ap_env) ? true : (std::atoi(ap_env) != 0);
   const bool tap_off = (!tap_dir || tap_dir->empty());
-  if (worker_on && async_on && tap_off) {
-    out.dev2 = parse_dev("VX_DFLASH2_DEVICE2");
+  auto out = parse_device_assignment_strs(std::getenv("VX_DFLASH2_DEVICE"),
+                                          std::getenv("VX_DFLASH2_DEVICE2"),
+                                          worker_on && async_on && tap_off);
+  const int pinned = tls_pinned_draft_device();
+  if (pinned >= 0) {
+    out.dev1 = pinned;
+    out.dev1_list = {pinned};
   }
   return out;
 }
