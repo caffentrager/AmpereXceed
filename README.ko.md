@@ -9,9 +9,9 @@
 
 **AmpereXceed**는 **CUDAXceed**에서 분기된 **NVIDIA Ampere (`sm_80` + `sm_86`) 전용** C++20/CUDA 추론 엔진입니다. **NVIDIA A100 (40/80 GB PCIe·SXM4 NVLink)**, **풀언락 NVIDIA CMP 170HX (64/80 GB HBM2e)**, 그리고 **소비자/워크스테이션 RTX 30시리즈 · A40 · A6000**에서 **`qwen4exp` 계열 MoE 모델**(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**)을 **자체 양자화 `FITQ-128` (`FITQ_T2..T5`)**, **Native MTP · DFlash2 · DMTP** 투기 디코딩, 오프로드용 **AVX2 회전 활성화 CPU 전문가 레인**, 프롬프트 인지형 `--lang-guard`, OpenAI/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-> **실기 검증 완료 (`v0.3.1`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
+> **실기 검증 완료 (`v0.3.2`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× NVIDIA RTX 3090 24GB (350 W, Linux, CUDA 12.9 `sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
 >
-> **v0.3.1 주요 신기능**: **DFlash2 `M=32` 듀얼아키텍처 · 배치 Flash-WMMA GQA · 멀티 레플리카 룩어헤드**(RTX 3060 12GB `2.2bpw` 기준 `N=1 Q4=2` `264.6 tok/s`, `N=2` `327.1 tok/s`, `TCP_NODELAY` + 64 KB SSE, 0-malloc 디코드), **동적 저VRAM Pareto 플래너 + `KvMode::Q4` (`--kv q4`) + DFlash2 SWA 링 KV**(6–12 GiB 자동 최적화, A100/CMP 170HX 여유 환경 Tier 0 무영향), **`sm_86+` Zero-cuBLAS IMMA & INT8 QSA 고속 프리필**(RTX 3060 4K F16 `2,658 tok/s`), **Pure-PCIe Auto-TP (`--stages auto`) + 자체 증류 `B=16` DFlash2·DMTP**.
+> **v0.3.2 주요 신기능**: **100% 비트동일 Grammar-Guided JSON 고속 경로**(`+10.2~16.2%`, RTX 3090 `4.2bpw` `337.8 tok/s` — 자유 JSON의 `96.7%` 달성), **동일 GPU `DMTP` Direct Zero-Copy 기본화**(`T=0.7` 무손실 `+9~23%`, RTX 3090 `4.2bpw` KO 코드 `470.2 tok/s`), **RTX 3090 24GB 실기 검증 완료(`657.2 tok/s` 엄격 무손실 · `4K pf_hi` `9,007 tok/s`)**, 및 **DFlash2 `M=32` · 동적 저VRAM Pareto 스위트 · `KvMode::Q4` · `sm_86+` Zero-cuBLAS 프리필**.
 
 ---
 
@@ -48,7 +48,26 @@
 | **순수 프리필 `4K` (`pf_hi`)** | **10,421 / 10,015 tok/s** *(0.39 s)* | **7,106** / 3,280* tok/s | *5.1bpw 단일 80GB는 RAM 오프로드 |
 | **순수 프리필 `16K` / `32K` (풀가속)** | **11,888 / 11,811 tok/s** *(4.2bpw)* | **8,261 / 8,361 tok/s** *(4.2bpw)* | `5.1bpw` 2×: `11,510 / 11,432 tok/s` |
 
-### 2. 소비자 Ampere 오프로드 — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
+### 2. 소비자 플래그십 Ampere — 1× NVIDIA RTX 3090 24GB (`sm_86`, 350 W, Linux, PCIe 4.0 x16)
+
+`v0.3.2` 기준 실측(`sparkDash EN + KO`, 워밍업 제외 Best-of-3, `f16 KV`, `invariance_mismatches = 0`, `exactly-once violations = 0`). `4.2bpw`는 **100.0% All-VRAM**(`misses = 0.0`, 여유 `4.2 GB`)으로 구동되며, `5.1bpw`는 라우티드 전문가 **`90.3%` (`slots=8`) / `98.0%` (`slots=2`) / `99.6%` (프리필)**가 VRAM에 상주합니다.
+
+#### Qwen4-35B-A3B (`VX-Qwen4-35B-A3B-KO-FITQ`, `4.2bpw` / `5.1bpw`, `B=16` DFlash2 & DMTP)
+| 워크로드 (`sparkDash EN / KO`) | `4.2bpw` (`100%` VRAM) | `5.1bpw` (`90.3–98.0%` VRAM) | 비고 |
+|---|---:|---:|---|
+| **EN 구조화 (`T=0.0`, `--no-relax`)** | **657.2 tok/s** *(TTFT 51 ms)* | **562.7 tok/s** *(TTFT 60 ms)* | 엄격 무손실 (`E[τ]=9.48`, 1× A100의 `94.3%`) |
+| **KO 구조화 (`T=0.0`)** | **651.3 tok/s** *(TTFT 67 ms)* | **559.9 tok/s** *(TTFT 79 ms)* | `5.1bpw` `--slots 2`: `566.1 tok/s` (`med 564.2`) |
+| **EN / KO 코드 (`T=0.0`)** | **605.9 / 570.8 tok/s** | **498.8 / 493.5 tok/s** | `E[τ]=8.1–8.3`; Native MTP `388.7 / 339.9` |
+| **EN / KO 산문 (`T=0.0`)** | **286.3 / 218.5 tok/s** | **269.0 / 239.7 tok/s** | Native MTP EN `281.6 / 249.5 tok/s` |
+| **EN / KO 자유 JSON (`T=0.0`)** | **349.4 / 468.7 tok/s** | **300.6 / 433.8 tok/s** | 비제약 JSON |
+| **EN / KO Grammar JSON (`T=0.0`)** | **337.8 / 336.0 tok/s** | **275.5 / 320.0 tok/s** | 비트동일 GBNF (`v0.3.2` `+10.2~16.2%`) |
+| **EN / KO 코드 (`T=0.7` 무손실)** | **423.9 / 470.2 tok/s** | **370.2 / 352.3 tok/s** | 단일 GPU `DMTP B=16` (`v0.3.2` KO `+15.2%`) |
+| **EN / KO 산문 (`T=0.7` 무손실)** | **180.2** *(D2)* · **171.3 / 148.6** *(DMTP)* | **157.2** *(D2)* · **154.3 / 153.8** *(DMTP)* | `DMTP` Direct 모드 `v0.3.2` `+9.1~22.8%` |
+| **다중 요청 `C2 / C4 / C8` 구조화** | **886.2 / 868.0 / 812.5 tok/s** | **770.1 / 751.1 / 712.9 tok/s** | Overlap-dec (`C2` steady `807.7 / 697.9 tok/s`) |
+| **순수 프리필 `4K` (`pf_hi` / 표준)** | **9,007** *(2,921)* tok/s *(0.46 s)* | **7,968** *(2,716)* tok/s *(0.51 s)* | **`3.08× / 2.93×`** `sm_86` IMMA/QSA 가속 |
+| **순수 프리필 `16K` / `32K` (`pf_hi`)** | **8,039 / 7,789 tok/s** *(2.04 / 4.21 s)* | **7,245 / 7,044 tok/s** *(2.26 / 4.65 s)* | `vx-prefill`, `f16 KV`, `0 failure(s)` |
+
+### 3. 소비자 Ampere 오프로드 — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
 
 별도 튜닝 플래그 없는 **순정 OOB 기본값** 기준입니다. Windows WDDM 비페이징 VRAM 가드와 **8-wide AVX2 회전 활성화 `FITQ_T2..T5` CPU 전문가 레인**(`FITQ_T4` `210.9 us/row`, 기존 스칼라 FWHT 대비 **`11.9×` 가속**, `110만+` 청크 중 스킵 `0건`)이 기본 동작합니다.
 

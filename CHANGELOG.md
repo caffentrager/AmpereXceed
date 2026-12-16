@@ -4,6 +4,22 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.3.2] - 2026-12-16
+
+### Same-GPU `DMTP` Direct Zero-Copy Mode (+9–23% `T=0.7`), Bit-Exact Fast Grammar-Guided JSON (+10–16%) & Verified RTX 3090 24 GB (350 W) Benchmarks (#19)
+- **Same-GPU `DMTP` Direct Zero-Copy Default (`src/spec/dflash2_cuda.cu`, #19)**:
+  - Unified single-GPU `DMTP` (`draft_device == target_device && draft_device2 < 0`) with standalone `DFlash2` to default to `worker_on = false, early_l45_on = false`, eliminating unnecessary thread wakeup, 16-slot staging copies, and same-GPU stream/SM contention (while keeping async worker + `early_l45` on dedicated aux-GPU and dual-GPU topologies; explicit `VX_DFLASH2_WORKER=1` still respected).
+  - Verified on full-power **1× RTX 3090 24 GB (350 W, `Qwen4-35B-A3B` FITQ, `T=0.7` lossless)**: **`8/8`** wins across `5.1bpw` & `4.2bpw` EN/KO — `5.1bpw` EN prose **`141.5 → 154.3 tok/s` (`+9.1%`)**, KO prose **`125.3 → 153.8 tok/s` (`+22.8%`)**, KO code **`338.1 → 352.3 tok/s` (`+4.2%`)**; `4.2bpw` KO code **`408.1 → 470.2 tok/s` (`+15.2%`)**, EN code **`418.1 → 423.9 tok/s` (`+1.4%`)**.
+- **100% Bit-Exact Grammar-Guided JSON Fast Path (`src/spec/sampler.h`, `src/serve/grammar.cpp`, `src/spec/spec_env_config.cuh`, `src/spec/spec_step_runtime.cuh`, `tests/serve_protocol_fixture.cpp`, #19)**:
+  - Added `is_allowed()` (O(1) cached or ~30 ns direct DFA byte step), `copy_allowed_u32()` (~2 µs direct `uint64_t → uint32_t` bitset copy), and `unique_allowed_token()` (`std::countr_zero` scan) to `spec::Grammar` / `GbnfGrammar`, eliminating `15× 248 KB` mask expansions per round in `draft()`.
+  - Added bit-exact **Lazy Greedy Grammar Walk** in `device_walk()` (skips `ensure_main_logits()`, `ds_row_in`, `ds_masks` H2D, `ds_build`, and `ds_walk` whenever unconstrained GPU `argmax` along the greedy path is already grammar-allowed) plus per-batch `grammar_state` mask deduplication on fallback.
+  - Verified on **1× RTX 3090 24 GB (350 W, `T=0.0`, JSON Schema GBNF, 100% bit-exact)**: **`4/4`** wins — `5.1bpw` EN **`240.1 → 275.5 tok/s` (`+14.7%`)**, KO **`275.3 → 320.0 tok/s` (`+16.2%`)**; `4.2bpw` EN **`302.9 → 337.8 tok/s` (`+11.5%`, 96.7% of unconstrained Free JSON)**, KO **`305.0 → 336.0 tok/s` (`+10.2%`, med `+14.5%`)**.
+  - Added exhaustive cold/warm bit-exact parity test `test_grammar_fast_helpers_exact_parity` (`serve_protocol_fixture`: `2,021 checks passed`).
+- **Verified 1× RTX 3090 24 GB (350 W) Full `sparkDash` + `vx-prefill` Benchmark Tables (`README.md`, `README.ko.md`)**:
+  - `Qwen4-35B-A3B` FITQ `4.2bpw` (100% VRAM) / `5.1bpw` (`90–99.6%` VRAM): EN Struct `--no-relax` **`657.2 / 562.7 tok/s`**, KO Struct **`651.3 / 559.9 tok/s`**, EN Code **`605.9 / 498.8 tok/s`**, Multi-Request `C2` **`886.2 / 770.1 tok/s`**, Pure Prefill `4K pf_hi` **`9,007 / 7,968 tok/s`** (`3.08× / 2.93×` over standard).
+
+---
+
 ## [0.3.1] - 2026-12-16
 
 ### DFlash2 `M=32` Dual-Arch & Multi-Replica Spec/Serve Optimizations, Dynamic Low-VRAM & `KvMode::Q4` Suite, `sm_86+` High-Speed Prefill & Multi-GPU Guide (#14, #15, #16, #17, #18)

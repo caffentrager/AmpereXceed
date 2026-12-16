@@ -9,9 +9,9 @@
 
 **AmpereXceed** is a standalone C++20/CUDA inference engine forked from **CUDAXceed** and specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **NVIDIA A100 (40/80 GB PCIe & SXM4 NVLink)**, **Fully-Unlocked NVIDIA CMP 170HX (64/80 GB HBM2e)**, and **Consumer/Workstation RTX 30-Series / A40 / A6000** — running **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next 125.7B** and **Qwen4-35B-A3B**) with first-class **FITQ-128** (`FITQ_T2..T5`) quantization, **Native MTP / DFlash2 / DMTP** speculative decoding, **AVX2 rotated-activation CPU expert lane** for offload cards, prompt-aware `--lang-guard`, and an OpenAI/Ollama-compatible HTTP server.
 
-> **Verified Status (`v0.3.1`)**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
+> **Verified Status (`v0.3.2`)**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× NVIDIA RTX 3090 24GB (350 W, Linux, CUDA 12.9 `sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
 >
-> **v0.3.1 Highlights**: **DFlash2 `M=32` Dual-Arch & Batched Flash-WMMA GQA + Multi-Replica Lookahead** (`264.6 tok/s` `N=1` `Q4=2` / `327.1 tok/s` `N=2` on RTX 3060 12GB `2.2bpw`, `TCP_NODELAY` + 64 KB SSE coalescing, zero-malloc decode), **Dynamic Model-Aware Low-VRAM Pareto Suite + `KvMode::Q4` (`--kv q4`) + DFlash2 SWA Ring KV** (6–12 GiB auto-tuning with zero impact on surplus A100/CMP 170HX rigs), **`sm_86+` Zero-cuBLAS IMMA & INT8 QSA High-Speed Prefill** (`2,658 tok/s` 4K F16 on RTX 3060), and **Pure-PCIe Auto-TP (`--stages auto`) + Distilled `B=16` DFlash2/DMTP**.
+> **v0.3.2 Highlights**: **Bit-Exact Fast Grammar-Guided JSON** (`+10.2–16.2%` via `is_allowed()` + Lazy Greedy Grammar Walk — `337.8 tok/s` on RTX 3090 `4.2bpw`, `96.7%` of Free JSON), **Same-GPU `DMTP` Direct Zero-Copy Default** (`+9–23%` on `T=0.7` lossless sampling — `470.2 tok/s` KO Code on RTX 3090 `4.2bpw`), **RTX 3090 24GB Verified `657.2 tok/s` strict lossless / `9,007 tok/s` `4K pf_hi` prefill**, plus **DFlash2 `M=32` / Dynamic Low-VRAM Pareto Suite / `KvMode::Q4` / `sm_86+` Zero-cuBLAS Prefill**.
 
 ---
 
@@ -48,7 +48,26 @@ All decode numbers below follow the standardized **`sparkDash (EN)` + `sparkDash
 | **Pure Prefill `4K` (`pf_hi`)** | **10,421 / 10,015 tok/s** *(0.39 s)* | **7,106** / 3,280* tok/s | *5.1bpw on 1× 80GB uses RAM offload |
 | **Pure Prefill `16K` / `32K` (`pf_hi,pf_far`)** | **11,888 / 11,811 tok/s** *(4.2bpw)* | **8,261 / 8,361 tok/s** *(4.2bpw)* | `5.1bpw` 2×: `11,510 / 11,432 tok/s` |
 
-### 2. Consumer Ampere Offload — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
+### 2. Consumer Flagship Ampere — 1× NVIDIA RTX 3090 24GB (`sm_86`, 350 W, Linux, PCIe 4.0 x16)
+
+Measured on `v0.3.2` (`sparkDash EN + KO`, Best-of-3 excl. warmup, `f16 KV`, `invariance_mismatches = 0`, `exactly-once violations = 0`). `4.2bpw` runs **100.0% All-VRAM** (`misses = 0.0`, `4.2 GB` spare); `5.1bpw` holds **90.3% (`slots=8`) / 98.0% (`slots=2`) / 99.6% (prefill)** of routed experts in VRAM.
+
+#### Qwen4-35B-A3B (`VX-Qwen4-35B-A3B-KO-FITQ`, `4.2bpw` / `5.1bpw`, `B=16` DFlash2 & DMTP)
+| Workload (`sparkDash EN / KO`) | `4.2bpw` (`100%` VRAM) | `5.1bpw` (`90.3–98.0%` VRAM) | Notes |
+|---|---:|---:|---|
+| **EN Struct (`T=0.0`, `--no-relax`)** | **657.2 tok/s** *(TTFT 51 ms)* | **562.7 tok/s** *(TTFT 60 ms)* | Strict lossless (`E[τ]=9.48`, `94.3%` of 1× A100) |
+| **KO Struct (`T=0.0`)** | **651.3 tok/s** *(TTFT 67 ms)* | **559.9 tok/s** *(TTFT 79 ms)* | `5.1bpw` `--slots 2`: `566.1 tok/s` (`med 564.2`) |
+| **EN / KO Code (`T=0.0`)** | **605.9 / 570.8 tok/s** | **498.8 / 493.5 tok/s** | `E[τ]=8.1–8.3`; Native MTP `388.7 / 339.9` |
+| **EN / KO Prose (`T=0.0`)** | **286.3 / 218.5 tok/s** | **269.0 / 239.7 tok/s** | Native MTP EN `281.6 / 249.5 tok/s` |
+| **EN / KO Free JSON (`T=0.0`)** | **349.4 / 468.7 tok/s** | **300.6 / 433.8 tok/s** | Unconstrained JSON |
+| **EN / KO Guided JSON (`T=0.0`)** | **337.8 / 336.0 tok/s** | **275.5 / 320.0 tok/s** | Bit-exact GBNF (`+10.2–16.2%` in `v0.3.2`) |
+| **EN / KO Code (`T=0.7` Lossless)** | **423.9 / 470.2 tok/s** | **370.2 / 352.3 tok/s** | Same-GPU `DMTP B=16` (`+15.2%` KO in `v0.3.2`) |
+| **EN / KO Prose (`T=0.7` Lossless)** | **180.2** *(D2)* · **171.3 / 148.6** *(DMTP)* | **157.2** *(D2)* · **154.3 / 153.8** *(DMTP)* | `DMTP` direct mode `+9.1–22.8%` in `v0.3.2` |
+| **Multi-Request `C2 / C4 / C8` Struct** | **886.2 / 868.0 / 812.5 tok/s** | **770.1 / 751.1 / 712.9 tok/s** | Overlap-dec (`C2` steady `807.7 / 697.9 tok/s`) |
+| **Pure Prefill `4K` (`pf_hi` / std)** | **9,007** *(2,921)* tok/s *(0.46 s)* | **7,968** *(2,716)* tok/s *(0.51 s)* | **`3.08× / 2.93×`** `sm_86` IMMA/QSA speedup |
+| **Pure Prefill `16K` / `32K` (`pf_hi`)** | **8,039 / 7,789 tok/s** *(2.04 / 4.21 s)* | **7,245 / 7,044 tok/s** *(2.26 / 4.65 s)* | `vx-prefill`, `f16 KV`, `0 failure(s)` |
+
+### 3. Consumer Ampere Offload — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
 
 Zero tuning flags required (100% out-of-the-box default). Features WDDM non-paging headroom guards and an **8-wide AVX2 rotated-activation `FITQ_T2..T5` CPU expert lane** (`210.9 us/row` on `FITQ_T4`, `11.9×` faster than scalar FWHT, `0` skipped chunks across `>1.1M` chunks).
 
