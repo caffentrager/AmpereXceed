@@ -27,13 +27,21 @@ inline bool pf_should_auto_1buf(double stage_layer_max, uint64_t card_vram) {
   return stage_layer_max >= 2.0e9 || (card_vram > 0 && stage_layer_max > 0.10 * static_cast<double>(card_vram));
 }
 
+// True on consumer/workstation Ampere+ (sm_86/87/89/120) where Track A's compact SMEM,
+// 3-pass LPT FITQ IMMA, and unified S4 scratch activate.
+// Strictly false on datacenter sm_80 (A100 / CMP 170HX) / sm_90 / sm_100 and pre-Ampere GPUs.
+inline constexpr bool pf_use_sm86_opt_cc(int cc_major, int cc_minor) {
+  const int cc = cc_major * 10 + cc_minor;
+  return (cc >= 86 && cc < 90) || cc >= 120;
+}
+
 // Prefill workspace upper bound (bytes) for the engine's VRAM plan: the engine leaves it free next to its margin, the
 // rest becomes expert cache (static market). Mirrors Prefiller's allocation: chunk residual, pass input buffer,
 // sub-chunk buffers, the stream buffers (a whole layer's experts, the bound), the indexer score block and the head rows.
 // layer_max_bytes > 0: the largest layer stream measured on the loaded engine (else every routed expert of the largest
 // layer).
 inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfConfig& p, int max_context, int max_requests,
-                          double layer_max_bytes = -1, int cc_major = 0) {
+                          double layer_max_bytes = -1, int cc_major = 0, int cc_minor = 0) {
   const auto& h = mb.hp;
   const double H = h.n_embd, HCH = static_cast<double>(h.n_embd) * h.hc_count, ff = h.expert_ff, used = h.n_expert_used;
   const int C = std::min(p.chunk, max_context), S = std::min(p.sub, C);
@@ -41,8 +49,10 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const double qq = static_cast<double>(h.n_head) * h.key_length, conv = 2.0 * h.ssm_group * h.ssm_state + h.ssm_inner;
   const double kmax = std::max({HCH, qq, static_cast<double>(h.ssm_inner), H});
   const double limb_b = p.hilo ? 4.0 : 2.0;  // PA/PB/PG allocate .l only when hilo=true
+  const bool sm86_opt = pf_use_sm86_opt_cc(cc_major, cc_minor);
 
-  // Detect whether Ampere+ FITQ IMMA runs with unified scratch (omitting PB/PG/yfx/gbuf/ubuf).
+  // Detect whether consumer/workstation Ampere+ (sm_86/87/89/120) FITQ IMMA runs with unified scratch
+  // (omitting PB/PG/yfx/gbuf/ubuf). Strictly isolated from datacenter sm_80 (A100 / CMP 170HX).
   bool all_routed_fitq = false;
   bool seen_routed = false;
   for (const auto& bt : mb.tensors) {
@@ -56,7 +66,7 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   }
   const char* env_imma = std::getenv("VX_PF_FITQ_IMMA");
   const bool imma_env_on = (!env_imma || !*env_imma) ? true : (std::atoi(env_imma) != 0);
-  const bool fitq_imma = !p.hilo && cc_major >= 8 && imma_env_on && seen_routed && all_routed_fitq &&
+  const bool fitq_imma = !p.hilo && sm86_opt && imma_env_on && seen_routed && all_routed_fitq &&
                          ((h.n_embd & 127) == 0) && ((h.expert_ff & 127) == 0) &&
                          h.n_expert > 0 && h.n_expert <= 512 && S <= 32767;
 
@@ -64,7 +74,7 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const double hc_ple_b = Sd * 4.0 * (2.0 * HCH + h.hc_count);
   const double nch = std::ceil(Sd / 32.0);
   const double gdn_amp_ws_b =
-      (cc_major >= 8 && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
+      (sm86_opt && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
        (h.ssm_dt_rank % h.ssm_group) == 0)
           ? (nch * (static_cast<double>(h.ssm_dt_rank) * (2.0 * 8192.0 + 2048.0 + 272.0) +
                     static_cast<double>(h.ssm_group) * (2.0 * 8192.0)) + 4096.0)
@@ -92,15 +102,13 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   // Persistent sub-chunk buffers (normed & mw now live inside scratch_b).
   const double fixed_sub = Sd * (4.0 * (h.hc_low_rank + h.hc_count + 2.0 * H + h.n_expert + 2.0) +
                                  (limb_b * kmax + 4.0 * kmax / 32.0 + 4.0) + used * 8.0);
-  const double q8_imma_b = (!p.hilo && cc_major >= 8)
+  const double q8_imma_b = (!p.hilo && sm86_opt)
                                ? (Sd * (kmax + 4.0 * kmax / 32.0) + 4096.0)
                                : 0.0;
-  const char* env_mtp = std::getenv("VX_S4_MTP_BATCH");
-  const bool mtp_batch_on = (!env_mtp || !*env_mtp || std::atoi(env_mtp) > 0) && (mb.bytes.mtp > 0);
   double moe_prep_b = 0.0;
   if (fitq_imma) {
-    const double pg_mtp = mtp_batch_on ? (4.0 * Sd * (limb_b * H + 4.0 * H / 32.0 + 4.0)) : 0.0;
-    moe_prep_b = pg_mtp + cpos * 4.0 + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
+    // Unified FITQ IMMA omits PB/PG/yfx entirely (MTP batch fc_h slices through PA when PG.h == nullptr).
+    moe_prep_b = cpos * 4.0 + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
   } else {
     moe_prep_b = cpos * (limb_b * ff + 4.0 * ff / 32.0 + 4.0 + limb_b * H + 4.0 * H / 32.0 + 4.0 + 4.0) +
                  Sd * 8.0 * H + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;

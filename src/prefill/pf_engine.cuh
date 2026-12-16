@@ -978,7 +978,8 @@ struct Prefiller::Impl {
       }
       return true;
     };
-    fitq_imma_ws_on = !use_hilo_ws && !pf_repro_or_exact() && I.cfg.card.cc_major >= 8 &&
+    const bool sm86_opt = pf_host::pf_use_sm86_opt_cc(I.cfg.card.cc_major, I.cfg.card.cc_minor);
+    fitq_imma_ws_on = !use_hilo_ws && !pf_repro_or_exact() && sm86_opt &&
                       !pf_tpep_device_shared(I.cfg.device) && s <= 32767 &&
                       pf_ampere_fitq_imma_env_enabled(I.cfg.device) && all_layers_fitq();
     if (!fitq_imma_ws_on) {
@@ -990,15 +991,9 @@ struct Prefiller::Impl {
       PG.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.H) : nullptr;
       PG.s = alloc<float>(cpos);
       PG.sum = alloc<float>(cpos * D.H / 32);
-    } else if (mtp_hdr != nullptr) {
-      const size_t pg_mtp_rows = 4 * s;
-      PG.h = alloc<__half>(pf_x_rows(pg_mtp_rows) * D.H);
-      PG.l = nullptr;
-      PG.s = alloc<float>(pg_mtp_rows);
-      PG.sum = alloc<float>(pg_mtp_rows * D.H / 32);
     }
     auto align256 = [](size_t b) -> size_t { return (b + 255ull) & ~255ull; };
-    if (!use_hilo_ws && !pf_repro_or_exact() && I.cfg.card.cc_major >= 8 && !pf_tpep_device_shared(I.cfg.device)) {
+    if (!use_hilo_ws && !pf_repro_or_exact() && sm86_opt && !pf_tpep_device_shared(I.cfg.device)) {
       const size_t q8_x_bytes = align256(s * kmax) + align256(s * (kmax >> 5) * sizeof(float)) + 4096ull;
       q8_imma_ws = alloc<uint8_t>(q8_x_bytes);
       ext_q8_ws.base = q8_imma_ws;
@@ -1035,7 +1030,7 @@ struct Prefiller::Impl {
     const size_t qkv_end = gdn_tail + align256(s * D.conv_dim * 4);
     size_t gdn_amp_off = gdn_tail;
     size_t gdn_amp_sz = 0;
-    if (I.cfg.card.cc_major >= 8 && I.P.n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+    if (sm86_opt && I.P.n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
         D.k_heads > 0 && D.v_heads > 0 && (D.v_heads % D.k_heads) == 0 && !pf_tpep_device_shared(I.cfg.device)) {
       const size_t nch = (s + 31) / 32;
       gdn_amp_sz = align256(static_cast<size_t>(D.v_heads) * nch * 4096ull * sizeof(__half)) +
@@ -1253,18 +1248,48 @@ struct Prefiller::Impl {
     return I.cfg.card.cc_major >= 7 && I.cfg.sel.mode == Mode::Default &&
            !I.cfg.sel.require_batch_invariance && !I.cfg.sel.verify;
   }
-  void prep_dense(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, size_t max_w_elems, bool all_supported,
-                  bool preserve_ag_x = false) {
+  bool w_native_dense_ok(const W& w, bool is_hc_up = false) const {
+    if (!w.d || w.nrows <= 0 || w.ncols <= 0 || (w.ncols & 31) != 0) return false;
+    const auto addr = reinterpret_cast<uintptr_t>(w.d);
+    if (w.hc_q8s) {
+      if ((addr & 15u) != 0 || (w.row_bytes & 15) != 0) return false;
+      if (!is_hc_up)
+        return ((w.ncols & 255) == 0) && (w.row_bytes >= static_cast<int64_t>(w.ncols >> 8) * 272);
+      return ((w.ncols & 63) == 0) && w.ncols <= 320 &&
+             (w.row_bytes >= static_cast<int64_t>(w.ncols) + static_cast<int64_t>(w.ncols >> 5) * 2);
+    }
+    if (w.type == T_Q8_0)
+      return ((addr & 1u) == 0) && ((w.row_bytes & 1) == 0) &&
+             (w.row_bytes >= static_cast<int64_t>(w.ncols >> 5) * 34);
+    if (w.type == T_BF16 || w.type == T_F16)
+      return ((addr & 15u) == 0) && ((w.row_bytes & 15) == 0) &&
+             (w.row_bytes >= static_cast<int64_t>(w.ncols) * 2);
+    return false;
+  }
+  bool w_cublas_dense_ok(const W& w) const {
+    if (!w.d || w.nrows <= 0 || w.ncols <= 0 || (w.ncols & 31) != 0) return false;
+    return w.hc_q8s || pf_tpep_cublas_fmt_supported(w.type);
+  }
+  bool w_native_or_f32_ok(const W& w) const {
+    return w_native_dense_ok(w) || (w.type == T_F32 && !pf_f32_tc_active());
+  }
+  bool w_cublas_or_f32_ok(const W& w) const {
+    return w_cublas_dense_ok(w) || (w.type == T_F32 && !pf_f32_tc_active());
+  }
+  bool prep_dense(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, size_t max_w_elems,
+                  bool all_native_ok, bool all_cublas_ok, bool preserve_ag_x = false) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
     if (!preserve_ag_x) pf_tpep_cublas_invalidate_x(I.cfg.device);
-    if (!pf_tpep_device_shared(I.cfg.device) &&
-        ((tpep && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70()) && all_supported &&
-        pf_tpep_can_skip_prep_dense(I.cfg.device, eff_hilo(), n, K, max_w_elems, true, cs)) {
+    if ((ldx & 3) == 0 && !pf_tpep_device_shared(I.cfg.device) &&
+        ((tpep && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70()) &&
+        pf_tpep_can_skip_prep_dense_ex(I.cfg.device, eff_hilo(), n, K, max_w_elems,
+                                       all_native_ok, all_cublas_ok, cs)) {
       pb.raw_x = x;
       pb.raw_ldx = ldx;
-      return;
+      return true;
     }
     prep(x, ldx, K, n, pb);
+    return false;
   }
   PfGemmArgs args(const W& w, const PrepBuf& pb) const {
     PfGemmArgs a;
@@ -1315,23 +1340,27 @@ struct Prefiller::Impl {
   bool can_hc_f16_io(const HcW& h, int n) const {
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
-    if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 7) != 0) return false;
-    if (h.has_inject && !pf_tpep_cublas_fmt_supported(h.inject.type)) return false;
+    if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 31) != 0) return false;
     if (pf_tpep_device_shared(I.cfg.device)) return false;
     if (!((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70())) return false;
+    const bool down_native = w_native_dense_ok(h.down, false) && (!h.has_inject || w_native_dense_ok(h.inject, false));
+    const bool up_native = w_native_dense_ok(h.up, true);
+    const bool all_cublas = w_cublas_dense_ok(h.down) && w_cublas_dense_ok(h.up) &&
+                            (!h.has_inject || w_cublas_dense_ok(h.inject));
     const size_t w_max = std::max({
         static_cast<size_t>(h.down.nrows) * static_cast<size_t>(h.down.ncols),
         static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols),
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0)});
-    return pf_tpep_can_hc_f16_io(I.cfg.device, n, D.HCH, h.up.ncols, w_max, h.has_inject ? h.inject.type : 0u, cs);
+    return pf_tpep_can_hc_f16_io(I.cfg.device, n, D.HCH, h.up.ncols, w_max,
+                                 down_native, up_native, all_cublas, cs);
   }
   // HC mixing of rows [0, n) of `hy` (one sub-chunk) into `mixed` (and `inj` with an inject matrix)
   void hc_mix(const HcW& h, const exec::WindowHeader* hdr, const float* hy, int n,
               bool skip_norm = false, bool norm_is_f16 = false) {
     const bool fast_glue = !pf_repro_or_exact() && ((D.H & 3) == 0);
     const bool want_xhi = fast_glue && !eff_hilo();
-    const bool down_sup = (h.down.hc_q8s || pf_tpep_cublas_fmt_supported(h.down.type)) &&
-                          (!h.has_inject || pf_tpep_cublas_fmt_supported(h.inject.type));
+    const bool down_native = w_native_dense_ok(h.down, false) && (!h.has_inject || w_native_dense_ok(h.inject, false));
+    const bool down_cublas = w_cublas_dense_ok(h.down) && (!h.has_inject || w_cublas_dense_ok(h.inject));
     const size_t w_down_max = std::max(
         static_cast<size_t>(h.down.nrows) * static_cast<size_t>(h.down.ncols),
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0));
@@ -1350,13 +1379,15 @@ struct Prefiller::Impl {
     for (int off = 0; off < n; off += step) {
       const int m = std::min(step, n - off);
       const bool keep_norm_xhi = want_xhi && (step == n) && (off == 0);
-      prep_dense(normed + static_cast<size_t>(off) * D.HCH, D.HCH, D.HCH, m, PA, w_down_max, down_sup, keep_norm_xhi);
+      prep_dense(normed + static_cast<size_t>(off) * D.HCH, D.HCH, D.HCH, m, PA, w_down_max,
+                 down_native, down_cublas, keep_norm_xhi);
       gemm(h.down, PA, m, t320 + static_cast<size_t>(off) * h.down.nrows, h.down.nrows, EPI_SILU_DIV4);
       if (h.has_inject) gemm(h.inject, PA, m, inj + static_cast<size_t>(off) * D.HC, D.HC, EPI_2SIGMOID_DIV4);
     }
-    const bool up_sup = (h.up.hc_q8s || pf_tpep_cublas_fmt_supported(h.up.type));
+    const bool up_native = w_native_dense_ok(h.up, true);
+    const bool up_cublas = w_cublas_dense_ok(h.up);
     prep_dense(t320, h.down.nrows, h.down.nrows, n, PA,
-               static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_sup);
+               static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_native, up_cublas);
     bool fused_up_mix = false;
     if (fast_glue && use_f16_io && h.up.hc_q8s && D.HC == 4 && (D.H & 31) == 0) {
       PfGemmArgs a_up = args(h.up, PA);
@@ -1395,17 +1426,18 @@ struct Prefiller::Impl {
       hc_norm_kernel<<<dim3(D.HC, n_loc), 256, 0, cs>>>(hdr, hy_loc, h.norm, D, normed);
       VX_CK(cudaGetLastError());
     }
-    const bool down_sup = (h.down.hc_q8s || pf_tpep_cublas_fmt_supported(h.down.type)) &&
-                          (!h.has_inject || pf_tpep_cublas_fmt_supported(h.inject.type));
+    const bool down_native = w_native_dense_ok(h.down, false) && (!h.has_inject || w_native_dense_ok(h.inject, false));
+    const bool down_cublas = w_cublas_dense_ok(h.down) && (!h.has_inject || w_cublas_dense_ok(h.inject));
     const size_t w_down_max = std::max(
         static_cast<size_t>(h.down.nrows) * static_cast<size_t>(h.down.ncols),
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0));
-    prep_dense(normed, D.HCH, D.HCH, n_loc, PA, w_down_max, down_sup, want_xhi);
+    prep_dense(normed, D.HCH, D.HCH, n_loc, PA, w_down_max, down_native, down_cublas, want_xhi);
     gemm(h.down, PA, n_loc, t320, h.down.nrows, EPI_SILU_DIV4);
     if (h.has_inject) gemm(h.inject, PA, n_loc, inj, D.HC, EPI_2SIGMOID_DIV4);
-    const bool up_sup = (h.up.hc_q8s || pf_tpep_cublas_fmt_supported(h.up.type));
+    const bool up_native = w_native_dense_ok(h.up, true);
+    const bool up_cublas = w_cublas_dense_ok(h.up);
     prep_dense(t320, h.down.nrows, h.down.nrows, n_loc, PA,
-               static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_sup);
+               static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_native, up_cublas);
     gemm(h.up, PA, n_loc, mw, D.HCH);
     pf_tpep_hc_mix_sp(mw, normed, D, n_loc, wire_out, fp32_loc_out, eff_hilo(), cs);
   }
@@ -2375,10 +2407,11 @@ struct Prefiller::Impl {
                                               static_cast<int64_t>(ple_stride), I.ple_rows, I.ple_row_bytes, I.ple_dim, mixed);
         }
         VX_CK(cudaGetLastError());
-        const bool ple_sup = pf_tpep_cublas_fmt_supported(I.ple_key.type) && pf_tpep_cublas_fmt_supported(I.ple_value.type);
+        const bool ple_native = w_native_dense_ok(I.ple_key) && w_native_dense_ok(I.ple_value);
+        const bool ple_cublas = w_cublas_dense_ok(I.ple_key) && w_cublas_dense_ok(I.ple_value);
         const size_t ple_w = std::max(static_cast<size_t>(I.ple_key.nrows) * static_cast<size_t>(I.ple_key.ncols),
                                       static_cast<size_t>(I.ple_value.nrows) * static_cast<size_t>(I.ple_value.ncols));
-        prep_dense(mixed, D.H, D.H, n, PA, ple_w, ple_sup);
+        prep_dense(mixed, D.H, D.H, n, PA, ple_w, ple_native, ple_cublas);
         gemm(I.ple_key, PA, n, normed, D.HCH);
         float* ple_y = (tpep && tpep_view.host_mode == 0 && ybuf_ar[1])
                            ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
@@ -2425,14 +2458,15 @@ struct Prefiller::Impl {
         attn_y = host_attn_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
       }
       if (w.kind == model::LayerKind::GDN) {
-        const auto raw_ok = [&](uint32_t t) { return pf_tpep_cublas_fmt_supported(t) || (t == T_F32 && !pf_f32_tc_active()); };
-        const bool gdn_in_sup = raw_ok(w.qkv.type) && raw_ok(w.z.type) &&
-                                raw_ok(w.alpha.type) && raw_ok(w.beta.type);
+        const bool gdn_in_native = w_native_or_f32_ok(w.qkv) && w_native_or_f32_ok(w.z) &&
+                                   w_native_or_f32_ok(w.alpha) && w_native_or_f32_ok(w.beta);
+        const bool gdn_in_cublas = w_cublas_or_f32_ok(w.qkv) && w_cublas_or_f32_ok(w.z) &&
+                                   w_cublas_or_f32_ok(w.alpha) && w_cublas_or_f32_ok(w.beta);
         const size_t gdn_in_w = std::max(
             static_cast<size_t>(w.qkv.nrows) * static_cast<size_t>(w.qkv.ncols),
             static_cast<size_t>(w.z.nrows) * static_cast<size_t>(w.z.ncols));
         const bool keep_mix_xhi = sp_sub || (!pf_repro_or_exact() && !eff_hilo() && ((D.H & 3) == 0));
-        prep_dense(mixed, D.H, D.H, n, PA, gdn_in_w, gdn_in_sup, keep_mix_xhi);
+        prep_dense(mixed, D.H, D.H, n, PA, gdn_in_w, gdn_in_native, gdn_in_cublas, keep_mix_xhi);
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
         gemm(w.alpha, PA, n, ab_a, D.v_heads);
@@ -2542,12 +2576,14 @@ struct Prefiller::Impl {
                                                                                         w.A, w.dt, D, ob, gch_min);
         const bool ob2_fused_xhi = !pf_repro_or_exact() && D.vd == 128;
         const size_t w_out_e = static_cast<size_t>(w.out.nrows) * static_cast<size_t>(w.out.ncols);
-        const bool w_out_sup = pf_tpep_cublas_fmt_supported(w.out.type);
+        const bool w_out_native = w_native_dense_ok(w.out);
+        const bool w_out_cublas = w_cublas_dense_ok(w.out);
         const bool skip_ob2_f32 =
-            ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup &&
+            ob2_fused_xhi && !eff_hilo() && !dbg &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
-            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e, true, cs);
+            pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e,
+                                           w_out_native, w_out_cublas, cs);
         if (ob2_fused_xhi) {
           pf_gdn_out_norm_f16_fused(I.cfg.device, hk, ob, zb, w.ssm_norm, D, n, ob2, !eff_hilo(), cs, skip_ob2_f32);
         } else {
@@ -2555,18 +2591,21 @@ struct Prefiller::Impl {
           VX_CK(cudaGetLastError());
         }
         prep_dense(ob2, D.v_heads * D.vd, D.v_heads * D.vd, n, PA,
-                   w_out_e, w_out_sup, ob2_fused_xhi && !eff_hilo());
+                   w_out_e, w_out_native, w_out_cublas, ob2_fused_xhi && !eff_hilo());
         gemm(w.out, PA, n, attn_y, D.H);
       } else {
         const int qq = D.q_heads * D.hd;
         const bool qsa_kv_only = R.last_dead_opt && (l == R.NL - 1) && (sb.ffn_n <= 0);
         const int ffp32 = fast_fp32_math();
-        const bool qsa_in_sup = pf_tpep_cublas_fmt_supported(w.q.type) && pf_tpep_cublas_fmt_supported(w.k.type) &&
-                                pf_tpep_cublas_fmt_supported(w.v.type) && pf_tpep_cublas_fmt_supported(w.iq.type) &&
-                                pf_tpep_cublas_fmt_supported(w.ik.type);
+        const bool qsa_in_native = w_native_dense_ok(w.q) && w_native_dense_ok(w.k) &&
+                                   w_native_dense_ok(w.v) && w_native_dense_ok(w.iq) &&
+                                   w_native_dense_ok(w.ik);
+        const bool qsa_in_cublas = w_cublas_dense_ok(w.q) && w_cublas_dense_ok(w.k) &&
+                                   w_cublas_dense_ok(w.v) && w_cublas_dense_ok(w.iq) &&
+                                   w_cublas_dense_ok(w.ik);
         const size_t qsa_in_w = static_cast<size_t>(w.q.nrows) * static_cast<size_t>(w.q.ncols);
         const bool keep_mix_xhi = sp_sub || (!pf_repro_or_exact() && !eff_hilo() && ((D.H & 3) == 0));
-        prep_dense(mixed, D.H, D.H, n, PA, qsa_in_w, qsa_in_sup, keep_mix_xhi);
+        prep_dense(mixed, D.H, D.H, n, PA, qsa_in_w, qsa_in_native, qsa_in_cublas, keep_mix_xhi);
         if (qsa_kv_only) {
           gemm(w.k, PA, n, kb, D.kv_heads * D.hd);
           gemm(w.v, PA, n, vb, D.kv_heads * D.hd);
@@ -2620,7 +2659,7 @@ struct Prefiller::Impl {
                     I.cfg.card.cc_major, optin_smem, true, merged_n, cs,
                     hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                     q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
-                    sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
+                    nullptr, nullptr, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
               VX_CK(cudaGetLastError());
               bi = bi_end;
               continue;
@@ -2669,7 +2708,7 @@ struct Prefiller::Impl {
           if (cfg.timing) VX_CK(cudaEventRecord(idx_e1, cs));
           if (D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact() &&
               pf_tpep_try_launch_qsa_attn_ampere(
-                  I.cfg.card.cc_major, optin_smem, bk.nb <= D_qsa.ix_top_blocks, bk.n, cs,
+                  I.cfg.card.cc_major, optin_smem, false, bk.n, cs,
                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                   q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
                   sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
@@ -2708,7 +2747,7 @@ struct Prefiller::Impl {
         }
         prep_dense(att, qq, qq, n, PA,
                    static_cast<size_t>(w.o.nrows) * static_cast<size_t>(w.o.ncols),
-                   pf_tpep_cublas_fmt_supported(w.o.type));
+                   w_native_dense_ok(w.o), w_cublas_dense_ok(w.o));
         gemm(w.o, PA, n, attn_y, D.H);
       }
       if (host_attn_fp16) {
@@ -2784,10 +2823,11 @@ struct Prefiller::Impl {
         float* mix_loc = fp16_w ? (mixed + static_cast<size_t>(r_lo) * D.H) : ybuf_ar[ag2_slot];
         hc_mix_sp(w.hc_ffn, hk_f, hy_f + static_cast<size_t>(r_lo) * D.HCH, n_loc,
                   ybuf_ar[ag2_slot], fp16_w ? mix_loc : nullptr);
-        const bool rtr_sup = pf_tpep_cublas_fmt_supported(w.router.type) &&
-                             (pf_tpep_cublas_fmt_supported(w.shg.type) || (w.shg.type == T_F32 && !pf_f32_tc_active()));
+        const bool rtr_native = w_native_dense_ok(w.router) && w_native_or_f32_ok(w.shg);
+        const bool rtr_cublas = w_cublas_dense_ok(w.router) && w_cublas_or_f32_ok(w.shg);
         prep_dense(mix_loc, D.H, D.H, n_loc, PA,
-                   static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols), rtr_sup);
+                   static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols),
+                   rtr_native, rtr_cublas);
         gemm(w.router, PA, n_loc, rlog, D.n_expert);
         gemm(w.shg, PA, n_loc, shl, 1);
         const size_t rstride = static_cast<size_t>((n_loc * k_keep + 31) & ~31);
@@ -2802,31 +2842,31 @@ struct Prefiller::Impl {
         }
         VX_CK(cudaGetLastError());
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
-        const bool sh_dense_sup = pf_tpep_cublas_fmt_supported(w.gate_sh.type) && pf_tpep_cublas_fmt_supported(w.up_sh.type);
-        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && sh_dense_sup &&
+        const bool sh_native = w_native_dense_ok(w.gate_sh) && w_native_dense_ok(w.up_sh);
+        const bool sh_cublas = w_cublas_dense_ok(w.gate_sh) && w_cublas_dense_ok(w.up_sh);
+        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && (sh_native || sh_cublas) &&
                                    quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
-          prep_dense(mixed, D.H, D.H, n_f, PA, sh_w, true, true);
-          ffn_pa_prepped_full = false;
+          ffn_pa_prepped_full = !prep_dense(mixed, D.H, D.H, n_f, PA, sh_w, sh_native, sh_cublas, true);
         } else {
           prep(mixed, D.H, D.H, n_f, PA);
         }
       } else {
         hc_mix(w.hc_ffn, hk_f, hy_f, n_f, fuse_attn_inj_ffn_norm, ffn_hc_f16_io);
-        const auto ffn_raw_ok = [&](uint32_t t) { return pf_tpep_cublas_fmt_supported(t) || (t == T_F32 && !pf_f32_tc_active()); };
-        const bool ffn_in_sup = ffn_raw_ok(w.router.type) && ffn_raw_ok(w.shg.type) &&
-                                ffn_raw_ok(w.gate_sh.type) && ffn_raw_ok(w.up_sh.type);
-        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && ffn_in_sup &&
+        const bool ffn_in_native = w_native_or_f32_ok(w.router) && w_native_or_f32_ok(w.shg) &&
+                                   w_native_or_f32_ok(w.gate_sh) && w_native_or_f32_ok(w.up_sh);
+        const bool ffn_in_cublas = w_cublas_or_f32_ok(w.router) && w_cublas_or_f32_ok(w.shg) &&
+                                   w_cublas_or_f32_ok(w.gate_sh) && w_cublas_or_f32_ok(w.up_sh);
+        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && (ffn_in_native || ffn_in_cublas) &&
                                    quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
         if (defer_pa_prep) {
           const size_t ffn_in_w = std::max({
               static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols),
               static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
               static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols)});
-          prep_dense(mixed, D.H, D.H, n_f, PA, ffn_in_w, true, ((D.H & 3) == 0));
-          ffn_pa_prepped_full = false;
+          ffn_pa_prepped_full = !prep_dense(mixed, D.H, D.H, n_f, PA, ffn_in_w, ffn_in_native, ffn_in_cublas, ((D.H & 3) == 0));
         } else {
           prep(mixed, D.H, D.H, n_f, PA);
         }
@@ -2908,19 +2948,21 @@ struct Prefiller::Impl {
         gemm(w.up_sh, PA, n_f, us, fs);
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
-        const bool w_dsh_sup = pf_tpep_cublas_fmt_supported(w.down_sh.type);
+        const bool w_dsh_native = w_native_dense_ok(w.down_sh);
+        const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup &&
+            hs_fused_xhi && !eff_hilo() && !dbg &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
-            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
+            pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
+                                           w_dsh_native, w_dsh_cublas, cs);
         if (hs_fused_xhi) {
           pf_silu_mul_f16_fused(I.cfg.device, hk_f, gs, us, fs, n_f, hs, !eff_hilo(), cs, skip_hs_f32);
         } else {
           silu_mul_kernel<<<dim3((fs + 255) / 256, std::min(n_f, 65535)), 256, 0, cs>>>(hk_f, gs, us, fs, hs, n_f);
           VX_CK(cudaGetLastError());
         }
-        prep_dense(hs, fs, fs, n_f, PA, w_dsh_e, w_dsh_sup, hs_fused_xhi && !eff_hilo());
+        prep_dense(hs, fs, fs, n_f, PA, w_dsh_e, w_dsh_native, w_dsh_cublas, hs_fused_xhi && !eff_hilo());
         ffn_pa_prepped_full = false;
         gemm(w.down_sh, PA, n_f, ds, D.H);
       }
@@ -3029,19 +3071,21 @@ struct Prefiller::Impl {
         gemm(w.up_sh, PA, n_f, us, fs);
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
-        const bool w_dsh_sup = pf_tpep_cublas_fmt_supported(w.down_sh.type);
+        const bool w_dsh_native = w_native_dense_ok(w.down_sh);
+        const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup &&
+            hs_fused_xhi && !eff_hilo() && !dbg &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
-            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
+            pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
+                                           w_dsh_native, w_dsh_cublas, cs);
         if (hs_fused_xhi) {
           pf_silu_mul_f16_fused(I.cfg.device, hk_f, gs, us, fs, n_f, hs, !eff_hilo(), cs, skip_hs_f32);
         } else {
           silu_mul_kernel<<<dim3((fs + 255) / 256, std::min(n_f, 65535)), 256, 0, cs>>>(hk_f, gs, us, fs, hs, n_f);
           VX_CK(cudaGetLastError());
         }
-        prep_dense(hs, fs, fs, n_f, PA, w_dsh_e, w_dsh_sup, hs_fused_xhi && !eff_hilo());
+        prep_dense(hs, fs, fs, n_f, PA, w_dsh_e, w_dsh_native, w_dsh_cublas, hs_fused_xhi && !eff_hilo());
         gemm(w.down_sh, PA, n_f, ds, D.H);
       }
       if (sp_ffn) {
@@ -3310,8 +3354,8 @@ struct Prefiller::Impl {
     const HcW& hc = *static_cast<const HcW*>(m.hc_attn);
     const Pools& mp = *static_cast<const Pools*>(m.pools);
     const auto* ms = static_cast<const exec::RequestSlot*>(m.slots);
-    if (hc.down.nrows > I.L[0].hc_attn.down.nrows || 4 * static_cast<size_t>(S) > cpos_cap)
-      fail("prefill: MTP batch needs HC down rows <= {} and 4 x {} fc_h rows in the gather buffer", I.L[0].hc_attn.down.nrows, S);
+    if (hc.down.nrows > I.L[0].hc_attn.down.nrows || (PG.h && static_cast<size_t>(D.HC) * static_cast<size_t>(S) > cpos_cap))
+      fail("prefill: MTP batch needs HC down rows <= {} and {} x {} fc_h rows in the gather buffer", I.L[0].hc_attn.down.nrows, D.HC, S);
     const int hilo = eff_hilo() ? (m.hilo >= 0 ? m.hilo : 1) : 0;
     auto mgemm = [&](const W& w, const PrepBuf& pb, int n, float* y, int ldy, int epi = EPI_NONE) {
       PfGemmArgs a = args(w, pb);
@@ -3383,8 +3427,16 @@ struct Prefiller::Impl {
       ::vx::spec::dev::mtp_hnorm_kernel<<<dim3(m.joint_norm ? 1 : D.HC, n), 256, 0, cs>>>(
           mtp_hdr, hy_pass + static_cast<size_t>(row0 + j0) * D.HCH, m.norm_hid, D, m.joint_norm ? 1 : 0, normed);
       VX_CK(cudaGetLastError());
-      prep(normed, D.H, D.H, 4 * n, PG, hilo);  // the HC streams as 4 rows a row
-      mgemm(fc_h, PG, 4 * n, mw, D.H);
+      if (PG.h) {
+        prep(normed, D.H, D.H, D.HC * n, PG, hilo);  // the HC streams as HC rows a row
+        mgemm(fc_h, PG, D.HC * n, mw, D.H);
+      } else {
+        for (int c = 0; c < D.HC; ++c) {
+          const size_t off_rows = static_cast<size_t>(c) * static_cast<size_t>(n);
+          prep(normed + off_rows * D.H, D.H, D.H, n, PA, hilo);
+          mgemm(fc_h, PA, n, mw + off_rows * D.H, D.H);
+        }
+      }
       ::vx::spec::dev::mtp_combine_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(mtp_hdr, mw, mixed, D, mw);  // m_hyper, in place
       hc_norm_kernel<<<dim3(D.HC, n), 256, 0, cs>>>(mtp_hdr, mw, hc.norm, D, normed);
       VX_CK(cudaGetLastError());
@@ -5098,7 +5150,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.chunk = c;
         tc.sub = s;
         tc.idx_tc = idx_tc_on;
-        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, e.cfg.card.cc_major);
+        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
+                                           e.cfg.card.cc_major, e.cfg.card.cc_minor);
       };
       auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
@@ -5305,7 +5358,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
     }
     while (has_live_budget &&
-           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, e.cfg.card.cc_major) > reserve_budget_b) {
+           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
+                                       e.cfg.card.cc_major, e.cfg.card.cc_minor) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }

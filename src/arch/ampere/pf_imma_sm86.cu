@@ -3340,7 +3340,8 @@ bool ensure_ws_locked(DevState& D, int n_tok, int K, bool allow_malloc, int32_t*
   const size_t xsc_need = static_cast<size_t>(n_tok) * static_cast<size_t>(K >> 5);
   const size_t xqs_b = ((xqs_need * sizeof(int32_t)) + 255ull) & ~255ull;
   const size_t xsc_b = ((xsc_need * sizeof(float)) + 255ull) & ~255ull;
-  if (D.ext_base && xqs_b + xsc_b <= D.ext_bytes) {
+  if (D.ext_base) {
+    if (xqs_b + xsc_b > D.ext_bytes) return false;  // Stay strictly inside budgeted external S4 workspace
     uint8_t* ep = reinterpret_cast<uint8_t*>(D.ext_base);
     out_qs = reinterpret_cast<int32_t*>(ep);
     out_sc = reinterpret_cast<float*>(ep + xqs_b);
@@ -3859,11 +3860,31 @@ void ensure_smem_carveout(int dev) {
   (void)cudaGetLastError();
 }
 
+bool compiled_sm80() {
+  int cur_dev = 0;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static std::atomic<int> s_ok[64]{};
+  const int cached = s_ok[cur_dev].load(std::memory_order_relaxed);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_i8_ws_128x128_sm86_kernel)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    s_ok[cur_dev].store(-1, std::memory_order_relaxed);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80);
+  s_ok[cur_dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+  return ok;
+}
+
 }  // namespace
 
 bool is_active(int dev, int cc, bool cublas_available) {
   (void)dev;
-  if (cc < 80) return false;
+  if (cc < 80 || !compiled_sm80()) return false;
   const int mode = env_imma_mode();
   if (mode == 0) return false;
   if (mode > 0) return true;
@@ -3950,7 +3971,7 @@ bool ensure_x_ws(int dev, int n_tok, int K) {
 
 bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t s, int cc, bool cublas_available) {
   if (a.tiles || a.mode != vx::kern::PF_OUT_STORE || !a.raw_x || !a.w || !a.y) return false;
-  if (a.hilo != 0 || a.sm61_dp4a == 0) return false;  // pf_hi Default mode only
+  if (a.hilo != 0) return false;  // pf_hi Default mode only (caller enforces !shared && fast_tpep_active)
   if (a.M <= 0 || a.K <= 0 || (a.K & 31) != 0 || a.n_tok < 16) return false;
 
   int dev = 0;
@@ -4014,8 +4035,8 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
 }
 
 bool try_launch_f32_dense(const vx::kern::PfGemmArgs& a, cudaStream_t s, int cc) {
-  if (cc < 80 || a.tiles || a.mode != vx::kern::PF_OUT_STORE || !a.raw_x || !a.w || !a.y) return false;
-  if (a.hilo != 0 || a.sm61_dp4a == 0) return false;
+  if (cc < 80 || !compiled_sm80() || a.tiles || a.mode != vx::kern::PF_OUT_STORE || !a.raw_x || !a.w || !a.y) return false;
+  if (a.hilo != 0) return false;
   if (a.M < 2 || a.K <= 0 || (a.K & 31) != 0 || a.n_tok < 16) return false;
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
   if ((reinterpret_cast<uintptr_t>(w_base) & 15u) != 0 || (a.row_bytes & 15) != 0) return false;
@@ -4047,7 +4068,7 @@ bool try_launch_hc_q8s(const vx::kern::PfGemmArgs& a, bool is_up, __half* out_f1
                        int cc, bool cublas_available) {
   void* y_dst = out_f16 ? static_cast<void*>(out_f16) : static_cast<void*>(a.y);
   if (a.tiles || a.mode != vx::kern::PF_OUT_STORE || !a.raw_x || !a.w || !y_dst) return false;
-  if (a.hilo != 0 || a.sm61_dp4a == 0) return false;  // pf_hi Default mode only
+  if (a.hilo != 0) return false;  // pf_hi Default mode only (caller enforces !shared && fast_tpep_active)
   if (a.M <= 0 || a.K <= 0 || a.n_tok < 16) return false;
 
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
@@ -4126,7 +4147,7 @@ bool try_launch_hc_q8s_up_mix(const vx::kern::PfGemmArgs& a, const int32_t* d_n_
                               cudaStream_t s, int cc, bool cublas_available) {
   if (a.tiles || a.mode != vx::kern::PF_OUT_STORE || a.epi != 0 || !a.raw_x || !a.w || !normed_f16 || !mixed)
     return false;
-  if (a.hilo != 0 || a.sm61_dp4a == 0) return false;
+  if (a.hilo != 0) return false;
   if (HC != 4 || H <= 0 || (H & 31) != 0 || a.M != H * HC || a.n_tok < 16) return false;
   if (a.K <= 0 || (a.K & 63) != 0 || a.K > 320) return false;
   if ((reinterpret_cast<uintptr_t>(normed_f16) & 15u) != 0 || (reinterpret_cast<uintptr_t>(mixed) & 15u) != 0)

@@ -5329,11 +5329,11 @@ int main(int argc, char** argv) {
     }
 
     // PASS 42: Track A (sm_86 high-speed prefill) invariants:
-    //   42.1: Unified S4 FITQ IMMA + Ampere GDN scratch workspace savings on cc_major >= 8 (!hilo) vs cc_major=7 & hilo=true
-    //   42.2: Strict arch_traits_for isolation (prefer_imma_over_hmma_f32 true ONLY on sm_86/87/89/120, false on sm_80/90/100)
-    //   42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB with Track A unified pf_2buf_bytes
+    //   42.1: Strict sm_80 (8.0) vs sm_86 (8.6) workspace isolation + unified FITQ IMMA savings + MTP/non-MTP PG parity
+    //   42.2: Strict arch_traits_for & pf_use_sm86_opt_cc 1:1 parity across all GPU architectures
+    //   42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB
     {
-      // 42.1: pf_workspace_bytes unified FITQ IMMA + Ampere GDN scratch reduction on cc_major >= 8 (!hilo)
+      // 42.1: pf_workspace_bytes sm_80 isolation, sm_86 unified FITQ IMMA savings, and non-MTP vs MTP PG parity
       {
         ScopedEnv clear_imma("VX_PF_FITQ_IMMA", nullptr);
         ScopedEnv clear_mtp("VX_S4_MTP_BATCH", nullptr);
@@ -5359,42 +5359,50 @@ int main(int argc, char** argv) {
         p_hi.chunk = 16384; p_hi.sub = 4096; p_hi.bufs = 2; p_hi.hilo = false;
         p_hilo = p_hi; p_hilo.hilo = true;
 
-        const double ws_sm70_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 7);
-        const double ws_sm86_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8);
-        const double ws_sm86_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hilo, 16896, 1, -1.0, 8);
+        const double ws_sm70_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 7, 0);
+        const double ws_sm80_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0);
+        const double ws_sm86_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6);
+        const double ws_sm89_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 9);
+        const double ws_sm90_hi = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 9, 0);
+        const double ws_sm86_hilo = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hilo, 16896, 1, -1.0, 8, 6);
 
-        check(ws_sm70_hi - ws_sm86_hi > 150'000'000.0,
-              "PASS 42.1: unified FITQ IMMA scratch on cc_major>=8 (!hilo) must save >150 MB net vs cc_major=7 (after budgeting gdn_amp_ws + q8_imma_ws)");
+        check(ws_sm80_hi == ws_sm70_hi && ws_sm90_hi == ws_sm70_hi,
+              "PASS 42.1: datacenter sm_80 (A100/CMP 170HX) and sm_90 must stay strictly isolated on legacy workspace sizing");
+        check(ws_sm86_hi == ws_sm89_hi,
+              "PASS 42.1: sm_86 and sm_89 must share unified FITQ IMMA workspace sizing");
+        check(ws_sm80_hi - ws_sm86_hi > 150'000'000.0,
+              "PASS 42.1: unified FITQ IMMA scratch on sm_86 (!hilo) must save >150 MB net vs sm_80/sm_70 (after budgeting gdn_amp_ws + q8_imma_ws)");
         check(ws_sm86_hilo > ws_sm70_hi,
               "PASS 42.1: hilo=true (Repro/Exact) must keep full 2-limb PB/PG workspace and never activate unified !hilo scratch");
 
+        // Verify non-MTP and MTP FITQ models have identical PG-free unified workspace sizing (0-byte discrepancy)
+        vx::model::ModelBinding mb_mtp = mb;
+        mb_mtp.bytes.mtp = 950'000'000ULL;
+        const double ws_sm86_mtp_hi = vx::gpu::pf_host::pf_workspace_bytes(mb_mtp, p_hi, 16896, 1, -1.0, 8, 6);
+        check(ws_sm86_mtp_hi == ws_sm86_hi,
+              "PASS 42.1: unified FITQ IMMA workspace must omit PG for both MTP and non-MTP models (0-byte discrepancy)");
+
         // Verify VX_PF_FITQ_IMMA=0 cleanly disables unified FITQ IMMA scratch savings (~257 MB PB/PG/yfx delta)
         ScopedEnv disable_imma("VX_PF_FITQ_IMMA", "0");
-        const double ws_sm86_no_imma = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8);
+        const double ws_sm86_no_imma = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6);
         check(ws_sm86_no_imma > ws_sm86_hi + 240'000'000.0,
               "PASS 42.1: VX_PF_FITQ_IMMA=0 must revert pf_workspace_bytes to legacy non-IMMA PB/PG/yfx sizing (>240 MB delta)");
       }
 
-      // 42.2: Strict arch_traits_for branch isolation for sm_80 (A100 / CMP 170HX) vs sm_86/87/89/120
+      // 42.2: Strict arch_traits_for & pf_use_sm86_opt_cc branch isolation for sm_80 (A100 / CMP 170HX) vs sm_86/87/89/120
       {
-        const auto t_sm70 = vx::gpu::arch_traits_for(700);
-        const auto t_sm80 = vx::gpu::arch_traits_for(800);
-        const auto t_sm86 = vx::gpu::arch_traits_for(860);
-        const auto t_sm87 = vx::gpu::arch_traits_for(870);
-        const auto t_sm89 = vx::gpu::arch_traits_for(890);
-        const auto t_sm90 = vx::gpu::arch_traits_for(900);
-        const auto t_sm100 = vx::gpu::arch_traits_for(1000);
-        const auto t_sm120 = vx::gpu::arch_traits_for(1200);
-        check(!t_sm70.prefer_imma_over_hmma_f32 &&
-                  !t_sm80.prefer_imma_over_hmma_f32 &&
-                  !t_sm90.prefer_imma_over_hmma_f32 &&
-                  !t_sm100.prefer_imma_over_hmma_f32,
-              "PASS 42.2: datacenter sm_80/90/100 (A100/CMP 170HX/H100/B200) and sm_70 must keep prefer_imma_over_hmma_f32 == false");
-        check(t_sm86.prefer_imma_over_hmma_f32 &&
-                  t_sm87.prefer_imma_over_hmma_f32 &&
-                  t_sm89.prefer_imma_over_hmma_f32 &&
-                  t_sm120.prefer_imma_over_hmma_f32,
-              "PASS 42.2: consumer/workstation sm_86/87/89/120 must enable prefer_imma_over_hmma_f32 == true");
+        const struct { int maj; int minr; bool expect_sm86_opt; } cases[] = {
+            {6, 1, false}, {7, 0, false}, {7, 5, false}, {8, 0, false},
+            {8, 6, true},  {8, 7, true},  {8, 9, true},
+            {9, 0, false}, {10, 0, false}, {12, 0, true},
+        };
+        for (const auto& c : cases) {
+          const int cc = c.maj * 10 + c.minr;
+          const bool trait_opt = (cc >= 80) && vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+          const bool host_opt = vx::gpu::pf_host::pf_use_sm86_opt_cc(c.maj, c.minr);
+          check(trait_opt == c.expect_sm86_opt && host_opt == c.expect_sm86_opt,
+                "PASS 42.2: pf_use_sm86_opt_cc and arch_traits_for(cc*10) must agree and strictly isolate sm_80/90/100 from sm_86/87/89/120");
+        }
       }
 
       // 42.3: VramBudgetPlan Tier 0 invariance on A100 80GB & CMP 170HX 64GB with Stage A1 unified pf_2buf_bytes

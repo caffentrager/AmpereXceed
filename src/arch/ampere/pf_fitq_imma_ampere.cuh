@@ -344,7 +344,8 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_inv_pos_from_chunks_ke
 }
 
 // Step 2: 100% GPU-driven chunk builder (0 cudaStreamSynchronize!). Splits each active expert's tokens into N<=64 chunks
-// in 3-pass LPT order (>32, 17..32, 1..16) to eliminate persistent tail wave stalls, and resets work cursors.
+// (3-pass LPT order >32, 17..32, 1..16 on sm_86+ consumer/workstation; legacy 1-pass order on sm_80 datacenter).
+template <bool SM86_OPT>
 __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
     const int32_t* __restrict__ fill_cnt, const int32_t* __restrict__ off,
     const uint64_t* __restrict__ eptr, int ep_lo, int n_local, int max_chunks,
@@ -353,25 +354,46 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
   if (threadIdx.x == 0) {
     int nc = 0;
     bool any_missing = false;
+    if constexpr (SM86_OPT) {
 #pragma unroll
-    for (int pass = 0; pass < 3; ++pass) {
-      const int lo = (pass == 0) ? 33 : ((pass == 1) ? 17 : 1);
-      const int hi = (pass == 0) ? kNTile : ((pass == 1) ? 32 : 16);
+      for (int pass = 0; pass < 3; ++pass) {
+        const int lo = (pass == 0) ? 33 : ((pass == 1) ? 17 : 1);
+        const int hi = (pass == 0) ? kNTile : ((pass == 1) ? 32 : 16);
+        for (int e = 0; e < n_local; ++e) {
+          const int c = fill_cnt[e];
+          if (c <= 0) continue;
+          const uint64_t ptr = eptr[ep_lo + e];
+          if (ptr == 0ull) {
+            if (pass == 0) any_missing = true;
+            continue;
+          }
+          const int base_pos = off[e];
+          for (int t0 = 0; t0 < c; t0 += kNTile) {
+            const int nt = min(kNTile, c - t0);
+            if (nt >= lo && nt <= hi && nc < max_chunks) {
+              chunks[nc].ptr = ptr;
+              chunks[nc].pos_start = base_pos + t0;
+              chunks[nc].ntok = nt;
+              ++nc;
+            }
+          }
+        }
+      }
+    } else {
       for (int e = 0; e < n_local; ++e) {
         const int c = fill_cnt[e];
         if (c <= 0) continue;
         const uint64_t ptr = eptr[ep_lo + e];
         if (ptr == 0ull) {
-          if (pass == 0) any_missing = true;
+          any_missing = true;
           continue;
         }
         const int base_pos = off[e];
         for (int t0 = 0; t0 < c; t0 += kNTile) {
-          const int nt = min(kNTile, c - t0);
-          if (nt >= lo && nt <= hi && nc < max_chunks) {
+          if (nc < max_chunks) {
             chunks[nc].ptr = ptr;
             chunks[nc].pos_start = base_pos + t0;
-            chunks[nc].ntok = nt;
+            chunks[nc].ntok = min(kNTile, c - t0);
             ++nc;
           }
         }
@@ -393,7 +415,7 @@ __host__ __device__ inline constexpr int fitq_dn_w_stride_u32() {
   return ((kMaxN16 & 1) == 0) ? (kMaxN16 * 4 + 4) : (kMaxN16 * 4);
 }
 
-template <int FTYPE>
+template <int FTYPE, bool SM86_OPT = true>
 struct alignas(16) GuSmemLayout {
   static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
   static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB>();
@@ -414,11 +436,26 @@ struct alignas(16) GuSmemLayout {
   int16_t tok[kNTile];
   int s_work;
 };
-static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3>) <= 50176, "GuSmemLayout<T3> must fit 2 CTAs/SM on sm_86 (100 KiB)");
-static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3P5>) <= 50176, "GuSmemLayout<T3P5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
-static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T4>) <= 50176, "GuSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 
 template <int FTYPE>
+struct alignas(16) GuSmemLayout<FTYPE, false> {
+  static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
+  static constexpr int W_STRIDE = fitq_w_stride_u32<BB>();
+  uint32_t w[2][8][16][W_STRIDE];
+  uint32_t q[8][128];
+  __nv_bfloat16 h[kNTile][128];   // Legacy sm_80 layout (preserves +4 T5 bank-pad on 164 KiB SMEM)
+  int32_t x_qs[kNTile][32];
+  float x_sc[kNTile];
+  float x_sum[kNTile];
+  uint8_t lead[2][8][16];
+  int16_t tok[kNTile];
+  int s_work;
+};
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3, true>) <= 50176, "GuSmemLayout<T3> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3P5, true>) <= 50176, "GuSmemLayout<T3P5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T4, true>) <= 50176, "GuSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+
+template <int FTYPE, bool SM86_OPT = true>
 struct alignas(16) DnSmemLayout {
   static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
   static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB>();
@@ -435,15 +472,33 @@ struct alignas(16) DnSmemLayout {
   float x_sum[2][kNTile];
   int s_work;
 };
-static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T4>) <= 50176, "DnSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
-static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T5>) <= 50176, "DnSmemLayout<T5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+
+template <int FTYPE>
+struct alignas(16) DnSmemLayout<FTYPE, false> {
+  static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
+  static constexpr int W_STRIDE = fitq_w_stride_u32<BB>();
+  union alignas(16) SmemD {
+    struct alignas(16) {
+      uint32_t w[2][8][16][W_STRIDE];
+      uint32_t q[8][128];
+      uint8_t lead[2][8][16];
+    } k;
+    __half y[kNTile][136];
+  } u;
+  int32_t x_qs[2][kNTile][36];  // Legacy sm_80 layout
+  float x_sc[2][kNTile];
+  float x_sum[2][kNTile];
+  int s_work;
+};
+static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T4, true>) <= 50176, "DnSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(DnSmemLayout<quant::fitq::kFITQ_T5, true>) <= 50176, "DnSmemLayout<T5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 
 // Step 3: Persistent Fused Gate+Up -> SiLU*Mul -> FWHT128 -> FitqAct128 IMMA m16n8k32 kernel (624 TOPS).
 //   - 256 threads (8 warps): M_TILE = 128 (1 FWHT128 block of ff), N_TILE = 64 (8 N-tiles of 8 tokens).
 //   - Amortizes every FITQ trellis decode across 8 back-to-back mma_m16n8k32 instructions.
 //   - 100% 128-bit cp.async.cg.16B staging for both weights and L2-resident token-level xq.
-//   - Dynamic SMEM (~52 KB/CTA) allows 2 CTAs/SM on A100 (164 KB SMEM).
-template <int FTYPE>
+//   - SM86_OPT=false preserves exact legacy sm_80 path; SM86_OPT=true activates Stage A5.2 sm_86 optimizations.
+template <int FTYPE, bool SM86_OPT>
 __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     const PfImmaChunk* __restrict__ chunks, int32_t* __restrict__ meta,
     const PfFitqAct128* __restrict__ xq, const int32_t* __restrict__ order, int k_keep,
@@ -452,7 +507,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   extern __shared__ unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<GuSmemLayout<FTYPE>*>(smem_raw);
+  auto& sm = *reinterpret_cast<GuSmemLayout<FTYPE, SM86_OPT>*>(smem_raw);
 
   const int n_chunks = meta[0];
   const int nb_h = H >> 7;
@@ -484,7 +539,6 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     const uint8_t* base = reinterpret_cast<const uint8_t*>(ch.ptr);
     const int pos_start = ch.pos_start;
     const int ntok = ch.ntok;
-    const int np_lim = (ntok + 15) >> 4;
     const int m_base = b128 * 128;
     const int row_base = m_base + warp * 16;
 
@@ -508,204 +562,365 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
       }
     };
 
-    auto stage_x_buf = [&](int blk, int32_t (&xqs)[kNTile][32], float (&xsc)[kNTile], float (&xsm)[kNTile]) {
-#pragma unroll
-      for (int u = 0; u < 2; ++u) {
-        if (u == 1 && ntok <= 32) break;
-        const int r = g8 + 32 * u;
-        const int tok = sm.tok[r];
-        const int sw_l8 = l8 ^ (r & 7);
-        if (tok >= 0) {
-          const PfFitqAct128* ax = xq + static_cast<int64_t>(tok) * nb_h + blk;
-          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(xqs[r]) + sw_l8,
-                                   reinterpret_cast<const uint4*>(ax->qs) + l8);
-          if (l8 == 0) {
-            const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
-            xsc[r] = ss.x;
-            xsm[r] = ss.y;
-          }
-        } else {
-          reinterpret_cast<uint4*>(xqs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
-          if (l8 == 0) {
-            xsc[r] = 0.0f;
-            xsm[r] = 0.0f;
-          }
-        }
-      }
-    };
-
-    auto run_imma_block = [&](int wcur, const int32_t (&xqs)[kNTile][32], const float (&xsc)[kNTile],
-                              const float (&xsm)[kNTile], float (&acc)[kNTiles8][4]) {
-      const uint8_t ld_dec = sm.lead[wcur][warp][dec_row];
-      const uint32_t* w_dec = sm.w[wcur][warp][dec_row] + (ld_dec >> 2);
-      const bool odd_dec = (ld_dec & 2u) != 0;
-      int32_t id[kNTiles8][4];
-#pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
-      }
-#pragma unroll
-      for (int s32 = 0; s32 < 4; ++s32) {
-        uint32_t q[4];
-        decode_4steps_smem<FTYPE>(w_dec, odd_dec, 2 * s32 + dec_hi, q);
-        reinterpret_cast<uint4*>(sm.q[warp])[lane] = make_uint4(q[0], q[1], q[2], q[3]);
-        __syncwarp();
-        const uint32_t a0 = sm.q[warp][lane];
-        const uint32_t a1 = sm.q[warp][32 + lane];
-        const uint32_t a2 = sm.q[warp][64 + lane];
-        const uint32_t a3 = sm.q[warp][96 + lane];
-        __syncwarp();
-        const int half_c = (lane >> 3) & 1;
-        const int row_l = lane & 7;
-        const int c16_sw = (2 * s32 + half_c) ^ row_l;
-#pragma unroll
-        for (int np = 0; np < 4; ++np) {
-          if (np < np_lim) {
-            const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
-            uint32_t xb[4];
-            vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(xqs[ldm_row]) + c16_sw);
-            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
-                                            a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
-            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
-                                            a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
-          }
-        }
-      }
-      const uint8_t ld_lo = sm.lead[wcur][warp][g_id];
-      const uint8_t ld_hi = sm.lead[wcur][warp][g_id + 8];
-      const float sc_lo = smem_fitq_d(sm.w[wcur][warp][g_id] + (ld_lo >> 2), (ld_lo & 2u) != 0);
-      const float sc_hi = smem_fitq_d(sm.w[wcur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
-#pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        if ((nt >> 1) < np_lim) {
-          const int c0 = 8 * nt + 2 * t_id;
-          const int c1 = c0 + 1;
-          const float as0 = xsc[c0];
-          const float am0 = xsm[c0];
-          const float as1 = xsc[c1];
-          const float am1 = xsm[c1];
-          acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
-          acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
-          acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
-          acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
-        }
-      }
-    };
-
     const int r_lo = warp * 16 + g_id;
     const int r_hi = r_lo + 8;
 
-    // Pass 0 (Gate): branchless compile-time double-buffered x_qs reusing m.h union + ldmatrix.x4 + fast_i2f (2 CTAs/SM!)
-    {
-      stage_w(0, 0, 0);
-      stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
-      vx::gpu::cp_async_commit();
-      float acc[kNTiles8][4];
+    if constexpr (SM86_OPT) {
+      const int np_lim = (ntok + 15) >> 4;
+      auto stage_x_buf = [&](int blk, int32_t (&xqs)[kNTile][32], float (&xsc)[kNTile], float (&xsm)[kNTile]) {
 #pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
-      }
-      for (int b = 0; b < nb_h; b += 2) {
-        if (b + 1 < nb_h) {
-          stage_w(b + 1, 0, 1);
-          stage_x_buf(b + 1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1);
-          vx::gpu::cp_async_commit();
-          vx::gpu::cp_async_wait<1>();
-        } else {
-          vx::gpu::cp_async_wait<0>();
+        for (int u = 0; u < 2; ++u) {
+          if (u == 1 && ntok <= 32) break;
+          const int r = g8 + 32 * u;
+          const int tok = sm.tok[r];
+          const int sw_l8 = l8 ^ (r & 7);
+          if (tok >= 0) {
+            const PfFitqAct128* ax = xq + static_cast<int64_t>(tok) * nb_h + blk;
+            vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(xqs[r]) + sw_l8,
+                                     reinterpret_cast<const uint4*>(ax->qs) + l8);
+            if (l8 == 0) {
+              const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
+              xsc[r] = ss.x;
+              xsm[r] = ss.y;
+            }
+          } else {
+            reinterpret_cast<uint4*>(xqs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
+            if (l8 == 0) {
+              xsc[r] = 0.0f;
+              xsm[r] = 0.0f;
+            }
+          }
         }
-        __syncthreads();
-        run_imma_block(0, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
-        __syncthreads();
-        if (b + 1 < nb_h) {
-          if (b + 2 < nb_h) {
-            stage_w(b + 2, 0, 0);
-            stage_x_buf(b + 2, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+      };
+
+      auto run_imma_block = [&](int wcur, const int32_t (&xqs)[kNTile][32], const float (&xsc)[kNTile],
+                                const float (&xsm)[kNTile], float (&acc)[kNTiles8][4]) {
+        const uint8_t ld_dec = sm.lead[wcur][warp][dec_row];
+        const uint32_t* w_dec = sm.w[wcur][warp][dec_row] + (ld_dec >> 2);
+        const bool odd_dec = (ld_dec & 2u) != 0;
+        int32_t id[kNTiles8][4];
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
+        }
+#pragma unroll
+        for (int s32 = 0; s32 < 4; ++s32) {
+          uint32_t q[4];
+          decode_4steps_smem<FTYPE>(w_dec, odd_dec, 2 * s32 + dec_hi, q);
+          reinterpret_cast<uint4*>(sm.q[warp])[lane] = make_uint4(q[0], q[1], q[2], q[3]);
+          __syncwarp();
+          const uint32_t a0 = sm.q[warp][lane];
+          const uint32_t a1 = sm.q[warp][32 + lane];
+          const uint32_t a2 = sm.q[warp][64 + lane];
+          const uint32_t a3 = sm.q[warp][96 + lane];
+          __syncwarp();
+          const int half_c = (lane >> 3) & 1;
+          const int row_l = lane & 7;
+          const int c16_sw = (2 * s32 + half_c) ^ row_l;
+#pragma unroll
+          for (int np = 0; np < 4; ++np) {
+            if (np < np_lim) {
+              const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
+              uint32_t xb[4];
+              vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(xqs[ldm_row]) + c16_sw);
+              vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
+                                              a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
+              vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
+                                              a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
+            }
+          }
+        }
+        const uint8_t ld_lo = sm.lead[wcur][warp][g_id];
+        const uint8_t ld_hi = sm.lead[wcur][warp][g_id + 8];
+        const float sc_lo = smem_fitq_d(sm.w[wcur][warp][g_id] + (ld_lo >> 2), (ld_lo & 2u) != 0);
+        const float sc_hi = smem_fitq_d(sm.w[wcur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          if ((nt >> 1) < np_lim) {
+            const int c0 = 8 * nt + 2 * t_id;
+            const int c1 = c0 + 1;
+            const float as0 = xsc[c0];
+            const float am0 = xsm[c0];
+            const float as1 = xsc[c1];
+            const float am1 = xsm[c1];
+            acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
+            acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
+            acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
+            acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
+          }
+        }
+      };
+
+      // Pass 0 (Gate): branchless compile-time double-buffered x_qs reusing m.h union + ldmatrix.x4 + fast_i2f (2 CTAs/SM!)
+      {
+        stage_w(0, 0, 0);
+        stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+        vx::gpu::cp_async_commit();
+        float acc[kNTiles8][4];
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+        }
+        for (int b = 0; b < nb_h; b += 2) {
+          if (b + 1 < nb_h) {
+            stage_w(b + 1, 0, 1);
+            stage_x_buf(b + 1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1);
             vx::gpu::cp_async_commit();
             vx::gpu::cp_async_wait<1>();
           } else {
             vx::gpu::cp_async_wait<0>();
           }
           __syncthreads();
-          run_imma_block(1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1, acc);
+          run_imma_block(0, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
           __syncthreads();
+          if (b + 1 < nb_h) {
+            if (b + 2 < nb_h) {
+              stage_w(b + 2, 0, 0);
+              stage_x_buf(b + 2, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+              vx::gpu::cp_async_commit();
+              vx::gpu::cp_async_wait<1>();
+            } else {
+              vx::gpu::cp_async_wait<0>();
+            }
+            __syncthreads();
+            run_imma_block(1, sm.m.xb1.x_qs1, sm.m.xb1.x_sc1, sm.m.xb1.x_sum1, acc);
+            __syncthreads();
+          }
+        }
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          const int c0 = 8 * nt + 2 * t_id;
+          const int c1 = c0 + 1;
+          if (c0 < ntok) {
+            sm.m.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
+            sm.m.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
+          }
+          if (c1 < ntok) {
+            sm.m.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
+            sm.m.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
+          }
+        }
+        __syncthreads();
+      }
+
+      // Pass 1 (Up): L2-hot x_qs0 + double-buffered w + ldmatrix.x4 + fast_i2f -> fused SiLU(g)*u
+      {
+        stage_w(0, up_off, 0);
+        stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+        vx::gpu::cp_async_commit();
+        vx::gpu::cp_async_wait<0>();
+        __syncthreads();
+        float acc[kNTiles8][4];
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+        }
+        for (int b = 0; b < nb_h; ++b) {
+          const int cur = b & 1;
+          const int nxt = cur ^ 1;
+          if (b + 1 < nb_h) {
+            stage_w(b + 1, up_off, nxt);
+            vx::gpu::cp_async_commit();
+          }
+          run_imma_block(cur, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
+          if (b + 1 < nb_h) {
+            __syncthreads();
+            stage_x_buf(b + 1, sm.x_qs0, sm.x_sc0, sm.x_sum0);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<0>();
+            __syncthreads();
+          }
+        }
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+          const int c0 = 8 * nt + 2 * t_id;
+          const int c1 = c0 + 1;
+          if (c0 < ntok) {
+            const float g0 = __bfloat162float(sm.m.h[c0][r_lo]);
+            const float g2 = __bfloat162float(sm.m.h[c0][r_hi]);
+            sm.m.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
+            sm.m.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
+          }
+          if (c1 < ntok) {
+            const float g1 = __bfloat162float(sm.m.h[c1][r_lo]);
+            const float g3 = __bfloat162float(sm.m.h[c1][r_hi]);
+            sm.m.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
+            sm.m.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
+          }
         }
       }
+      __syncthreads();
+
 #pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        const int c0 = 8 * nt + 2 * t_id;
-        const int c1 = c0 + 1;
-        if (c0 < ntok) {
-          sm.m.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
-          sm.m.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
+      for (int u = 0; u < 8; ++u) {
+        const int t = warp + 8 * u;
+        if (t < ntok) {
+          const __nv_bfloat16* hr = sm.m.h[t] + lane * 4;
+          quant_act128_reg(__bfloat162float(hr[0]), __bfloat162float(hr[1]),
+                           __bfloat162float(hr[2]), __bfloat162float(hr[3]), lane,
+                           hq + static_cast<int64_t>(pos_start + t) * nb_ff + b128);
         }
-        if (c1 < ntok) {
-          sm.m.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
-          sm.m.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
+      }
+      __syncthreads();
+    } else {
+      // Exact legacy sm_80 (A100 / CMP 170HX) 2-pass Gate -> Up implementation
+      auto stage_x = [&](int blk) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          const int r = g8 + 32 * u;
+          const int tok = sm.tok[r];
+          const int sw_l8 = l8 ^ (r & 7);
+          if (tok >= 0) {
+            const PfFitqAct128* ax = xq + static_cast<int64_t>(tok) * nb_h + blk;
+            vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[r]) + sw_l8,
+                                     reinterpret_cast<const uint4*>(ax->qs) + l8);
+            if (l8 == 0) {
+              const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
+              sm.x_sc[r] = ss.x;
+              sm.x_sum[r] = ss.y;
+            }
+          } else {
+            reinterpret_cast<uint4*>(sm.x_qs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
+            if (l8 == 0) {
+              sm.x_sc[r] = 0.0f;
+              sm.x_sum[r] = 0.0f;
+            }
+          }
+        }
+      };
+
+#pragma unroll 1
+      for (int pass = 0; pass < 2; ++pass) {
+        const int64_t mat_off = (pass == 0) ? 0 : up_off;
+        stage_w(0, mat_off, 0);
+        stage_x(0);
+        vx::gpu::cp_async_commit();
+        vx::gpu::cp_async_wait<0>();
+        __syncthreads();
+
+        float acc[kNTiles8][4];
+#pragma unroll
+        for (int nt = 0; nt < kNTiles8; ++nt) {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) acc[nt][k] = 0.0f;
+        }
+
+        for (int b = 0; b < nb_h; ++b) {
+          const int cur = b & 1;
+          const int nxt = cur ^ 1;
+          if (b + 1 < nb_h) {
+            stage_w(b + 1, mat_off, nxt);
+            vx::gpu::cp_async_commit();
+          }
+
+          const uint8_t ld_dec = sm.lead[cur][warp][dec_row];
+          const uint32_t* w_dec = sm.w[cur][warp][dec_row] + (ld_dec >> 2);
+          const bool odd_dec = (ld_dec & 2u) != 0;
+          int32_t id[kNTiles8][4];
+#pragma unroll
+          for (int nt = 0; nt < kNTiles8; ++nt) {
+            id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
+          }
+#pragma unroll
+          for (int s32 = 0; s32 < 4; ++s32) {
+            uint32_t q[4];
+            decode_4steps_smem<FTYPE>(w_dec, odd_dec, 2 * s32 + dec_hi, q);
+            reinterpret_cast<uint4*>(sm.q[warp])[lane] = make_uint4(q[0], q[1], q[2], q[3]);
+            __syncwarp();
+            const uint32_t a0 = sm.q[warp][lane];
+            const uint32_t a1 = sm.q[warp][32 + lane];
+            const uint32_t a2 = sm.q[warp][64 + lane];
+            const uint32_t a3 = sm.q[warp][96 + lane];
+            __syncwarp();
+            const int k0 = 8 * s32 + t_id;
+            const int k1 = k0 + 4;
+            const int sw_k = (g_id & 7) << 2;
+            const int k0_sw = k0 ^ sw_k;
+            const int k1_sw = k1 ^ sw_k;
+#pragma unroll
+            for (int nt = 0; nt < kNTiles8; ++nt) {
+              const int col_g = 8 * nt + g_id;
+              const int32_t b0 = sm.x_qs[col_g][k0_sw];
+              const int32_t b1 = sm.x_qs[col_g][k1_sw];
+              vx::gpu::mma_m16n8k32_s32_u8_s8(id[nt][0], id[nt][1], id[nt][2], id[nt][3], a0, a1, a2, a3, b0, b1);
+            }
+          }
+          const uint8_t ld_lo = sm.lead[cur][warp][g_id];
+          const uint8_t ld_hi = sm.lead[cur][warp][g_id + 8];
+          const float sc_lo = smem_fitq_d(sm.w[cur][warp][g_id] + (ld_lo >> 2), (ld_lo & 2u) != 0);
+          const float sc_hi = smem_fitq_d(sm.w[cur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
+#pragma unroll
+          for (int nt = 0; nt < kNTiles8; ++nt) {
+            const int c0 = 8 * nt + 2 * t_id;
+            const int c1 = c0 + 1;
+            const float as0 = sm.x_sc[c0];
+            const float am0 = sm.x_sum[c0];
+            const float as1 = sm.x_sc[c1];
+            const float am1 = sm.x_sum[c1];
+            acc[nt][0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][0])) * (sc_lo * as0);
+            acc[nt][1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][1])) * (sc_lo * as1);
+            acc[nt][2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][2])) * (sc_hi * as0);
+            acc[nt][3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][3])) * (sc_hi * as1);
+          }
+
+          if (b + 1 < nb_h) {
+            __syncthreads();
+            stage_x(b + 1);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<0>();
+            __syncthreads();
+          }
+        }
+
+        if (pass == 0) {
+#pragma unroll
+          for (int nt = 0; nt < kNTiles8; ++nt) {
+            const int c0 = 8 * nt + 2 * t_id;
+            const int c1 = c0 + 1;
+            if (c0 < ntok) {
+              sm.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
+              sm.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
+            }
+            if (c1 < ntok) {
+              sm.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
+              sm.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
+            }
+          }
+          __syncthreads();
+        } else {
+#pragma unroll
+          for (int nt = 0; nt < kNTiles8; ++nt) {
+            const int c0 = 8 * nt + 2 * t_id;
+            const int c1 = c0 + 1;
+            if (c0 < ntok) {
+              const float g0 = __bfloat162float(sm.h[c0][r_lo]);
+              const float g2 = __bfloat162float(sm.h[c0][r_hi]);
+              sm.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
+              sm.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
+            }
+            if (c1 < ntok) {
+              const float g1 = __bfloat162float(sm.h[c1][r_lo]);
+              const float g3 = __bfloat162float(sm.h[c1][r_hi]);
+              sm.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
+              sm.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
+            }
+          }
+        }
+      }
+      __syncthreads();
+
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int t = warp + 8 * u;
+        if (t < ntok) {
+          const __nv_bfloat16* hr = sm.h[t] + lane * 4;
+          quant_act128_reg(__bfloat162float(hr[0]), __bfloat162float(hr[1]),
+                           __bfloat162float(hr[2]), __bfloat162float(hr[3]), lane,
+                           hq + static_cast<int64_t>(pos_start + t) * nb_ff + b128);
         }
       }
       __syncthreads();
     }
-
-    // Pass 1 (Up): L2-hot x_qs0 + double-buffered w + ldmatrix.x4 + fast_i2f -> fused SiLU(g)*u
-    {
-      stage_w(0, up_off, 0);
-      stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
-      vx::gpu::cp_async_commit();
-      vx::gpu::cp_async_wait<0>();
-      __syncthreads();
-      float acc[kNTiles8][4];
-#pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
-      }
-      for (int b = 0; b < nb_h; ++b) {
-        const int cur = b & 1;
-        const int nxt = cur ^ 1;
-        if (b + 1 < nb_h) {
-          stage_w(b + 1, up_off, nxt);
-          vx::gpu::cp_async_commit();
-        }
-        run_imma_block(cur, sm.x_qs0, sm.x_sc0, sm.x_sum0, acc);
-        if (b + 1 < nb_h) {
-          __syncthreads();
-          stage_x_buf(b + 1, sm.x_qs0, sm.x_sc0, sm.x_sum0);
-          vx::gpu::cp_async_commit();
-          vx::gpu::cp_async_wait<0>();
-          __syncthreads();
-        }
-      }
-#pragma unroll
-      for (int nt = 0; nt < kNTiles8; ++nt) {
-        const int c0 = 8 * nt + 2 * t_id;
-        const int c1 = c0 + 1;
-        if (c0 < ntok) {
-          const float g0 = __bfloat162float(sm.m.h[c0][r_lo]);
-          const float g2 = __bfloat162float(sm.m.h[c0][r_hi]);
-          sm.m.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
-          sm.m.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
-        }
-        if (c1 < ntok) {
-          const float g1 = __bfloat162float(sm.m.h[c1][r_lo]);
-          const float g3 = __bfloat162float(sm.m.h[c1][r_hi]);
-          sm.m.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
-          sm.m.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
-        }
-      }
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int t = warp + 8 * u;
-      if (t < ntok) {
-        const __nv_bfloat16* hr = sm.m.h[t] + lane * 4;
-        quant_act128_reg(__bfloat162float(hr[0]), __bfloat162float(hr[1]),
-                         __bfloat162float(hr[2]), __bfloat162float(hr[3]), lane,
-                         hq + static_cast<int64_t>(pos_start + t) * nb_ff + b128);
-      }
-    }
-    __syncthreads();
   }
 #else
   (void)chunks; (void)meta; (void)xq; (void)order; (void)k_keep; (void)up_off; (void)gu_row; (void)H; (void)ff; (void)hq;
@@ -715,7 +930,8 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
 // Step 4: Persistent Down Projection IMMA m16n8k32 kernel (624 TOPS).
 //   - 256 threads (8 warps): M_TILE = 128 rows of H, N_TILE = 64 tokens (8 N-tiles per trellis decode).
 //   - 100% 128-bit cp.async.cg.16B loads + SMEM-transposed coalesced 128-bit uint4 stores to y_f16!
-template <int FTYPE>
+//   - SM86_OPT=false preserves exact legacy sm_80 path; SM86_OPT=true activates Stage A5.2 sm_86 optimizations.
+template <int FTYPE, bool SM86_OPT>
 __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
     const PfImmaChunk* __restrict__ chunks, int32_t* __restrict__ meta,
     const PfFitqAct128* __restrict__ hq, int64_t down_off, int64_t down_row,
@@ -724,7 +940,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   extern __shared__ unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<DnSmemLayout<FTYPE>*>(smem_raw);
+  auto& sm = *reinterpret_cast<DnSmemLayout<FTYPE, SM86_OPT>*>(smem_raw);
 
   const int n_chunks = meta[0];
   const int nb_ff = ff >> 7;
@@ -756,8 +972,6 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
     const uint8_t* base_dn = reinterpret_cast<const uint8_t*>(ch.ptr) + down_off;
     const int pos_start = ch.pos_start;
     const int ntok = ch.ntok;
-    const int np_lim = (ntok + 15) >> 4;
-    const int nt_lim = (ntok + 7) >> 3;
     const int row_base = mt * 128 + warp * 16;
 
     auto stage_blk = [&](int blk, int stg) {
@@ -770,12 +984,14 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
       }
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        if (u == 1 && ntok <= 32) break;
+        if constexpr (SM86_OPT) {
+          if (u == 1 && ntok <= 32) break;
+        }
         const int r = g8 + 32 * u;
-        const int sw_l8 = l8 ^ (r & 7);
+        const int dst_l8 = SM86_OPT ? (l8 ^ (r & 7)) : l8;
         if (r < ntok) {
           const PfFitqAct128* ah = hq + static_cast<int64_t>(pos_start + r) * nb_ff + blk;
-          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[stg][r]) + sw_l8,
+          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[stg][r]) + dst_l8,
                                    reinterpret_cast<const uint4*>(ah->qs) + l8);
           if (l8 == 0) {
             const float2 ss = __ldg(reinterpret_cast<const float2*>(&ah->scale));
@@ -783,7 +999,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
             sm.x_sum[stg][r] = ss.y;
           }
         } else {
-          reinterpret_cast<uint4*>(sm.x_qs[stg][r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
+          reinterpret_cast<uint4*>(sm.x_qs[stg][r])[dst_l8] = make_uint4(0u, 0u, 0u, 0u);
           if (l8 == 0) {
             sm.x_sc[stg][r] = 0.0f;
             sm.x_sum[stg][r] = 0.0f;
@@ -800,6 +1016,9 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
     for (int nt = 0; nt < kNTiles8; ++nt) {
       acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
+
+    const int np_lim = (ntok + 15) >> 4;
+    const int nt_lim = (ntok + 7) >> 3;
 
     for (int b = 0; b < nb_ff; ++b) {
       const int cur = b & 1;
@@ -830,21 +1049,33 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
         const uint32_t a2 = sm.u.k.q[warp][64 + lane];
         const uint32_t a3 = sm.u.k.q[warp][96 + lane];
         __syncwarp();
-        const int half_c = (lane >> 3) & 1;
-        const int row_l = lane & 7;
-        const int c16_sw = (2 * s32 + half_c) ^ row_l;
+        if constexpr (SM86_OPT) {
+          const int half_c = (lane >> 3) & 1;
+          const int row_l = lane & 7;
+          const int c16_sw = (2 * s32 + half_c) ^ row_l;
 #pragma unroll
-        for (int np = 0; np < 4; ++np) {
-          if (np < np_lim) {
-            const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
-            uint32_t xb[4];
-            vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(sm.x_qs[cur][ldm_row]) + c16_sw);
-            vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
-                                            a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
-            if (2 * np + 1 < nt_lim) {
-              vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
-                                              a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
+          for (int np = 0; np < 4; ++np) {
+            if (np < np_lim) {
+              const int ldm_row = 8 * (2 * np + (lane >> 4)) + row_l;
+              uint32_t xb[4];
+              vx::gpu::ldmatrix_m8n8_x4_b16(xb, reinterpret_cast<const uint4*>(sm.x_qs[cur][ldm_row]) + c16_sw);
+              vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 0][0], id[2 * np + 0][1], id[2 * np + 0][2], id[2 * np + 0][3],
+                                              a0, a1, a2, a3, static_cast<int32_t>(xb[0]), static_cast<int32_t>(xb[1]));
+              if (2 * np + 1 < nt_lim) {
+                vx::gpu::mma_m16n8k32_s32_u8_s8(id[2 * np + 1][0], id[2 * np + 1][1], id[2 * np + 1][2], id[2 * np + 1][3],
+                                                a0, a1, a2, a3, static_cast<int32_t>(xb[2]), static_cast<int32_t>(xb[3]));
+              }
             }
+          }
+        } else {
+          const int k0 = 8 * s32 + t_id;
+          const int k1 = k0 + 4;
+#pragma unroll
+          for (int nt = 0; nt < kNTiles8; ++nt) {
+            const int col_g = 8 * nt + g_id;
+            const int32_t b0 = sm.x_qs[cur][col_g][k0];
+            const int32_t b1 = sm.x_qs[cur][col_g][k1];
+            vx::gpu::mma_m16n8k32_s32_u8_s8(id[nt][0], id[nt][1], id[nt][2], id[nt][3], a0, a1, a2, a3, b0, b1);
           }
         }
       }
@@ -855,17 +1086,30 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_down_kernel(
       const float sc_hi = smem_fitq_d(sm.u.k.w[cur][warp][g_id + 8] + (ld_hi >> 2), (ld_hi & 2u) != 0);
 #pragma unroll
       for (int nt = 0; nt < kNTiles8; ++nt) {
-        if (nt < nt_lim) {
+        if constexpr (SM86_OPT) {
+          if (nt < nt_lim) {
+            const int c0 = 8 * nt + 2 * t_id;
+            const int c1 = c0 + 1;
+            const float as0 = sm.x_sc[cur][c0];
+            const float am0 = sm.x_sum[cur][c0];
+            const float as1 = sm.x_sc[cur][c1];
+            const float am1 = sm.x_sum[cur][c1];
+            acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
+            acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
+            acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
+            acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
+          }
+        } else {
           const int c0 = 8 * nt + 2 * t_id;
           const int c1 = c0 + 1;
           const float as0 = sm.x_sc[cur][c0];
           const float am0 = sm.x_sum[cur][c0];
           const float as1 = sm.x_sc[cur][c1];
           const float am1 = sm.x_sum[cur][c1];
-          acc[nt][0] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][0])), sc_lo * as0, acc[nt][0]);
-          acc[nt][1] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][1])), sc_lo * as1, acc[nt][1]);
-          acc[nt][2] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am0, fast_i2f_s32_exact22(id[nt][2])), sc_hi * as0, acc[nt][2]);
-          acc[nt][3] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, am1, fast_i2f_s32_exact22(id[nt][3])), sc_hi * as1, acc[nt][3]);
+          acc[nt][0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][0])) * (sc_lo * as0);
+          acc[nt][1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][1])) * (sc_lo * as1);
+          acc[nt][2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[nt][2])) * (sc_hi * as0);
+          acc[nt][3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[nt][3])) * (sc_hi * as1);
         }
       }
       __syncthreads();
@@ -944,15 +1188,40 @@ struct PfFitqImmaDev {
   int num_sms = 0;
 };
 
+inline bool compiled_fitq_imma_sm80() {
+  int cur_dev = 0;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static std::atomic<int> s_ok[64]{};
+  const int cached = s_ok[cur_dev].load(std::memory_order_relaxed);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_fitq_imma_gu_fused_kernel<quant::fitq::kFITQ_T4, false>)) !=
+      cudaSuccess) {
+    (void)cudaGetLastError();
+    s_ok[cur_dev].store(-1, std::memory_order_relaxed);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80);
+  s_ok[cur_dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+  return ok;
+}
+
+inline constexpr bool use_sm86_opt(int cc) {
+  return cc >= 80 && vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+}
+
 inline bool env_enabled(int dev = 0) {
+  if (!compiled_fitq_imma_sm80()) return false;
   static const int override_val = [] {
     const char* s = std::getenv("VX_PF_FITQ_IMMA");
     if (!s || !*s) return -1;  // auto per-arch
     return (std::atoi(s) != 0) ? 1 : 0;
   }();
   if (override_val >= 0) return override_val != 0;
-  // Default ON for ALL Ampere+ (sm_80 A100 & sm_86+): N_TILE=64 + cp.async.cg.16B + token-level xq + 624 TOPS IMMA
-  // eliminates ~160-850 GB/pass HBM dequant + 40 cudaStreamSynchronize stalls!
+  // Default ON for ALL Ampere+ (sm_80 A100 uses SM86_OPT=false legacy kernels; sm_86+ uses SM86_OPT=true).
   static std::atomic<int> arch_default[64]{};
   if (dev < 0 || dev >= 64) return false;
   int cached = arch_default[dev].load(std::memory_order_relaxed);
@@ -980,10 +1249,13 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
     if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm > 0) S.num_sms = sm;
     else S.num_sms = 80;
   }
-  // Fast zero-malloc path: use unified S4 scratch slice bound by Prefiller when sufficient.
-  if (S.ext_xq && S.ext_hq && S.ext_y_f16 && S.ext_inv_pos && S.ext_chunks && S.ext_meta &&
-      S.ext_xq_cap >= xq_need && S.ext_hq_cap >= hq_need && S.ext_y_cap >= y_need &&
-      S.ext_inv_cap >= inv_need && S.ext_chunks_cap >= ch_need) {
+  // Fast zero-malloc path: stay strictly inside bound external S4 scratch (never silently cudaMalloc if undersized).
+  if (S.ext_xq || S.ext_hq || S.ext_y_f16 || S.ext_inv_pos || S.ext_chunks || S.ext_meta) {
+    if (!(S.ext_xq && S.ext_hq && S.ext_y_f16 && S.ext_inv_pos && S.ext_chunks && S.ext_meta &&
+          S.ext_xq_cap >= xq_need && S.ext_hq_cap >= hq_need && S.ext_y_cap >= y_need &&
+          S.ext_inv_cap >= inv_need && S.ext_chunks_cap >= ch_need)) {
+      return false;
+    }
     S.act_xq = S.ext_xq;
     S.act_hq = S.ext_hq;
     S.act_y_f16 = S.ext_y_f16;
@@ -1054,7 +1326,7 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
   return true;
 }
 
-template <int KIND, int FTYPE, typename Fn>
+template <int KIND, int FTYPE, bool SM86_OPT, typename Fn>
 inline void ensure_dyn_smem(Fn fn, size_t bytes) {
   static std::atomic<size_t> configured[64]{};
   int dev = 0;
@@ -1069,52 +1341,88 @@ inline void ensure_dyn_smem(Fn fn, size_t bytes) {
   }
 }
 
-template <int FTYPE>
+inline void launch_build_chunks(bool sm86_opt, cudaStream_t s,
+                                const int32_t* fill_cnt, const int32_t* off,
+                                const uint64_t* eptr, int ep_lo, int n_local, int max_chunks,
+                                PfImmaChunk* chunks, int32_t* meta, unsigned int* d_flags) {
+  if (sm86_opt) {
+    pf_fitq_imma_build_chunks_kernel<true><<<1, 256, 0, s>>>(
+        fill_cnt, off, eptr, ep_lo, n_local, max_chunks, chunks, meta, d_flags);
+  } else {
+    pf_fitq_imma_build_chunks_kernel<false><<<1, 256, 0, s>>>(
+        fill_cnt, off, eptr, ep_lo, n_local, max_chunks, chunks, meta, d_flags);
+  }
+}
+
+template <int FTYPE, bool SM86_OPT>
 inline void launch_gu_one(unsigned grid, cudaStream_t s,
                           const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* xq,
                           const int32_t* order, int k_keep, int64_t up_off, int64_t gu_row,
                           int H, int ff, PfFitqAct128* hq) {
-  constexpr size_t smem = sizeof(GuSmemLayout<FTYPE>);
-  ensure_dyn_smem<0, FTYPE>(pf_fitq_imma_gu_fused_kernel<FTYPE>, smem);
-  pf_fitq_imma_gu_fused_kernel<FTYPE><<<grid, 256, smem, s>>>(chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq);
+  constexpr size_t smem = sizeof(GuSmemLayout<FTYPE, SM86_OPT>);
+  ensure_dyn_smem<0, FTYPE, SM86_OPT>(pf_fitq_imma_gu_fused_kernel<FTYPE, SM86_OPT>, smem);
+  pf_fitq_imma_gu_fused_kernel<FTYPE, SM86_OPT><<<grid, 256, smem, s>>>(
+      chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq);
 }
 
-template <int FTYPE>
+template <int FTYPE, bool SM86_OPT>
 inline void launch_dn_one(unsigned grid, cudaStream_t s,
                           const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* hq,
                           int64_t down_off, int64_t down_row, int H, int ff, __half* y_f16) {
-  constexpr size_t smem = sizeof(DnSmemLayout<FTYPE>);
-  ensure_dyn_smem<1, FTYPE>(pf_fitq_imma_down_kernel<FTYPE>, smem);
-  pf_fitq_imma_down_kernel<FTYPE><<<grid, 256, smem, s>>>(chunks, meta, hq, down_off, down_row, H, ff, y_f16);
+  constexpr size_t smem = sizeof(DnSmemLayout<FTYPE, SM86_OPT>);
+  ensure_dyn_smem<1, FTYPE, SM86_OPT>(pf_fitq_imma_down_kernel<FTYPE, SM86_OPT>, smem);
+  pf_fitq_imma_down_kernel<FTYPE, SM86_OPT><<<grid, 256, smem, s>>>(
+      chunks, meta, hq, down_off, down_row, H, ff, y_f16);
 }
 
-inline void launch_gu_fused(uint32_t ftype, unsigned grid, cudaStream_t s,
+template <bool SM86_OPT>
+inline void launch_gu_fused_t(uint32_t ftype, unsigned grid, cudaStream_t s,
+                              const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* xq,
+                              const int32_t* order, int k_keep, int64_t up_off, int64_t gu_row,
+                              int H, int ff, PfFitqAct128* hq) {
+  switch (static_cast<int>(ftype)) {
+    case quant::fitq::kFITQ_T2:   launch_gu_one<quant::fitq::kFITQ_T2, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T2P5: launch_gu_one<quant::fitq::kFITQ_T2P5, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T3:   launch_gu_one<quant::fitq::kFITQ_T3, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T3P5: launch_gu_one<quant::fitq::kFITQ_T3P5, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T4:   launch_gu_one<quant::fitq::kFITQ_T4, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T5:   launch_gu_one<quant::fitq::kFITQ_T5, SM86_OPT>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    default: break;
+  }
+}
+
+inline void launch_gu_fused(bool sm86_opt, uint32_t ftype, unsigned grid, cudaStream_t s,
                             const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* xq,
                             const int32_t* order, int k_keep, int64_t up_off, int64_t gu_row,
                             int H, int ff, PfFitqAct128* hq) {
+  if (sm86_opt)
+    launch_gu_fused_t<true>(ftype, grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq);
+  else
+    launch_gu_fused_t<false>(ftype, grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq);
+}
+
+template <bool SM86_OPT>
+inline void launch_down_t(uint32_t ftype, unsigned grid, cudaStream_t s,
+                          const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* hq,
+                          int64_t down_off, int64_t down_row, int H, int ff, __half* y_f16) {
   switch (static_cast<int>(ftype)) {
-    case quant::fitq::kFITQ_T2:   launch_gu_one<quant::fitq::kFITQ_T2>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
-    case quant::fitq::kFITQ_T2P5: launch_gu_one<quant::fitq::kFITQ_T2P5>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
-    case quant::fitq::kFITQ_T3:   launch_gu_one<quant::fitq::kFITQ_T3>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
-    case quant::fitq::kFITQ_T3P5: launch_gu_one<quant::fitq::kFITQ_T3P5>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
-    case quant::fitq::kFITQ_T4:   launch_gu_one<quant::fitq::kFITQ_T4>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
-    case quant::fitq::kFITQ_T5:   launch_gu_one<quant::fitq::kFITQ_T5>(grid, s, chunks, meta, xq, order, k_keep, up_off, gu_row, H, ff, hq); break;
+    case quant::fitq::kFITQ_T2:   launch_dn_one<quant::fitq::kFITQ_T2, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
+    case quant::fitq::kFITQ_T2P5: launch_dn_one<quant::fitq::kFITQ_T2P5, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
+    case quant::fitq::kFITQ_T3:   launch_dn_one<quant::fitq::kFITQ_T3, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
+    case quant::fitq::kFITQ_T3P5: launch_dn_one<quant::fitq::kFITQ_T3P5, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
+    case quant::fitq::kFITQ_T4:   launch_dn_one<quant::fitq::kFITQ_T4, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
+    case quant::fitq::kFITQ_T5:   launch_dn_one<quant::fitq::kFITQ_T5, SM86_OPT>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
     default: break;
   }
 }
 
-inline void launch_down(uint32_t ftype, unsigned grid, cudaStream_t s,
+inline void launch_down(bool sm86_opt, uint32_t ftype, unsigned grid, cudaStream_t s,
                         const PfImmaChunk* chunks, int32_t* meta, const PfFitqAct128* hq,
                         int64_t down_off, int64_t down_row, int H, int ff, __half* y_f16) {
-  switch (static_cast<int>(ftype)) {
-    case quant::fitq::kFITQ_T2:   launch_dn_one<quant::fitq::kFITQ_T2>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    case quant::fitq::kFITQ_T2P5: launch_dn_one<quant::fitq::kFITQ_T2P5>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    case quant::fitq::kFITQ_T3:   launch_dn_one<quant::fitq::kFITQ_T3>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    case quant::fitq::kFITQ_T3P5: launch_dn_one<quant::fitq::kFITQ_T3P5>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    case quant::fitq::kFITQ_T4:   launch_dn_one<quant::fitq::kFITQ_T4>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    case quant::fitq::kFITQ_T5:   launch_dn_one<quant::fitq::kFITQ_T5>(grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16); break;
-    default: break;
-  }
+  if (sm86_opt)
+    launch_down_t<true>(ftype, grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16);
+  else
+    launch_down_t<false>(ftype, grid, s, chunks, meta, hq, down_off, down_row, H, ff, y_f16);
 }
 
 }  // namespace vx::arch::ampere_pf_imma

@@ -376,7 +376,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   gpu::PfConfig pc = pf_config(o, c.sel);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
-  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major));
+  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor));
   gpu::Engine eng(mf, mb, c);
   gpu::Prefiller pf(eng, pc);
   std::printf("%s\n", pf.report().c_str());
@@ -430,8 +430,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // the expert cache and with it the stream per pass are known after it; then (chunk, sub-chunk) inside the budget
   const bool auto_size = has(o, "auto-size");
   const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9
-                                             : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major);
-  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major);
+                                             : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor);
+  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor);
   if (has(o, "stages")) {
     // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
@@ -518,7 +518,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       gpu::PfConfig q = pc;
       q.chunk = ch;
       q.sub = sb;
-      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, c.card.cc_major);
+      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, c.card.cc_major, c.card.cc_minor);
     });
     std::printf("auto size: budget %.2f GB (free %.2f GB), stream %.2f s/pass over %d layers (max layer %.3f GB), t(4096) %.0f us/row -> chunk %d, "
                 "sub-chunk %d, %.0f us/row\n",
@@ -1039,7 +1039,7 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, ids.back().size());
   }
   gpu::Config c = engine_config(o, longest, ids.size());
-  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, c.card.cc_major));  // the engine's default reservation
+  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor));  // the engine's default reservation
   gpu::Engine eng(mf, mb, c);
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;

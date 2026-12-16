@@ -58,8 +58,8 @@ void pf_tpep_init_kernel_attrs(int optin_smem);
 bool pf_tpep_sp_enabled();
 bool pf_tpep_fp16_wire_enabled(bool hilo);
 bool pf_tpep_cublas_fmt_supported(uint32_t type);
-bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
-                                 bool all_supported, cudaStream_t s);
+bool pf_tpep_can_skip_prep_dense_ex(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
+                                    bool all_native_ok, bool all_cublas_ok, cudaStream_t s);
 void pf_tpep_cublas_set_active(int dev, bool active);
 void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_clear_moe_ntiles(int dev);
@@ -69,7 +69,8 @@ void pf_tpep_prof_dump(const char* tag);
 void pf_tpep_shared_device_enter(int dev);
 void pf_tpep_shared_device_leave(int dev);
 bool pf_tpep_device_shared(int dev);
-bool pf_tpep_can_hc_f16_io(int dev, int n_tok, int K, int up_k, size_t max_w_elems, uint32_t inject_type, cudaStream_t s);
+bool pf_tpep_can_hc_f16_io(int dev, int n_tok, int K, int up_k, size_t max_w_elems,
+                           bool down_native_ok, bool up_native_ok, bool all_cublas_ok, cudaStream_t s);
 void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s);
 
 // Stage A1 unified external S4 workspace slices (eliminates 415 MB side-channel cudaMalloc fallback cliffs).

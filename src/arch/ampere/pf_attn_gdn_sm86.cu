@@ -1580,8 +1580,29 @@ int dev_exact_cc(int dev) {
   return v;
 }
 
+bool compiled_sm80() {
+  int cur_dev = 0;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static std::atomic<int> s_ok[64]{};
+  const int cached = s_ok[cur_dev].load(std::memory_order_relaxed);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::F16>)) !=
+      cudaSuccess) {
+    (void)cudaGetLastError();
+    s_ok[cur_dev].store(-1, std::memory_order_relaxed);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80);
+  s_ok[cur_dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+  return ok;
+}
+
 int qsa_sm86_mode(int dev, int cc_major) {
-  if (cc_major < 8) return 0;
+  if (cc_major < 8 || !compiled_sm80()) return 0;
   static const int env_mode = [] {
     const char* s = std::getenv("VX_PF_QSA_SM86");
     if (!s || !*s) return -1;
@@ -1629,7 +1650,8 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
 
   ensure_smem_attrs(dev, optin_smem);
 
-  if (is_dense_causal && n_rows >= 16) {
+  if (is_dense_causal) {
+    if (n_rows < 16) return false;
     const dim3 g_fa2(static_cast<unsigned>((n_rows + 63) / 64), static_cast<unsigned>(qp.q_heads));
     if (qp.kv_mode == vx::KvMode::Int8) {
       pf_qsa_fa2_dense_int8_sm86_kernel<<<g_fa2, 128, 0, s>>>(qp, n_rows);
@@ -1643,7 +1665,10 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
       }
       return true;
     }
+    return false;  // Never fall through to sparse when dense causal was requested (sel/n_sel may not exist)
   }
+
+  if (!qp.sel || !qp.n_sel) return false;
 
   const int G = qp.q_heads / qp.kv_heads;
   if (G != 2 && G != 4 && G != 6 && G != 8) return false;
