@@ -315,10 +315,12 @@ struct MoeStage::Impl {
            !source_window;
   }
   int held = 0;         // hold(true) count: no victims while > 0
-  // s3:ws_lend: S4's prefill workspace as lent market slots between prefill runs
-  bool ws_carved = false, ws_open = false;
+  // s3:ws_lend: S4's prefill workspace + idle request-slot buffers as lent market slots between prefill/slot activations
+  bool ws_carved = false, ws_open = false, ws_pf_active = false;
   int ws_slots = 0;
   uint64_t ws_bytes_lent = 0, ws_lends = 0, ws_reclaims = 0, ws_dropped = 0, ws_fill_items = 0, ws_fill_bytes = 0;
+  uint64_t ws_slot_bytes_now = 0, ws_slot_bytes_peak = 0, ws_slot_lends = 0, ws_slot_reclaims = 0;
+  std::vector<std::pair<void*, size_t>> ws_pf_regions, ws_slot_regions, ws_carved_regions;
   double ws_fill_s = 0, ws_reclaim_s = 0;
   uint64_t pre_cancels = 0, pre_redos = 0;  // Pre-launched windows cancelled at workspace reclaim/lend and re-prepared
   uint64_t test_ws_cycles = 0, test_ws_calls = 0;  // workspace-cycle test hook counts / pre_begin calls seen

@@ -1928,6 +1928,11 @@ void unload(Engine::Impl& e) {
     }
   }
   if (!state) return;
+  e.slot_lend_cb = nullptr;
+  e.slot_is_lent.clear();
+  e.slot_lent_bytes_cur = 0;
+  e.kv_pool.reclaim_lent_cb = nullptr;
+  e.kv_pool.clear_lent_tail();
   std::printf("s3 (engine unloaded):\n");
   report_and_stop(state.get());
   e.ram_pool = nullptr;
@@ -3274,6 +3279,17 @@ void after_capture(Engine::Impl& e) {
   if (!s || !s->stage || !s->materialized) return;
   const std::string n = s->stage->grow_after_capture();
   e.expert_vram_bytes = s->stage->vram_bytes();
+  if (s->stage->ws_lend_enabled() && !s->stage->all_vram_static() && e.cfg.max_requests > 1) {
+    offload::MoeStage* stage_ptr = s->stage.get();
+    e.slot_lend_cb = [&e, stage_ptr](const std::vector<std::pair<void*, size_t>>& regs, bool allow_open) {
+      stage_ptr->ws_set_slot_regions(regs, allow_open);
+      e.expert_vram_bytes = stage_ptr->vram_bytes();
+    };
+    e.kv_pool.reclaim_lent_cb = [&e](int32_t phys) {
+      e.reclaim_slot_lend_for(-1, phys);
+    };
+    e.sync_idle_slot_lend(-1, /*allow_kv_tail=*/true, /*allow_open_now=*/!e.cfg.prefill_allowed, /*force_update=*/true);
+  }
   if (n.empty()) return;
   if (!e.place_note.empty() && e.place_note.back() != '\n') e.place_note += "\n  ";
   e.place_note += n;

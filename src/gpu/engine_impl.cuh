@@ -349,6 +349,161 @@ struct Engine::Impl {
   cudaEvent_t tp_ev_ab = nullptr;
 
   KvPagePool kv_pool;
+  // Dynamic idle-slot VRAM lending (M3): lends unused request slots (GDN/Conv + idle KV tail) to S3 market.
+  std::function<void(const std::vector<std::pair<void*, size_t>>&, bool)> slot_lend_cb;
+  std::vector<uint8_t> slot_is_lent;
+  uint64_t slot_lent_bytes_cur = 0;
+  bool in_slot_lend_sync = false;
+
+  static bool slot_lend_env_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("VX_S3_SLOT_LEND");
+      return !(e && e[0] == '0');
+    }();
+    return on;
+  }
+
+  std::vector<std::pair<void*, size_t>> build_idle_slot_regions(
+      int exclude_slot, bool allow_kv_tail, int32_t* out_kv_tail_lo, std::vector<uint8_t>* out_lent_slots) const {
+    std::vector<std::pair<void*, size_t>> regions;
+    const int R = static_cast<int>(reqs.size());
+    if (out_lent_slots) out_lent_slots->assign(static_cast<size_t>(std::max(0, R)), 0);
+    if (out_kv_tail_lo) *out_kv_tail_lo = kv_pool.enabled ? kv_pool.usable_pages : 0;
+    if (!slot_lend_cb || !slot_lend_env_on() || cfg.sel.mode != Mode::Default ||
+        cfg.sel.require_batch_invariance || R <= 1) {
+      return regions;
+    }
+    constexpr size_t kMinRegionBytes = 2ULL * 1024ULL * 1024ULL;
+    // Never lend slot 0 so single-request arrival always has 0.0 ms reclaim overhead.
+    std::vector<uint8_t> lendable(static_cast<size_t>(R), 0);
+    int live_slots = 0;
+    for (int s = 0; s < R; ++s) {
+      const bool active = reqs[static_cast<size_t>(s)].used || (s == exclude_slot);
+      if (active) {
+        ++live_slots;
+      } else if (s >= 1) {
+        lendable[static_cast<size_t>(s)] = 1;
+      }
+    }
+    // Contiguous runs of idle slots in P.gdn_state, P.gdn_state_f16, and P.gdn_conv.
+    const size_t gdn_slot_elems = static_cast<size_t>(n_gdn) * D.v_heads * D.kd * D.vd;
+    const size_t gdn_slot_bytes = gdn_slot_elems * sizeof(float);
+    const size_t gdn16_slot_bytes = gdn_slot_elems * sizeof(__half);
+    const size_t conv_slot_elems = static_cast<size_t>(n_gdn) * 3 * D.conv_dim;
+    const size_t conv_slot_bytes = conv_slot_elems * sizeof(float);
+    int s = 1;
+    while (s < R) {
+      if (!lendable[static_cast<size_t>(s)]) { ++s; continue; }
+      int e = s;
+      while (e < R && lendable[static_cast<size_t>(e)]) ++e;
+      const size_t cnt = static_cast<size_t>(e - s);
+      bool any_added = false;
+      if (P.gdn_state && cnt * gdn_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_state + static_cast<size_t>(s) * gdn_slot_elems), cnt * gdn_slot_bytes});
+        any_added = true;
+      }
+      if (P.gdn_state_f16 && cnt * gdn16_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_state_f16 + static_cast<size_t>(s) * gdn_slot_elems), cnt * gdn16_slot_bytes});
+        any_added = true;
+      }
+      if (P.gdn_conv && cnt * conv_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_conv + static_cast<size_t>(s) * conv_slot_elems), cnt * conv_slot_bytes});
+        any_added = true;
+      }
+      if (any_added && out_lent_slots) {
+        for (int k = s; k < e; ++k) (*out_lent_slots)[static_cast<size_t>(k)] = 1;
+      }
+      s = e;
+    }
+    // Idle high-index KV page tail [tail_lo, usable_pages) per QSA layer (strictly excludes sink_page and all live/cached pages).
+    if (allow_kv_tail && kv_pool.enabled && n_qsa > 0 && P.k && P.v && kv_pool.usable_pages > D.max_pages) {
+      const int32_t keep_slots = std::max(1, live_slots);
+      const int32_t want_lo = std::min<int32_t>(kv_pool.usable_pages, keep_slots * D.max_pages);
+      const int32_t safe_lo = std::clamp(std::max(want_lo, kv_pool.highest_used_page() + 1), 0, kv_pool.usable_pages);
+      const int32_t tail_pages = kv_pool.usable_pages - safe_lo;
+      if (tail_pages > 0) {
+        const uint64_t pg_elems = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
+        const uint64_t layer_elems = static_cast<uint64_t>(P.n_pages_total) * pg_elems;
+        const uint64_t tail_elems = static_cast<uint64_t>(tail_pages) * pg_elems;
+        const uint64_t off_elems = static_cast<uint64_t>(safe_lo) * pg_elems;
+        const size_t k_tail_b = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, tail_elems));
+        const size_t v_tail_b = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, tail_elems));
+        bool kv_added = false;
+        if (k_tail_b >= kMinRegionBytes || v_tail_b >= kMinRegionBytes) {
+          for (int ql = 0; ql < n_qsa; ++ql) {
+            const uint64_t base_e = static_cast<uint64_t>(ql) * layer_elems + off_elems;
+            if (k_tail_b >= kMinRegionBytes) {
+              const size_t k_off = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, base_e));
+              regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.k) + k_off), k_tail_b});
+              kv_added = true;
+            }
+            if (v_tail_b >= kMinRegionBytes) {
+              const size_t v_off = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, base_e));
+              regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.v) + v_off), v_tail_b});
+              kv_added = true;
+            }
+          }
+        }
+        if (kv_added && out_kv_tail_lo) *out_kv_tail_lo = safe_lo;
+      }
+    }
+    return regions;
+  }
+
+  void sync_idle_slot_lend(int exclude_slot, bool allow_kv_tail, bool allow_open_now, bool force_update) {
+    if (!slot_lend_cb || in_slot_lend_sync) return;
+    int32_t next_kv_tail = kv_pool.enabled ? kv_pool.usable_pages : 0;
+    std::vector<uint8_t> next_lent;
+    const auto regions = build_idle_slot_regions(exclude_slot, allow_kv_tail, &next_kv_tail, &next_lent);
+    uint64_t next_bytes = 0;
+    for (const auto& r : regions) next_bytes += static_cast<uint64_t>(r.second);
+    // Avoid churn on tiny incremental changes unless we are reclaiming (shrinking) or forcing an initial sync.
+    const bool shrinking = (next_bytes < slot_lent_bytes_cur);
+    if (!force_update && !shrinking) {
+      constexpr uint64_t kMinGainBytes = 32ULL * 1024ULL * 1024ULL;
+      if (next_bytes == slot_lent_bytes_cur || next_bytes < slot_lent_bytes_cur + kMinGainBytes) return;
+    }
+    in_slot_lend_sync = true;
+    int prev = 0;
+    const bool got_dev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (got_dev && prev != cfg.device) (void)cudaSetDevice(cfg.device);
+    try {
+      // On shrink/reclaim, drop S3 ownership BEFORE releasing pages/slots back to the engine.
+      if (shrinking) {
+        slot_lend_cb(regions, allow_open_now);
+        slot_is_lent = std::move(next_lent);
+        slot_lent_bytes_cur = next_bytes;
+        if (kv_pool.enabled) {
+          if (next_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(next_kv_tail);
+          else kv_pool.clear_lent_tail();
+        }
+      } else {
+        // On expand/lend, partition KV pool FIRST so no live page is ever touched, then publish to S3.
+        if (kv_pool.enabled) {
+          if (next_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(next_kv_tail);
+          else kv_pool.clear_lent_tail();
+        }
+        slot_is_lent = std::move(next_lent);
+        slot_lent_bytes_cur = next_bytes;
+        slot_lend_cb(regions, allow_open_now);
+      }
+    } catch (...) {
+      if (got_dev && prev != cfg.device) (void)cudaSetDevice(prev);
+      in_slot_lend_sync = false;
+      throw;
+    }
+    if (got_dev && prev != cfg.device) (void)cudaSetDevice(prev);
+    in_slot_lend_sync = false;
+  }
+
+  void reclaim_slot_lend_for(int need_slot, int32_t need_phys_page) {
+    if (!slot_lend_cb || in_slot_lend_sync) return;
+    const bool slot_hit = (need_slot >= 0 && static_cast<size_t>(need_slot) < slot_is_lent.size() &&
+                           slot_is_lent[static_cast<size_t>(need_slot)] != 0);
+    const bool kv_hit = (need_phys_page >= 0 && kv_pool.enabled && need_phys_page >= kv_pool.lent_tail_lo);
+    if (!slot_hit && !kv_hit) return;
+    sync_idle_slot_lend(need_slot, /*allow_kv_tail=*/!kv_hit, /*allow_open_now=*/false, /*force_update=*/true);
+  }
   cudaGraphExec_t staged_graph = nullptr;
   size_t staged_begun_n = 0;
   bool run_staged = false;
@@ -5069,6 +5224,7 @@ struct Engine::Impl {
         int prev = 0;
         VX_CK(cudaGetDevice(&prev));
         if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
+        reclaim_slot_lend_for(static_cast<int>(i), -1);
         reqs[i] = {};
         reqs[i].used = true;
         try {
@@ -5115,6 +5271,12 @@ struct Engine::Impl {
       reqs[static_cast<size_t>(req)].hist.clear();
       if (static_cast<size_t>(req) < slot_rope_delta.size()) slot_rope_delta[static_cast<size_t>(req)] = 0;
       if (kv_pool.enabled) kv_release_slot(req);
+      if (slot_lend_cb && close_ctl.accepts_work()) {
+        try {
+          sync_idle_slot_lend(-1, /*allow_kv_tail=*/true, /*allow_open_now=*/false, /*force_update=*/false);
+        } catch (...) {
+        }
+      }
     }
   }
 

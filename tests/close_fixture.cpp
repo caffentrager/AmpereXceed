@@ -1,5 +1,6 @@
 #include "core/error.h"
 #include "exec/close_coordinator.h"
+#include "gpu/kv_page_pool.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "offload/market_dyn.h"
@@ -2260,6 +2261,68 @@ int main() try {
           ms_sched1.stop();
         }
         set_multi_spec_env(nullptr);
+      }
+
+      // 11b. M3 Dynamic idle-slot VRAM lending: KvPagePool lent tail, reclaim callback, prefix-cache protection,
+      //      and MovingMarket dynamic add_lent -> open_lent -> close_lent -> clear_lent -> re-add_lent lifecycle.
+      {
+        std::vector<int32_t> h_bt(4 * 2 * 4, 0);
+        vx::gpu::KvPagePool kp;
+        kp.init(/*n_slots=*/4, /*qsa_layers=*/2, /*max_pg=*/4, /*page_sz=*/16,
+                /*usable_pg=*/16, /*total_pg=*/17, /*sink_pg=*/16, /*upfront_1=*/false, h_bt.data());
+        int reclaim_calls = 0;
+        int32_t last_reclaim_phys = -1;
+        kp.reclaim_lent_cb = [&](int32_t phys) {
+          ++reclaim_calls;
+          last_reclaim_phys = phys;
+          kp.clear_lent_tail();
+        };
+        // Slot 0 uses pages 0, 1; lend tail [4, 16) -> 12 pages lent while kv_free_pages stays 14!
+        const int32_t p0 = kp.alloc_page(0);
+        const int32_t p1 = kp.alloc_page(0);
+        check(p0 == 0 && p1 == 1);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+        check(kp.free_page_count() == 14);
+        // Next two allocations must consume low-index pages 2, 3 WITHOUT triggering reclaim!
+        const int32_t p2 = kp.alloc_page(0);
+        const int32_t p3 = kp.alloc_page(0);
+        check(p2 < 4 && p3 < 4 && reclaim_calls == 0);
+        // 5th allocation crosses into [4, 16) -> must trigger reclaim_lent_cb BEFORE returning page >= 4!
+        const int32_t p4 = kp.alloc_page(1);
+        check(reclaim_calls == 1 && last_reclaim_phys >= 4 && p4 >= 4 && kp.lent_page_count() == 0);
+        // Prefix-cache protection: with page p4 still referenced, set_lent_tail(4) must clamp strictly above p4!
+        const int32_t safe_lo = kp.set_lent_tail(4);
+        check(safe_lo > p4 && safe_lo <= 16);
+        kp.unref_page(p4);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+
+        // MovingMarket dynamic re-carve cycle (prefill + 3 idle slots -> shrink to prefill + 1 idle slot -> re-expand)
+        vx::offload::MovingMarket mm("test-slot-lend", 1, 16, {0}, {4096});
+        vx::offload::SlotClass sc0;
+        sc0.bytes = 4096;
+        sc0.base = 0x100000;
+        sc0.n_slots = 2;
+        mm.set_classes({sc0});
+        mm.seed({{0, 0, 10.0, false}, {0, 1, 9.0, false}});
+        mm.add_lent(0, {0x200000, 0x201000, 0x202000, 0x203000});
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 4 && mm.lent_bytes() == 16384);
+        auto landed = mm.place_lent({{0, 2}, {0, 3}, {0, 4}, {0, 5}}, 16384);
+        check(landed.size() == 4);
+        std::vector<int> dropped;
+        check(mm.close_lent(&dropped) && dropped.size() == 4 && !mm.lent_open());
+        mm.clear_lent();
+        check(mm.lent_slots() == 0 && mm.lent_bytes() == 0);
+        mm.add_lent(0, {0x200000, 0x201000});  // shrunk after 2nd request opened
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 2 && mm.lent_bytes() == 8192);
+        auto landed2 = mm.place_lent({{0, 2}, {0, 3}}, 8192);
+        check(landed2.size() == 2);
+        dropped.clear();
+        check(mm.close_lent(&dropped) && dropped.size() == 2);
+        mm.clear_lent();
       }
 
       // 12. Mid-decode-window error isolation across concurrent requests, Ollama raw num_predict=-1, mock-mode relax,

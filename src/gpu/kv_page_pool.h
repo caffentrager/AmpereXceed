@@ -29,6 +29,8 @@ struct KvPagePool {
   std::vector<std::vector<int32_t>> slot_pages;  // [slot][logical_page] -> phys_page (-1 if unmapped)
   int32_t* h_bt = nullptr;                       // host mirror of device P.block_table
   std::function<int(int)> evict_cb;
+  int32_t lent_tail_lo = 0;                      // [lent_tail_lo, usable_pages) lent to S3 (== usable_pages when none lent)
+  std::function<void(int32_t)> reclaim_lent_cb;  // fired before allocating any page >= lent_tail_lo
 
   void init(int32_t n_slots, int32_t qsa_layers, int32_t max_pg, int32_t page_sz, int32_t usable_pg,
             int32_t total_pg, int32_t sink_pg, bool upfront_1, int32_t* host_bt) {
@@ -39,6 +41,7 @@ struct KvPagePool {
     max_pages = max_pg;
     page_tokens = page_sz > 0 ? page_sz : 1;
     usable_pages = usable_pg;
+    lent_tail_lo = usable_pg;
     sink_page = sink_pg;
     h_bt = host_bt;
     ref_count.assign(static_cast<size_t>(std::max<int32_t>(total_pg, usable_pg)), 0);
@@ -56,6 +59,36 @@ struct KvPagePool {
     }
   }
 
+  int32_t highest_used_page() const noexcept {
+    if (!enabled) return -1;
+    const int32_t lim = std::min<int32_t>(usable_pages, static_cast<int32_t>(ref_count.size()));
+    for (int32_t p = lim - 1; p >= 0; --p) {
+      if (ref_count[static_cast<size_t>(p)] > 0) return p;
+    }
+    return -1;
+  }
+
+  // Mark free physical pages [eff, usable_pages) as lent to S3 and partition free_pages so low-index
+  // (< eff) pages sit at the LIFO back() and are always popped first. Never overlaps live or prefix-cached pages.
+  int32_t set_lent_tail(int32_t desired_lo) {
+    if (!enabled || usable_pages <= 0) return usable_pages;
+    const int32_t min_safe = highest_used_page() + 1;
+    const int32_t eff = std::clamp(std::max(desired_lo, min_safe), 0, usable_pages);
+    lent_tail_lo = eff;
+    if (eff < usable_pages && !free_pages.empty()) {
+      std::stable_partition(free_pages.begin(), free_pages.end(),
+                            [eff](int32_t p) { return p >= eff; });
+    }
+    return lent_tail_lo;
+  }
+
+  void clear_lent_tail() noexcept { lent_tail_lo = usable_pages; }
+
+  int32_t lent_page_count() const noexcept {
+    if (!enabled || lent_tail_lo >= usable_pages) return 0;
+    return usable_pages - lent_tail_lo;
+  }
+
   int32_t alloc_page(int req = -1) {
     if (free_pages.empty() && evict_cb) (void)evict_cb(16);
     if (free_pages.empty()) {
@@ -63,6 +96,9 @@ struct KvPagePool {
           req,
           "gpu: KV physical page pool exhausted ({} usable pages across {} slots; reduce concurrency/context or raise VX_KV_POOL_PAGES)",
           usable_pages, max_requests);
+    }
+    if (lent_tail_lo < usable_pages && free_pages.back() >= lent_tail_lo && reclaim_lent_cb) {
+      reclaim_lent_cb(free_pages.back());
     }
     const int32_t phys = free_pages.back();
     free_pages.pop_back();

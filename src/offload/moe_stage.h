@@ -583,6 +583,8 @@ class MoeStage {
   // copies in slot order and rewrites the device table). Both between windows, outside any hold; no-ops when off.
   bool ws_lend_enabled() const;
   void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints);
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
+  uint64_t ws_slot_lent_bytes() const;
   void ws_reclaim();
   void ws_uncarve();
   // Per-path reference checks and the exactly-once test switch paths between runs (graphs keep their shape).

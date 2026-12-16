@@ -1449,6 +1449,9 @@
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
       if (ws_bg_waves > 0)
         s += std::format(" (async {} waves: {} experts {:.2f} GB)", ws_bg_waves, ws_bg_items, ws_bg_bytes / 1e9);
+      if (ws_slot_bytes_peak > 0 || ws_slot_lends > 0 || ws_slot_reclaims > 0)
+        s += std::format("\n  slot_lend: peak {:.2f} GB (now {:.2f} GB), lends {} reclaims {}",
+                         ws_slot_bytes_peak / 1e9, ws_slot_bytes_now / 1e9, ws_slot_lends, ws_slot_reclaims);
     }
     if (cfg.ws_lend && cfg.pre_launch) {
       s += std::format("\n  ws_lend x pre_launch: pre-launched windows cancelled at a reclaim / lend {}, prepared again {}",
@@ -1792,6 +1795,11 @@ void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, con
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
 }
+void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
+  impl_->wait_async_after();
+  impl_->ws_set_slot_regions(regions, allow_open_now);
+}
+uint64_t MoeStage::ws_slot_lent_bytes() const { return impl_->ws_slot_bytes_now; }
 void MoeStage::ws_reclaim() {
   impl_->ws_reclaim();
 }
