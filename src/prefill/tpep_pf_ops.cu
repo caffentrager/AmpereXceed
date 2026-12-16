@@ -3364,7 +3364,7 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (use_gch6 && max_group_rows > 0 &&
+  if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) &&
       vx::arch::ampere_pf_ops::try_launch_gdn_ampere(
           dev, pf_tpep_dev_cc_major(dev), grid, s, groups, slots, p, gl,
           conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag, max_group_rows)) {

@@ -3884,14 +3884,15 @@ bool compiled_sm80() {
 
 bool is_active(int dev, int cc, bool cublas_available) {
   (void)dev;
+  (void)cublas_available;
   if (cc < 80 || !compiled_sm80()) return false;
   const int mode = env_imma_mode();
   if (mode == 0) return false;
   if (mode > 0) return true;
-  // Auto policy: activate on GeForce/Workstation sm_86/87/89/120 (where INT8 TC avoids FP16-FP32 nerf)
-  // OR whenever cuBLAS is unavailable (e.g. Windows without cublasLt64_13.dll).
-  // Preserves sm_80 (A100 / CMP 170HX) cuBLAS FP16 Tensor Core behavior 100% untouched when cuBLAS is present.
-  return vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32 || !cublas_available;
+  // Auto policy: activate strictly on consumer/workstation Ampere+ (sm_86/87/89/120) where INT8 TC avoids
+  // the 1:2 FP16-FP32 Tensor Core nerf. Keeps sm_80/sm_90/sm_100 isolated (0 unbudgeted allocs) unless
+  // explicitly enabled via VX_PF_Q8_IMMA=1 (which is budgeted in PfArchWsPolicy::q8_imma_ws).
+  return vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
 }
 
 void bind_ext_ws(int dev, void* base, size_t bytes) {

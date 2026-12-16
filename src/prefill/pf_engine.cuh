@@ -601,7 +601,7 @@ struct Prefiller::Impl {
     }
     for (void* ptr : allocs) (void)cudaFree(ptr);
     allocs.clear();
-    if (!pf_tpep_device_shared(I.cfg.device)) {
+    if (!device_shared()) {
       pf_ampere_fitq_imma_bind_ext_ws(I.cfg.device, nullptr);
       pf_ampere_gdn_bind_ext_ws(I.cfg.device, nullptr);
       pf_ampere_q8_imma_bind_ext_ws(I.cfg.device, nullptr);
@@ -978,10 +978,15 @@ struct Prefiller::Impl {
       }
       return true;
     };
-    const bool sm86_opt = pf_host::pf_use_sm86_opt_cc(I.cfg.card.cc_major, I.cfg.card.cc_minor);
-    fitq_imma_ws_on = !use_hilo_ws && !pf_repro_or_exact() && sm86_opt &&
-                      !pf_tpep_device_shared(I.cfg.device) && s <= 32767 &&
-                      pf_ampere_fitq_imma_env_enabled(I.cfg.device) && all_layers_fitq();
+    const bool dev_ok = (I.cfg.device >= 0 && I.cfg.device < 64);
+    const bool dev_shared_alloc = device_shared();
+    const bool gdn_shape_ok = I.P.n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+                              D.k_heads > 0 && D.v_heads > 0 && (D.v_heads % D.k_heads) == 0;
+    const bool fitq_model_ok = (s <= 32767) && all_layers_fitq();
+    const pf_host::PfArchWsPolicy ws_pol = pf_host::pf_arch_ws_policy(
+        I.cfg.card.cc_major, I.cfg.card.cc_minor, use_hilo_ws || pf_repro_or_exact(),
+        dev_shared_alloc, fitq_model_ok, gdn_shape_ok);
+    fitq_imma_ws_on = dev_ok && ws_pol.fitq_imma_ws && pf_ampere_fitq_imma_env_enabled(I.cfg.device);
     if (!fitq_imma_ws_on) {
       PB.h = alloc<__half>(pf_x_rows(cpos) * D.ff);
       PB.l = use_hilo_ws ? alloc<__half>(pf_x_rows(cpos) * D.ff) : nullptr;
@@ -993,7 +998,7 @@ struct Prefiller::Impl {
       PG.sum = alloc<float>(cpos * D.H / 32);
     }
     auto align256 = [](size_t b) -> size_t { return (b + 255ull) & ~255ull; };
-    if (!use_hilo_ws && !pf_repro_or_exact() && sm86_opt && !pf_tpep_device_shared(I.cfg.device)) {
+    if (dev_ok && ws_pol.q8_imma_ws) {
       const size_t q8_x_bytes = align256(s * kmax) + align256(s * (kmax >> 5) * sizeof(float)) + 4096ull;
       q8_imma_ws = alloc<uint8_t>(q8_x_bytes);
       ext_q8_ws.base = q8_imma_ws;
@@ -1030,8 +1035,7 @@ struct Prefiller::Impl {
     const size_t qkv_end = gdn_tail + align256(s * D.conv_dim * 4);
     size_t gdn_amp_off = gdn_tail;
     size_t gdn_amp_sz = 0;
-    if (sm86_opt && I.P.n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
-        D.k_heads > 0 && D.v_heads > 0 && (D.v_heads % D.k_heads) == 0 && !pf_tpep_device_shared(I.cfg.device)) {
+    if (dev_ok && ws_pol.gdn_amp_ws) {
       const size_t nch = (s + 31) / 32;
       gdn_amp_sz = align256(static_cast<size_t>(D.v_heads) * nch * 4096ull * sizeof(__half)) +
                    align256(static_cast<size_t>(D.v_heads) * nch * 4096ull * sizeof(__half)) +
@@ -1244,6 +1248,9 @@ struct Prefiller::Impl {
   bool pf_repro_or_exact() const {
     return I.cfg.sel.mode != Mode::Default || I.cfg.sel.require_batch_invariance;
   }
+  bool device_shared() const {
+    return I.cfg.shared_device || pf_tpep_device_shared(I.cfg.device);
+  }
   bool pf_fast_sm70() const {
     return I.cfg.card.cc_major >= 7 && I.cfg.sel.mode == Mode::Default &&
            !I.cfg.sel.require_batch_invariance && !I.cfg.sel.verify;
@@ -1280,7 +1287,7 @@ struct Prefiller::Impl {
                   bool all_native_ok, bool all_cublas_ok, bool preserve_ag_x = false) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
     if (!preserve_ag_x) pf_tpep_cublas_invalidate_x(I.cfg.device);
-    if ((ldx & 3) == 0 && !pf_tpep_device_shared(I.cfg.device) &&
+    if ((ldx & 3) == 0 && !device_shared() &&
         ((tpep && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70()) &&
         pf_tpep_can_skip_prep_dense_ex(I.cfg.device, eff_hilo(), n, K, max_w_elems,
                                        all_native_ok, all_cublas_ok, cs)) {
@@ -1341,7 +1348,7 @@ struct Prefiller::Impl {
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
     if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 31) != 0) return false;
-    if (pf_tpep_device_shared(I.cfg.device)) return false;
+    if (device_shared()) return false;
     if (!((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70())) return false;
     const bool down_native = w_native_dense_ok(h.down, false) && (!h.has_inject || w_native_dense_ok(h.inject, false));
     const bool up_native = w_native_dense_ok(h.up, true);
@@ -1721,7 +1728,7 @@ struct Prefiller::Impl {
       for (const auto& r : reqs) R.saved.push_back({r.req, I.reqs[r.req].pos, I.reqs[r.req].hist.size(), I.reqs[r.req].last_eos});
     R.t_start = static_cast<double>(platform::now_ns()) * 1e-9;
     if (tier_owner) R.tier_start = tier_owner->stats();
-    const bool shared_dev = pf_tpep_device_shared(I.cfg.device);
+    const bool shared_dev = device_shared();
     R.fast_cublas_on = !shared_dev && (((tpep != nullptr) && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70());
     if (!shared_dev) {
       // Keep device-global cuBLAS prefill routing off outside run_advance() so interleaved decode steps never use it.
@@ -2580,7 +2587,7 @@ struct Prefiller::Impl {
         const bool w_out_cublas = w_cublas_dense_ok(w.out);
         const bool skip_ob2_f32 =
             ob2_fused_xhi && !eff_hilo() && !dbg &&
-            !pf_tpep_device_shared(I.cfg.device) &&
+            !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e,
                                            w_out_native, w_out_cublas, cs);
@@ -2887,7 +2894,7 @@ struct Prefiller::Impl {
         const char* s = std::getenv("VX_PF_T64_MOE");
         return (s && *s) ? std::atoi(s) : 1;
       }();
-      const bool dev_shared = pf_tpep_device_shared(I.cfg.device);
+      const bool dev_shared = device_shared();
       const bool use_tpep_moe_plan = (tpep != nullptr) ||
                                      (!dev_shared && pf_fast_sm70() && env_pf_t64_moe != 0 && D.n_expert <= 512);
       const bool allow_t64_tiles = !pf_repro_or_exact() && !dev_shared &&
@@ -2912,7 +2919,7 @@ struct Prefiller::Impl {
       const int use_hilo = eff_hilo() ? 1 : 0;
       const int moe_n_local = tpep ? n_ep_local : D.n_expert;
       const int moe_ep_lo = tpep ? I.tp_ep_lo : 0;
-      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() &&
+      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() && !dev_shared &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
@@ -2921,6 +2928,8 @@ struct Prefiller::Impl {
       const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
       if (!fitq_cublas_moe) {
+        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
+          fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
         if (!ffn_pa_prepped_full) {
           prep(mixed, D.H, D.H, n_f, PA);
           ffn_pa_prepped_full = true;
@@ -2952,7 +2961,7 @@ struct Prefiller::Impl {
         const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
             hs_fused_xhi && !eff_hilo() && !dbg &&
-            !pf_tpep_device_shared(I.cfg.device) &&
+            !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
                                            w_dsh_native, w_dsh_cublas, cs);
@@ -2979,8 +2988,8 @@ struct Prefiller::Impl {
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs);
         if (!used_fitq_cublas_moe) {
-        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx)
-          fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
+          if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
+            fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
           if (!ffn_pa_prepped_full) {
             prep(mixed, D.H, D.H, n_f, PA);
             ffn_pa_prepped_full = true;
@@ -2996,7 +3005,7 @@ struct Prefiller::Impl {
         }
       }
       if (!used_fitq_cublas_moe) {
-        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx)
+        if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
           fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
         const unsigned gy = static_cast<unsigned>(std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + (tpep ? n_ep_local : D.n_expert)));
         PfGemmArgs a{};
@@ -3075,7 +3084,7 @@ struct Prefiller::Impl {
         const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
             hs_fused_xhi && !eff_hilo() && !dbg &&
-            !pf_tpep_device_shared(I.cfg.device) &&
+            !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
                                            w_dsh_native, w_dsh_cublas, cs);
@@ -3671,6 +3680,16 @@ struct Prefiller::Impl {
     VX_CK(cudaSetDevice(I.cfg.device));
     Run& R = *run_;
     if (R.failed) fail("prefill: failed run must be cancelled/closed");
+    struct ScopedCfgSharedDev {
+      int dev = -1;
+      bool active = false;
+      ScopedCfgSharedDev(int d, bool on) : dev(d), active(on) {
+        if (active) pf_tpep_shared_device_enter(dev);
+      }
+      ~ScopedCfgSharedDev() {
+        if (active) pf_tpep_shared_device_leave(dev);
+      }
+    } cfg_shared_guard(I.cfg.device, I.cfg.shared_device);
     struct RunCublasActiveGuard {
       int dev = -1;
       bool on = false;
@@ -3705,7 +3724,7 @@ struct Prefiller::Impl {
           pf_ampere_q8_imma_bind_ext_ws(dev, nullptr);
         }
       }
-    } ext_ws_guard(I.cfg.device, !pf_tpep_device_shared(I.cfg.device),
+    } ext_ws_guard(I.cfg.device, !device_shared(),
                    fitq_imma_ws_on ? &ext_fitq_ws : nullptr,
                    ext_gdn_ws.base ? &ext_gdn_ws : nullptr,
                    ext_q8_ws.base ? &ext_q8_ws : nullptr);
@@ -3884,7 +3903,7 @@ struct Prefiller::Impl {
     }
     PfTimes T = R.T;
     run_.reset();
-    if (!pf_tpep_device_shared(I.cfg.device)) {
+    if (!device_shared()) {
       pf_tpep_cublas_set_active(I.cfg.device, false);
       pf_tpep_cublas_invalidate_x(I.cfg.device);
       pf_tpep_clear_moe_ntiles(I.cfg.device);
@@ -3943,7 +3962,7 @@ struct Prefiller::Impl {
                  static_cast<unsigned long long>(run_epoch), run_->T.passes, run_->T.link_bytes);
     if (close_failed) (void)run_.release();
     else run_.reset();  // deliberately no saved-position/history rollback after partial state writes
-    if (!pf_tpep_device_shared(I.cfg.device)) {
+    if (!device_shared()) {
       pf_tpep_cublas_set_active(I.cfg.device, false);
       pf_tpep_cublas_invalidate_x(I.cfg.device);
       pf_tpep_clear_moe_ntiles(I.cfg.device);
@@ -5031,7 +5050,13 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   {
     std::lock_guard lock(pf_executor_mutex());
     auto& s = pf_executor_slots().at(e.engine_id);
-    if (s.use) { s.use->require_open(); return *s.use; }
+    if (s.use) {
+      s.use->require_open();
+      if (s.use->fitq_imma_ws_on && (e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device))) {
+        fail("prefill: cached single-GPU FITQ IMMA executor cannot run on a shared device (set cfg.shared_device=true before Engine creation)");
+      }
+      return *s.use;
+    }
     source = s.tier;
   }
   // The deferred workspace is allocated here, at the first prefill: placement may have left less than the ledger
@@ -5151,7 +5176,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.sub = s;
         tc.idx_tc = idx_tc_on;
         return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
-                                           e.cfg.card.cc_major, e.cfg.card.cc_minor);
+                                           e.cfg.card.cc_major, e.cfg.card.cc_minor,
+                                           e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device));
       };
       auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
@@ -5359,7 +5385,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     }
     while (has_live_budget &&
            pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
-                                       e.cfg.card.cc_major, e.cfg.card.cc_minor) > reserve_budget_b) {
+                                       e.cfg.card.cc_major, e.cfg.card.cc_minor,
+                                       e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device)) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }
