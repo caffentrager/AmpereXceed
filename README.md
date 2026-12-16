@@ -68,6 +68,38 @@ Zero tuning flags required (100% out-of-the-box default). Features WDDM non-pagi
 
 ---
 
+## Optimal Setup Guide (Multi-GPU `TP+EP` + `DFlash2` / `DMTP`)
+
+Choosing the right **quantization tier × parallel mode × speculative drafter** makes a `2×–3×` difference in real-world decode speed — especially on **2+ GPU PCIe rigs without NVLink**.
+
+### 1. Golden Rule for 2+ GPUs: Prefer All-VRAM `TP+EP` + `DFlash2`/`DMTP` Over `PP`
+- **Why `TP+EP` beats `PP` so heavily with `DFlash2`/`DMTP`**: `DFlash2` and `DMTP` require all 5 target hidden-state tap layers (`L20/24/28/32/36` on Qwen4-35B; `L5/15/25/35/45` on Flash-Next) on the same rank. Under **Pipeline Parallel (`PP`)** or **Hybrid**, layers are split across cards, so `VX_DFLASH2_MODEL` cannot attach and falls back to the 1-layer Native MTP drafter when available (or target-only decode if no MTP drafter is present). Under **`TP+EP`** (including **Pure-PCIe Auto-TP without NVLink**), every layer runs across all GPUs simultaneously, keeping all 5 taps accessible on the terminal TP rank and unlocking **`B=16` `DFlash2`/`DMTP`** (`+47–80%` faster than `PP` + `@embedded MTP`, and up to `2×+` on code/structured outputs).
+- **How `--stages auto` selects Pure-PCIe `TP+EP`**: Pass **`--stages auto`** with **`VX_DFLASH2_MODEL=<dir>`**. When the rig satisfies the Pure-PCIe `TP+EP` eligibility rules (`K ∈ {2, 4}`, `min_link >= 6.0 GB/s`, `min_spd >= 0.70 × max_spd`, VRAM homogeneity — relaxed under DFlash2 preference — and `100%` per-rank routed-expert residency `expert_vram == expert_total`), `v0.3.0` applies a `0.70×` effective latency preference to single-GPU and `TP+EP` candidates and selects `TP+EP` when it wins the planner's latency and tie-break comparison. *(PLE tables are placed in host RAM, SSD, or VRAM depending on available memory and placement policy.)* Note that `--stages auto` can still fall back to single-GPU if planning or multi-GPU init fails; to require `TP+EP` strictly, pass an explicit device list such as `--stages 0,1 --parallel tp_ep`.
+- **Key sizing trick on 2-card consumer rigs (`2× 12 GB` / `2× 16 GB`)**: Because `TP+EP` requires `100%` All-VRAM expert residency per rank, **stepping down one FITQ tier so all ranks fit in VRAM under `TP-2` + `DFlash2` is usually much faster** than running a larger quant in `PP` or offload. Also, standalone **`DFlash2` (`qwen4-dflash2-b16`) automatically skips loading the unused `@embedded` MTP head (`~0.8 GB` VRAM saved)**, while **`VX_DFLASH2_Q4=2`** enables asymmetric 4-bit (`Q4_1`-style) runtime drafter compression when VRAM is tight.
+
+### 2. Recommended Starting Combinations by GPU Configuration
+
+> Actual residency and KV headroom depend on context length, Windows commit/WDDM limits, and drafter init peak — verify the final mode in `vx serve` startup output: confirm the initialized `engine` line shows `(TP-EP-2)` or `(TP-EP-4)` with no subsequent `falling back to single card` warning, alongside the final `dflash2: LIVE engine loaded` (`B=16` / `dmtp`) log.
+
+| Hardware Setup | Recommended Model (`vx pull`) | Parallel Mode | Recommended Drafter | Key Tip |
+|---|---|---|---|---|
+| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(or `qwen4-2.2bpw` on 8 GB)* | Single-GPU `VR` Offload | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(Code/Struct)*; or Native MTP (`--drafter @embedded`, unset `VX_DFLASH2_MODEL`) *(Prose)* | Auto low-VRAM `DFlash2`: `<= 13.5 GB` keeps `token_embd` in zero-copy pinned RAM (`VX_DFLASH2_HOST_EMB=auto`), `< 10 GiB` auto-enables `VX_DFLASH2_Q4=2` + `64K` head (`~0.69 GB` VRAM OOB); AVX2 FITQ CPU lane runs OOB |
+| **1× 24 GB** (`RTX 3090/3090 Ti/A5000`) | `qwen4-4.2bpw` / `qwen4-3.4bpw` | Single-GPU All-VRAM | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(or `qwen4-dmtp-b16` for `T=0.7`)* | Same-GPU Zero-Copy; `qwen4-3.4bpw` leaves extra headroom for long ctx / `mmproj` |
+| **2× 12 GB PCIe** (`2× RTX 3060 / 3080 Ti`, No NVLink) | **`qwen4-3.4bpw`** *(Linux: `qwen4-4.2bpw` tight)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(saves `~0.8 GB` vs DMTP)* | Recommended `2× 12 GB` starting point for `TP-2` + `DFlash2` (`VX_DFLASH2_Q4=2` recommended when tight on Windows WDDM) |
+| **2× 16–24 GB PCIe** (`2× RTX 3090 / A4000 / A5000`, No NVLink) | **`qwen4-5.1bpw`** *(or `qwen4-4.5bpw`; `qwen4-q8` on 48 GB)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(T=0/C8)* / **`qwen4-dmtp-b16`** *(T=0.7)* | High-precision All-VRAM `TP-2` + `B=16` drafter |
+| **4× 16–24 GB PCIe / 2× 40–48 GB** (`A40 / A6000 / A100-40GB`) | `flash-3.4bpw` / `flash-4.2bpw` *(125.7B)* | **Auto-TP (`TP-4` / `TP-2`)** | `VX_DFLASH2_MODEL`: `flash-dflash2` *(T=0/C8)* / `flash-dmtp-b16` *(T=0.7)* | On `N+1` rigs with a spare card, pass `--stages <tp_ids>` + `VX_DFLASH2_DEVICE=<aux_id>` for dedicated async drafting |
+| **1× 64–80 GB** (`CMP 170HX / A100-80GB`) | `flash-3.4bpw` *(64 GB)* / `flash-4.2bpw` *(80 GB)* | Single-GPU All-HBM | `VX_DFLASH2_MODEL`: `flash-dflash2` / `flash-dmtp-b16` | Or `qwen4-4.2bpw` (`697.1 tok/s`) / `qwen4-5.1bpw` (`653.6 tok/s`) + `qwen4-dflash2-b16` on `1× A100` |
+| **2× 80 GB NVLink** (`2× A100-SXM4-80GB`) | `qwen4-4.2bpw` / `qwen4-5.1bpw` or `flash-4.2bpw` / `flash-5.1bpw` | **NVLink `TP-2`** | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` / `flash-dflash2` *(T=0/C8)* or `qwen4-dmtp-b16` / `flash-dmtp-b16` *(T=0.7/Prose)* | Up to `799.8 tok/s` (Qwen4) / `552.5 tok/s` (Flash-Next) single-user; `1,314 tok/s` `C8` |
+
+### 3. Which Drafter Should I Pick?
+- **`DFlash2 B=16`** (`VX_DFLASH2_MODEL=<dir>` using `qwen4-dflash2-b16` or `flash-dflash2`): **Default recommendation.** Fastest for `T=0.0`, coding, structured output, Grammar JSON, and batched multi-user serving (`C8`); automatically skips loading unused `@embedded` MTP to save `~0.8 GB` VRAM.
+- **`DMTP B=16`** (`VX_DFLASH2_MODEL=<dir>` using `qwen4-dmtp-b16` or `flash-dmtp-b16`): **Best for stochastic sampling (`T=0.7`) & creative prose / free JSON** (`+16–35%` faster than standalone DFlash2 at `T=0.7`). Requires a Native MTP head (`@embedded` or `--drafter mtp.vxd`) to condition `T1` before drafting `T2..T15` in parallel (disables automatically if no Native MTP drafter is available).
+- **Native MTP Only** (unset `VX_DFLASH2_MODEL`; auto-discovered, or set `--drafter @embedded` / `VX_DRAFTER=@embedded` / `--drafter mtp.vxd`): Requires no separate DFlash2 checkpoint (budget VRAM for the MTP weights, KV cache, and runtime buffers); solid fallback for `PP` topologies or tight 8–12 GB single-GPU prose workloads.
+
+See [profiles/ampere/README.md](profiles/ampere/README.md) for detailed per-card VRAM budgets, Pure-PCIe Auto-TP eligibility rules (`--parallel tp_ep`, `VX_TP_HOST_FP16`, `VX_DFLASH2_Q4`), and verified benchmark tables.
+
+---
+
 ## Scope & Hardware Targets
 
 - **Primary GA100 (`sm_80`) Targets**:

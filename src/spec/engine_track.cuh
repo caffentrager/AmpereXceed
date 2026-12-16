@@ -2685,19 +2685,19 @@ using namespace vx::kern;
     if (!bt.empty()) VX_CK(cudaMemcpy(bt.data(), P.block_table + rs.kv_table, bt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
     for (int ql = 0; ql < P.n_qsa; ++ql)
       for (int t0 = 0; t0 < pos; t0 += D.page) {
         const int pg = t0 / D.page;
         const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
         const int nt = std::min(D.page, pos - t0);
-        const int64_t e0 = ((static_cast<int64_t>(ql) * P.n_pages_total + pid) * D.page) * static_cast<int64_t>(row);
-        dev(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(e0) * kb, static_cast<size_t>(nt) * row * kb);
-        dev(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(e0) * vb, static_cast<size_t>(nt) * row * vb);
-        if (P.kv_mode == KvMode::Int8) {
-          dev(P.k_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
-          dev(P.v_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
+        const uint64_t e0 = static_cast<uint64_t>(((static_cast<int64_t>(ql) * P.n_pages_total + pid) * D.page)) * static_cast<uint64_t>(row);
+        const uint64_t n_el = static_cast<uint64_t>(nt) * static_cast<uint64_t>(row);
+        dev(static_cast<const uint8_t*>(P.k) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
+        dev(static_cast<const uint8_t*>(P.v) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
+        if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, n_el)); sb > 0) {
+          const size_t s0 = static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, e0));
+          dev(reinterpret_cast<const uint8_t*>(P.k_scale) + s0, sb);
+          dev(reinterpret_cast<const uint8_t*>(P.v_scale) + s0, sb);
         }
         const int nb = std::min(per_page, pos / D.ix_ratio - pg * per_page);  // complete blocks of this page
         if (nb > 0)

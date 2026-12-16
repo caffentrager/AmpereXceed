@@ -319,6 +319,7 @@ struct ServeKvBudget {
 struct ExtraKvCurve {
   uint64_t kv_per_tok = 0;
   int min_ctx = 4096;
+  int max_ctx_ring = 0;  // > 0 caps effective context to sliding-window ring capacity (e.g. 4096 for DFlash2 SWA)
   int max_slots = 16;
   uint64_t cap_bytes = 4ULL << 30;
   uint64_t fixed_b = 0;      // steady weights + activations/workspace
@@ -331,7 +332,10 @@ struct ExtraKvCurve {
 
   uint64_t bytes_for(int s, int c) const {
     if (!active()) return 0ULL;
-    const uint64_t eff_c = static_cast<uint64_t>(std::max(min_ctx, std::max(512, c)));
+    uint64_t eff_c = static_cast<uint64_t>(std::max(min_ctx, std::max(512, c)));
+    if (max_ctx_ring > 0 && eff_c > static_cast<uint64_t>(max_ctx_ring)) {
+      eff_c = static_cast<uint64_t>(max_ctx_ring);
+    }
     const uint64_t per_sl = eff_c * kv_per_tok;
     const int req_s = fixed_slots > 0 ? fixed_slots : std::max(1, s);
     int eff_s = std::clamp(req_s, 1, std::max(1, max_slots));

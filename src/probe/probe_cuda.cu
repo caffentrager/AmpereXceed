@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "core/cuda_arch_compat.h"
 #include "probe/probe.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -215,32 +216,8 @@ std::string arch_mismatch_message(int cc_major, int cc_minor) {
 
 bool compiled_arch_list_supports(int cc_major, int cc_minor) {
 #if defined(VX_COMPILED_CUDA_ARCHS)
-  const std::string csv(VX_COMPILED_CUDA_ARCHS);
-  if (csv.empty()) return true;
-  const int cc = cc_major * 10 + cc_minor;
-  size_t pos = 0;
-  bool parsed_any = false;
-  while (pos <= csv.size()) {
-    const size_t nxt = csv.find_first_of(",;", pos);
-    const std::string item = csv.substr(pos, nxt == std::string::npos ? std::string::npos : (nxt - pos));
-    pos = nxt == std::string::npos ? (csv.size() + 1) : (nxt + 1);
-    if (item.empty()) continue;
-    size_t dg = 0;
-    while (dg < item.size() && item[dg] >= '0' && item[dg] <= '9') ++dg;
-    if (dg == 0) continue;
-    parsed_any = true;
-    const int num = std::stoi(item.substr(0, dg));
-    const std::string rest = item.substr(dg);
-    if (rest.find("virtual") != std::string::npos) {
-      if (cc >= num) return true;  // PTX virtual target JITs forward to >= num
-    } else if (rest.find("real") != std::string::npos) {
-      if (cc == num) return true;
-    } else {
-      // Bare arch token includes both sm_XX and compute_XX PTX
-      if (cc >= num) return true;
-    }
-  }
-  return !parsed_any;
+  return core::cuda_arch_list_supports(cc_major, cc_minor, /*min_arch=*/0, VX_COMPILED_CUDA_ARCHS,
+                                       /*empty_means_supported=*/true);
 #else
   (void)cc_major;
   (void)cc_minor;

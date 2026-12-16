@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,6 +25,10 @@ namespace vx::spec::dflash2 {
 inline constexpr int kNumTapLayers = 5;
 inline constexpr int kMaxBatchReqs = 16;
 inline constexpr uint64_t kMaxKvCacheBudgetBytes = 4ULL << 30;  // 4 GiB KV budget cap matching dflash2_engine.cuh
+inline constexpr uint64_t kPrefer128kVramBytes = 10ULL << 30;   // < 10 GiB (6/8 GiB GPUs) uses 64K vocab + auto Q4=2
+inline constexpr uint64_t kAutoQ4MaxVramBytes = kPrefer128kVramBytes;
+inline constexpr uint64_t kAutoHostEmbMaxVramBytes = 13'500'000'000ULL;  // <= 13.5 GB (6/8/10/12 GiB) keeps token_embd in mapped RAM
+inline constexpr int kHeadInitChunkRows = 4096;  // streaming chunk size (multiple of 16) for output head dequant+pack
 
 // Shared topology eligibility check for standalone DFlash2 / DMTP attachment
 // (all tap layers must reside on one rank: single-card or single-clique TP+EP).
@@ -42,34 +48,119 @@ struct CheckpointShape {
   int sel_rank = 256;
   int vocab = 248320;
   int block_size = 8;
+  int sliding_window = 2048;
   bool has_block_size = false;
   bool loaded_from_file = false;
 };
 
+// Dynamic model-footprint context for model-aware VRAM tiering (zero hardcoded GPU-size walls).
+// When `total_model_vram_bytes > 0`, drafter memory policies (host_emb, host_cb, q4, 128k vs 64k)
+// derive purely from available VRAM vs actual loaded model footprint + overhead:
+//   - Surplus (avail >= total_model + overhead + draft_full): keeps everything in GPU HBM/VRAM.
+//   - Offloading/Tight (avail < total_full): moves zero-loss tables (emb + codebooks) to mapped RAM.
+//   - Critically squeezed (avail for experts < 25% of routed experts, or non-expert overflows):
+//     enables Q4 drafter + 64K compact head (target verification stays strictly lossless).
+struct ModelFootprintHint {
+  uint64_t total_model_vram_bytes = 0;   // dense + routed_expert on this rank/stage (0 = unknown/standalone)
+  uint64_t dense_bytes = 0;              // fixed dense + head weights on this rank/stage
+  uint64_t routed_expert_bytes = 0;      // routed MoE experts on this rank/stage (0 for dense models)
+  uint64_t non_draft_overhead_bytes = 0; // KV + recurrent state + prefill WS + runtime (0 = default estimate)
+};
+
+// Resolved drafter memory policy propagated from VramBudgetPlan -> reserve / ExtraKvCurve -> DFlash2Engine::init
+// so planner, S3 reservation, and actual CUDA loader never drift. Explicit non-"auto" env vars still override.
+struct DraftPlanOverride {
+  bool active = false;
+  bool host_emb = false;
+  bool host_cb = false;
+  int q4_mode = 0;
+  bool prefer_128k = true;
+};
+
+// Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
+// When `sliding_window > 0`, caps physical KV storage to the smallest power-of-2 >= sliding_window + 512
+// (e.g. 4096 for window=2048, giving 2048 tokens of rollback cushion while saving 63-315 MB/slot at 16K-64K).
+inline int kv_ring_capacity(int max_ctx, int sliding_window = 2048) {
+  const int eff_ctx = std::max(1, max_ctx);
+  if (sliding_window <= 0) return eff_ctx;
+  const int need = sliding_window + 512;
+  int ring = 1;
+  while (ring < need && ring < (1 << 20)) ring <<= 1;
+  return (eff_ctx > ring) ? ring : eff_ctx;
+}
+
 // Exact per-slot fp16 KV cache footprint of a DFlash2 / DMTP draft engine.
 // Shared directly between split_plan.cpp and dflash2_engine.cuh so planner and allocator never drift.
-inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int max_ctx) {
+// Pass `sliding_window > 0` (e.g. `shape.sliding_window`) to apply ring-buffer clamping; 0 = full `max_ctx`.
+inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int max_ctx, int sliding_window = 0) {
   const uint64_t l = static_cast<uint64_t>(std::max(1, layers));
   const uint64_t kv_dim = static_cast<uint64_t>(std::max(1, kv_heads)) *
                           static_cast<uint64_t>(std::max(1, head_dim));
-  const uint64_t ctx = static_cast<uint64_t>(std::max(1, max_ctx));
-  return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * max_ctx * kv_dim * sizeof(fp16)
+  const uint64_t ctx = static_cast<uint64_t>(kv_ring_capacity(max_ctx, sliding_window));
+  return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * ring_cap * kv_dim * sizeof(fp16)
 }
 
-// Shared effective KV slot count under the loader's 4 GiB KV cache cap (and optional runtime free VRAM).
-// Used by both dflash2_engine.cuh:init and estimate_engine_vram_bytes so long-context multi-slot plans match runtime.
-inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+// Shared effective KV slot count under the loader's 4 GiB KV cache cap and optional measured live free VRAM.
+// Pass `std::nullopt` when live free VRAM is not yet measured (planner side -> 4 GiB cap);
+// pass a measured value (including `0`, e.g. exhausted VRAM or simulated cap reached) to enforce live headroom.
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv,
+                              std::optional<uint64_t> free_vram_b) {
   if (requested_slots <= 1) return 1;
   uint64_t budget_b = kMaxKvCacheBudgetBytes;
-  if (free_vram_b > 0) {
-    const uint64_t safe_free = (free_vram_b > (1024ULL << 20))
-                                   ? (free_vram_b - (1024ULL << 20))
-                                   : ((free_vram_b > (768ULL << 20)) ? (free_vram_b / 3) : 0ULL);
-    const uint64_t third_free = (free_vram_b > (1ULL << 30)) ? (free_vram_b / 3) : 0ULL;
+  if (free_vram_b.has_value()) {
+    const uint64_t fv = *free_vram_b;
+    const uint64_t safe_free = (fv > (1024ULL << 20))
+                                   ? (fv - (1024ULL << 20))
+                                   : ((fv > (768ULL << 20)) ? (fv / 3) : 0ULL);
+    const uint64_t third_free = (fv > (1ULL << 30)) ? (fv / 3) : 0ULL;
     budget_b = std::min<uint64_t>(kMaxKvCacheBudgetBytes, std::max<uint64_t>(third_free, safe_free));
   }
   const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
   return std::clamp(requested_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+}
+
+// Planner convenience overload (0 = unmeasured -> 4 GiB cap; positive = measured live free VRAM).
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+  return effective_kv_slots(requested_slots, per_slot_kv,
+                            free_vram_b > 0 ? std::optional<uint64_t>(free_vram_b) : std::nullopt);
+}
+
+// Shared ASCII case-insensitive equality helper for env parsing.
+inline bool iequals_ascii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const unsigned char ca = static_cast<unsigned char>(a[i]);
+    const unsigned char cb = static_cast<unsigned char>(b[i]);
+    const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+    const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+    if (la != lb) return false;
+  }
+  return true;
+}
+
+// Effective draft-device VRAM honoring VX_SIM_STAGE_VRAM_GB / VX_SIM_VRAM_GB identically to gpu::sim_vram_bytes_for_device().
+inline uint64_t effective_draft_vram_bytes(int dev_idx, uint64_t phys_vram_b) {
+  const char* sv = std::getenv("VX_SIM_STAGE_VRAM_GB");
+  if (!sv || !*sv) sv = std::getenv("VX_SIM_VRAM_GB");
+  if (!sv || !*sv) return phys_vram_b;
+  std::vector<double> vals;
+  const char* p = sv;
+  while (*p) {
+    char* end = nullptr;
+    const double v = std::strtod(p, &end);
+    if (end == p) { ++p; continue; }
+    vals.push_back(v);
+    p = end;
+    while (*p == ',' || *p == ';' || *p == '/' || *p == ' ') ++p;
+  }
+  if (vals.empty()) return phys_vram_b;
+  const size_t idx = (dev_idx >= 0 && static_cast<size_t>(dev_idx) < vals.size())
+                         ? static_cast<size_t>(dev_idx)
+                         : vals.size() - 1;
+  if (!std::isfinite(vals[idx]) || vals[idx] <= 0.0) return phys_vram_b;
+  const double scaled = std::min(vals[idx] * 1073741824.0, static_cast<double>(1ULL << 52));
+  const uint64_t sim_b = static_cast<uint64_t>(scaled);
+  return phys_vram_b > 0 ? std::min(phys_vram_b, sim_b) : sim_b;
 }
 
 // Shared Q4 activation gate between host planner and CUDA loader (`dflash2_engine.cuh`):
@@ -78,17 +169,100 @@ inline int resolve_q4_mode(int req_q4_mode, int cc_major) {
   return (cc_major > 0 && cc_major < 7) ? 0 : req_q4_mode;
 }
 
-inline int env_q4_mode(int cc_major = 8) {
+// Dynamic model-aware VRAM pressure predicates (replacing static GB cutoffs whenever model footprint is known).
+inline bool auto_offload_draft_tables(uint64_t draft_vram_bytes, const ModelFootprintHint& hint = {}) {
+  if (draft_vram_bytes == 0) return false;
+  if (hint.total_model_vram_bytes > 0) {
+    const uint64_t overhead = hint.non_draft_overhead_bytes > 0 ? hint.non_draft_overhead_bytes : 2'200'000'000ULL;
+    const uint64_t draft_full_est = 1'600'000'000ULL;
+    const uint64_t full_need = hint.total_model_vram_bytes + overhead + draft_full_est;
+    return draft_vram_bytes < full_need;
+  }
+  return draft_vram_bytes <= kAutoHostEmbMaxVramBytes;
+}
+
+inline bool auto_compact_draft_weights(uint64_t draft_vram_bytes, const ModelFootprintHint& hint = {}) {
+  if (draft_vram_bytes == 0) return false;
+  if (hint.total_model_vram_bytes > 0) {
+    const uint64_t overhead = hint.non_draft_overhead_bytes > 0 ? hint.non_draft_overhead_bytes : 2'200'000'000ULL;
+    const uint64_t draft_after_host_tables = 600'000'000ULL;
+    const uint64_t non_expert = hint.dense_bytes + overhead + draft_after_host_tables;
+    if (draft_vram_bytes <= non_expert) return true;
+    if (hint.routed_expert_bytes == 0) return false;  // dense model fits with headroom
+    const uint64_t exp_avail = draft_vram_bytes - non_expert;
+    return static_cast<double>(exp_avail) < 0.25 * static_cast<double>(hint.routed_expert_bytes);
+  }
+  return draft_vram_bytes < kAutoQ4MaxVramBytes;
+}
+
+inline bool auto_prefer_128k_vocab(uint64_t draft_vram_bytes, const ModelFootprintHint& hint = {}) {
+  return !auto_compact_draft_weights(draft_vram_bytes, hint);
+}
+
+// Runtime Q4 mode (`VX_DFLASH2_Q4`): explicit integer always overrides; when unset or "auto",
+// honors an active DraftPlanOverride if supplied, else auto-selects Q4=2 on Volta+ when VRAM is squeezed.
+inline int env_q4_mode(int cc_major = 8, uint64_t draft_vram_bytes = 0, bool allow_auto_q4 = true,
+                       const ModelFootprintHint& hint = {}, const DraftPlanOverride& plan_ov = {}) {
   int q4_mode = 0;
-  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) q4_mode = std::atoi(q4);
+  const int auto_q4_val = allow_auto_q4
+                              ? (plan_ov.active ? plan_ov.q4_mode
+                                                : (auto_compact_draft_weights(draft_vram_bytes, hint) ? 2 : 0))
+                              : 0;
+  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) {
+    if (iequals_ascii(q4, "auto")) {
+      q4_mode = auto_q4_val;
+    } else {
+      q4_mode = std::atoi(q4);
+    }
+  } else {
+    q4_mode = auto_q4_val;
+  }
   return resolve_q4_mode(q4_mode, cc_major);
+}
+
+// Zero-copy pinned-host input embedding table (`VX_DFLASH2_HOST_EMB`):
+// Each draft round reads only 2-3 rows (~4-6 KB) from token_embd; keeping the 540-675 MB table in mapped
+// pinned RAM frees VRAM whenever the loaded model exceeds available VRAM, while surplus GPUs keep it in HBM.
+inline bool env_host_emb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {},
+                         const DraftPlanOverride& plan_ov = {}) {
+  const bool auto_val = plan_ov.active ? plan_ov.host_emb : auto_offload_draft_tables(draft_vram_bytes, hint);
+  if (const char* he = std::getenv("VX_DFLASH2_HOST_EMB"); he && *he) {
+    if (iequals_ascii(he, "auto")) return auto_val;
+    if (iequals_ascii(he, "0") || iequals_ascii(he, "off") || iequals_ascii(he, "false") || iequals_ascii(he, "no")) {
+      return false;
+    }
+    if (iequals_ascii(he, "1") || iequals_ascii(he, "on") || iequals_ascii(he, "true") || iequals_ascii(he, "yes")) {
+      return true;
+    }
+    return std::atoi(he) != 0;
+  }
+  return auto_val;
+}
+
+// Zero-copy pinned-host candidate selector codebooks (`VX_DFLASH2_HOST_CB`):
+// pred_cb + succ_cb (254 MB) read at most ~131 KB per B=16 round; keeping them in mapped pinned RAM
+// frees 254 MB bit-identically whenever the loaded model exceeds available VRAM, while surplus GPUs keep them in HBM.
+inline bool env_host_cb(uint64_t draft_vram_bytes = 0, const ModelFootprintHint& hint = {},
+                        const DraftPlanOverride& plan_ov = {}) {
+  const bool auto_val = plan_ov.active ? plan_ov.host_cb : auto_offload_draft_tables(draft_vram_bytes, hint);
+  if (const char* hc = std::getenv("VX_DFLASH2_HOST_CB"); hc && *hc) {
+    if (iequals_ascii(hc, "auto")) return auto_val;
+    if (iequals_ascii(hc, "0") || iequals_ascii(hc, "off") || iequals_ascii(hc, "false") || iequals_ascii(hc, "no")) {
+      return false;
+    }
+    if (iequals_ascii(hc, "1") || iequals_ascii(hc, "on") || iequals_ascii(hc, "true") || iequals_ascii(hc, "yes")) {
+      return true;
+    }
+    return std::atoi(hc) != 0;
+  }
+  return auto_val;
 }
 
 struct EngineVramParams {
   int max_req_slots = 1;
   int max_ctx = 4096;
   bool use_q8 = true;       // matches dflash2_cuda.cu:376 (default true; overridden by VX_DFLASH2_Q8)
-  int q4_mode = 0;          // VX_DFLASH2_Q4 (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
+  int q4_mode = 0;          // VX_DFLASH2_Q4 (auto=2 when tight Volta+, 0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
   int emb_ggml_type = 8;    // 23=IQ4_XS (136 B / 256 elems), else Q8_0 (34 B / 32 elems) per dflash2_engine.cuh:5070
   int out_ggml_type = -1;   // target output.weight ggml type (8=Q8_0, 14=Q6_K; <0 falls back to emb_ggml_type)
   int target_vocab = 0;     // target GGUF tokenizer vocab (0 = shape.vocab)
@@ -97,6 +271,8 @@ struct EngineVramParams {
   int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
   bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
   int cc_major = 8;         // execution GPU compute capability major (< 7 disables Q4 matching CUDA loader)
+  bool host_emb = false;    // true when token_embd lives in zero-copy pinned host RAM (0 VRAM bytes)
+  bool host_cb = false;     // true when pred_cb/succ_cb live in zero-copy pinned host RAM (0 VRAM bytes)
 };
 
 // Single source of truth for effective active vocabulary shared by host planner and CUDA loader:
@@ -162,57 +338,70 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   weights_b += static_cast<uint64_t>(L) * per_layer_b;
 
   // Candidate selector: hidden projection (FP16 when cuBLAS loaded) + pred/succ codebooks (2 * kVocab * sel_rank fp16).
+  // When `p.host_cb` is active, pred_cb/succ_cb live in zero-copy pinned host RAM (0 GPU VRAM bytes).
   weights_b += mat_vram_bytes(sel_rank, H, p.use_q8, false, false);
-  weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
+  if (!p.host_cb) {
+    weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
+  }
 
   // Target GGUF input embedding (`d_emb_raw`: IQ4_XS kept native, all other types stored as Q8_0).
-  const int emb_vocab = (p.emb_rows > 0) ? resolve_active_vocab(ckpt_vocab, 0, p.emb_rows, 0) : active_vocab;
-  const uint64_t emb_row_b = (p.emb_ggml_type == 23)
-                                 ? (static_cast<uint64_t>(H / 256) * 136ull)
-                                 : (static_cast<uint64_t>(H / 32) * 34ull);
-  weights_b += static_cast<uint64_t>(emb_vocab) * emb_row_b;
+  // When `p.host_emb` is active, `d_emb_raw` maps pinned host RAM via cudaHostAllocMapped (0 GPU VRAM bytes).
+  if (!p.host_emb) {
+    const int emb_vocab = (p.emb_rows > 0) ? resolve_active_vocab(ckpt_vocab, 0, p.emb_rows, 0) : active_vocab;
+    const uint64_t emb_row_b = (p.emb_ggml_type == 23)
+                                   ? (static_cast<uint64_t>(H / 256) * 136ull)
+                                   : (static_cast<uint64_t>(H / 32) * 34ull);
+    weights_b += static_cast<uint64_t>(emb_vocab) * emb_row_b;
+  }
 
   // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
   const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
   const bool quantizes_head = head_aligned && (q4_head || p.use_q8);
   const uint64_t head_final_b = mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
-  const uint64_t head_fp16_b = static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull;
   const int eff_out_type = (p.out_ggml_type >= 0) ? p.out_ggml_type : p.emb_ggml_type;
-  uint64_t raw_q_b = 0ull;
-  if (eff_out_type == 8) {
-    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 32ull) * 34ull;
-  } else if (eff_out_type == 14) {
-    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 256ull) * 210ull;
-  }
-  const uint64_t pre_head_weights_b = weights_b;
   weights_b += head_final_b;
 
-  // Peak VRAM during output head loading (`dflash2_engine.cuh:5203-5261`):
-  // Phase 1 (GPU dequant): `d_head_tmp` (FP16) + `d_tmp_q` (raw Q8_0 or Q6_K) live concurrently.
-  // Phase 2 (Q4/Q8 pack):  `d_head_tmp` (FP16) + `head_f16` (packed Q4/Q8) live concurrently.
-  const uint64_t dequant_peak_b = pre_head_weights_b + head_fp16_b + raw_q_b;
-  const uint64_t pack_peak_b = pre_head_weights_b + head_fp16_b + (quantizes_head ? head_final_b : 0ull);
-  const uint64_t init_peak_b = std::max(dequant_peak_b, pack_peak_b) + 64'000'000ull;
+  // Peak VRAM during streamed output head loading (`dflash2_engine.cuh:init`, kHeadInitChunkRows = 4096 rows):
+  // Destination `head_f16` (`head_final_b`) is pre-allocated once; only a single 4096-row FP16 staging chunk
+  // (when quantizing) and a 4096-row raw Q8_0/Q6_K chunk (`d_tmp_q`) live concurrently in GPU VRAM.
+  const int chunk_rows = std::min(head_vocab, kHeadInitChunkRows);
+  const uint64_t chunk_fp16_b = quantizes_head
+      ? (static_cast<uint64_t>(chunk_rows) * static_cast<uint64_t>(H) * 2ull)
+      : 0ull;
+  uint64_t chunk_raw_q_b = 0ull;
+  if (eff_out_type == 8) {
+    chunk_raw_q_b = static_cast<uint64_t>(chunk_rows) * (static_cast<uint64_t>(H) / 32ull) * 34ull;
+  } else if (eff_out_type == 14) {
+    chunk_raw_q_b = static_cast<uint64_t>(chunk_rows) * (static_cast<uint64_t>(H) / 256ull) * 210ull;
+  }
+  const uint64_t init_peak_b = weights_b + chunk_fp16_b + chunk_raw_q_b + 64'000'000ull;
 
-  // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
+  // KV cache: exact loader ring-buffer formula capped at 4 GiB via shared effective_kv_slots().
   const int eff_ctx = std::max(4096, p.max_ctx);
-  const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx);
-  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, 0);
+  const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx, shape.sliding_window);
+  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, std::nullopt);
   const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
 
-  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh` with 4-candidate batched lookahead).
+  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh`):
+  // Keep compact low-VRAM workspace when host table offload is active on a single slot, else size for 4-candidate batched lookahead.
+  const bool compact_ws = (p.host_emb || p.host_cb) && (kv_slots <= 1);
   const int max_blk = std::clamp(shape.block_size, 8, 16);
-  const int max_batch_rows = std::max({max_blk, 64, (kv_slots > 1) ? std::min(128, kv_slots * 8) : 64});
-  const int alloc_rows = max_batch_rows + 16;
+  const int max_batch_rows = compact_ws
+      ? max_blk
+      : std::max({max_blk, 64, (kv_slots > 1) ? std::min(128, kv_slots * 8) : 64});
+  const int alloc_rows = compact_ws ? ((max_batch_rows + 7) & ~7) : (max_batch_rows + 16);
   const uint64_t logits_b = static_cast<uint64_t>(alloc_rows) * static_cast<uint64_t>(head_vocab) * 2ull;
-  uint64_t sk_need = 4ull * 665'600ull;
-  const uint64_t sk_rows = static_cast<uint64_t>(std::max(max_blk, 64));
+  uint64_t sk_need = compact_ws ? 1'500'000ull : (4ull * 665'600ull);
+  const uint64_t sk_rows = compact_ws
+      ? static_cast<uint64_t>(std::min(max_blk, 16))
+      : static_cast<uint64_t>(std::max(max_blk, 64));
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(Q + 2 * KV) * 2ull);
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(2 * KV) * 4ull);
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(conv_proj) * 8ull);
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(H) * 8ull);
   const uint64_t splitk_b = std::min<uint64_t>(sk_need, 32ull << 20) * 4ull;
-  const uint64_t act_ws_b = 64'000'000ull + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
+  const uint64_t ctx_ws_b = (p.host_emb || p.host_cb) ? 32'000'000ull : 64'000'000ull;
+  const uint64_t act_ws_b = ctx_ws_b + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
   const uint64_t steady_fixed_b = weights_b + act_ws_b;
   const uint64_t steady_b = steady_fixed_b + kv_b;
 
@@ -549,21 +738,27 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
                                                     int out_ggml_type = -1,
                                                     int cc_major = 8,
                                                     uint64_t emb_rows = 0,
-                                                    uint64_t out_rows = 0) {
+                                                    uint64_t out_rows = 0,
+                                                    uint64_t exec_vram_bytes = 0,
+                                                    const ModelFootprintHint& hint = {},
+                                                    const DraftPlanOverride& plan_ov = {}) {
   EngineVramParams p;
   p.max_req_slots = max_req_slots;
   p.max_ctx = max_ctx;
   p.use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) p.use_q8 = (std::atoi(q8) != 0);
   p.cc_major = cc_major > 0 ? cc_major : 8;
-  p.q4_mode = env_q4_mode(p.cc_major);
+  const uint64_t eff_exec_vram = (exec_vram_bytes > 0) ? exec_vram_bytes : draft_vram_bytes;
+  p.q4_mode = env_q4_mode(p.cc_major, eff_exec_vram, p.use_q8, hint, plan_ov);
+  p.host_emb = env_host_emb(eff_exec_vram, hint, plan_ov);
+  p.host_cb = env_host_cb(eff_exec_vram, hint, plan_ov);
   p.emb_ggml_type = emb_ggml_type;
   p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
   p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
   p.emb_rows = emb_rows;
   p.out_rows = out_rows;
   const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
-  const bool prefer_128k = (draft_vram_bytes == 0 || draft_vram_bytes >= (10ULL << 30));
+  const bool prefer_128k = plan_ov.active ? plan_ov.prefer_128k : auto_prefer_128k_vocab(draft_vram_bytes, hint);
   p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
   return p;
@@ -751,8 +946,8 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
   if (i >= n || text[i] != '{') return false;
 
   CheckpointShape tmp = out;
-  int best_prio[10] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
-  bool best_invalid[10] = {};
+  int best_prio[11] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+  bool best_invalid[11] = {};
   auto record_field = [&](std::string_view key, std::string_view tok, int prio, bool is_str = false) {
     int idx = -1, lo = 1, hi = 1;
     if (key == "num_hidden_layers") { idx = 0; lo = 1; hi = 64; }
@@ -765,6 +960,7 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
     else if (key == "conv_group_size") { idx = 7; lo = 1; hi = 256; }
     else if (key == "selector_rank") { idx = 8; lo = 16; hi = 1024; }
     else if (key == "vocab_size") { idx = 9; lo = 1; hi = 262144; }
+    else if (key == "sliding_window") { idx = 10; lo = 64; hi = 131072; }
     else return;
     if (!is_str && tok == "null") return;
     if (prio >= best_prio[idx]) return;
@@ -786,6 +982,7 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       case 7: tmp.conv_group_size = v; break;
       case 8: tmp.sel_rank = v; break;
       case 9: tmp.vocab = v; break;
+      case 10: tmp.sliding_window = v; break;
       default: break;
     }
   };

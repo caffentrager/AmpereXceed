@@ -1,6 +1,7 @@
 // Engine::Impl (included once, at the end of src/gpu/engine.cu: one translation unit with the kernels).
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
+#include "plan/vram_budget.h"
 #include "vision/vision_cuda.h"
 #include "arch_decode_hooks.cuh"
 
@@ -537,8 +538,16 @@ struct Engine::Impl {
       return match && (nc % 32 == 0);
     };
     const bool rq_allowed = (cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance);
-    const uint32_t dense_rq_fmt = rq_allowed ? dense::parse_requant_fmt(std::getenv("VX_DENSE_RQ")) : 0u;
-    const uint32_t head_rq_fmt = rq_allowed ? dense::parse_requant_fmt(std::getenv("VX_HEAD_RQ")) : 0u;
+    const bool dense_rq_allowed = rq_allowed && !cfg.sel.has_disable("dense_rq");
+    const bool head_rq_allowed = rq_allowed && !cfg.sel.has_disable("head_rq");
+    const char* env_dense_rq = std::getenv("VX_DENSE_RQ");
+    const char* env_head_rq = std::getenv("VX_HEAD_RQ");
+    const char* eff_dense_rq = (env_dense_rq && *env_dense_rq) ? env_dense_rq
+                                                               : (cfg.auto_dense_rq.empty() ? nullptr : cfg.auto_dense_rq.c_str());
+    const char* eff_head_rq = (env_head_rq && *env_head_rq) ? env_head_rq
+                                                            : (cfg.auto_head_rq.empty() ? nullptr : cfg.auto_head_rq.c_str());
+    const uint32_t dense_rq_fmt = dense_rq_allowed ? dense::parse_requant_fmt(eff_dense_rq) : 0u;
+    const uint32_t head_rq_fmt = head_rq_allowed ? dense::parse_requant_fmt(eff_head_rq) : 0u;
     auto requant_dst = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> uint32_t {
       if (t->type != T_Q8_0 || to_q8s(t, sh, w)) return 0u;
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
@@ -1276,15 +1285,23 @@ struct Engine::Impl {
     for (auto& f : cfg.sel.opt_in) {
       if (f == "kv-k32") f = "kv_k32";
       else if (f == "kv-int8") f = "kv_int8";
+      else if (f == "kv-q4" || f == "kv_nvfp4" || f == "kv-nvfp4" || f == "kv_fp4" || f == "kv-fp4") f = "kv_q4";
     }
     if (cfg.sel.mode != Mode::Exact && cfg.kv_mode.has_value() && *cfg.kv_mode == KvMode::K32V16) {
       if (!cfg.sel.has_opt_in("kv_k32"))
         cfg.sel.opt_in.emplace_back("kv_k32");
     }
-    if (P.kv_mode == KvMode::Int8) {
-      const bool has_i8_opt = cfg.sel.has_opt_in("kv_int8") && !cfg.sel.has_disable("kv_int8");
-      if (cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance || !has_i8_opt)
-        fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+    {
+      const Selection kv_sel_chk = effective_selection_for_kv(cfg);
+      if (P.kv_mode == KvMode::Int8) {
+        const bool has_i8_opt = kv_sel_chk.has_opt_in("kv_int8") && !kv_sel_chk.has_disable("kv_int8");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_i8_opt)
+          fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+      } else if (P.kv_mode == KvMode::Q4) {
+        const bool has_q4_opt = kv_sel_chk.has_opt_in("kv_q4") && !kv_sel_chk.has_disable("kv_q4");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_q4_opt)
+          fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
+      }
     }
     resolve_max_context(mb, cfg, cfg.card.vram);
     D.max_pages = (cfg.max_context + D.page - 1) / D.page;
@@ -1327,7 +1344,7 @@ struct Engine::Impl {
     // Bit-class validation over the buckets the registry is asked for (above kGemvRows a window asks for the 8-row chunk's entries)
     if (const std::string v = reg.validate(cfg.card, cfg.sel, std::min(rows_cap, kGemvRows)); !v.empty()) fail("gpu: registry: {}", v);
     {
-      Selection kv_sel = cfg.sel;
+      Selection kv_sel = effective_selection_for_kv(cfg);
       if (kv_sel.mode == Mode::Exact) kv_sel.verify = false;
       if (!reg.find("kv", kv_fmt, 1, cfg.card, kv_sel)) {
         const bool cross_arch_exact = cfg.sel.mode == Mode::Exact && !kern::CardMatch{}.matches_exact(cfg.card);
@@ -1680,9 +1697,7 @@ struct Engine::Impl {
       sc.requests = cfg.max_requests;
       sc.kv_page = D.page;
       sc.indexer = plan::IndexerStore::PooledF32;
-      sc.kv_k_bytes = kv_k_bytes(P.kv_mode);
-      sc.kv_v_bytes = kv_v_bytes(P.kv_mode);
-      sc.kv_group_scale_bytes = kv_group_scale_bytes(P.kv_mode);
+      sc.set_kv(P.kv_mode);
       sc.max_rows = rows_cap;
       sc.n_used = D.n_used;
       sc.n_expert = D.n_expert;
@@ -1866,6 +1881,7 @@ struct Engine::Impl {
     if (P.kv_mode == KvMode::F16) record_lossy("kv_fp16");
     else if (P.kv_mode == KvMode::K32V16) record_lossy("kv_k32");
     else if (P.kv_mode == KvMode::Int8) record_lossy("kv_int8");
+    else if (P.kv_mode == KvMode::Q4) record_lossy("kv_q4");
     if (cfg.sel.mode != Mode::Exact && hc_q8_active) record_lossy("hc-q8");
     if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && has_fitq_dense &&
         kern::fitq_k::dense_dp4a_enabled())
@@ -1932,8 +1948,9 @@ struct Engine::Impl {
     const char* env_pkv = std::getenv("VX_PAGED_KV");
     const bool paged_on = (!env_pkv || !*env_pkv || std::atoi(env_pkv) != 0) && n_qsa > 0;
     const size_t kv_elems_per_page = static_cast<size_t>(n_qsa) * D.page * D.kv_heads * D.hd;
-    size_t page_bytes = kv_elems_per_page * static_cast<size_t>(kv_k_bytes(P.kv_mode) + kv_v_bytes(P.kv_mode));
-    if (P.kv_mode == KvMode::Int8) page_bytes += (kv_elems_per_page / kKvQ8Group) * 2 * sizeof(__half);
+    size_t page_bytes = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                            kv_v_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                            2ULL * kv_scale_span_bytes(P.kv_mode, kv_elems_per_page));
     page_bytes += static_cast<size_t>(n_qsa) * (D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
 
     const int64_t full_static = static_cast<int64_t>(R) * D.max_pages;
@@ -1995,12 +2012,16 @@ struct Engine::Impl {
     const uint64_t kv_begin = pool_bytes;
     P.raw_keys = dalloc<float>(static_cast<size_t>(R) * n_qsa * 4 * D.ix_dim, &pool_bytes);
     const size_t n_kv_elems = static_cast<size_t>(n_qsa) * P.n_pages_total * D.page * D.kv_heads * D.hd;
-    P.k = dalloc<uint8_t>(n_kv_elems * static_cast<size_t>(kv_k_bytes(P.kv_mode)), &pool_bytes);
-    P.v = dalloc<uint8_t>(n_kv_elems * static_cast<size_t>(kv_v_bytes(P.kv_mode)), &pool_bytes);
+    P.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
+    P.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
     if (P.kv_mode == KvMode::Int8) {
       if (D.hd % kKvQ8Group) fail("gpu: the int8 KV store needs a head dim multiple of {} (model: {})", kKvQ8Group, D.hd);
       P.k_scale = dalloc<__half>(n_kv_elems / kKvQ8Group, &pool_bytes);
       P.v_scale = dalloc<__half>(n_kv_elems / kKvQ8Group, &pool_bytes);
+    } else if (P.kv_mode == KvMode::Q4) {
+      if (D.hd != 256) fail("gpu: the q4 KV store requires head dim 256 (model: {})", D.hd);
+      P.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes));
+      P.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes));
     }
     P.pooled = dalloc<float>(static_cast<size_t>(n_qsa) * P.n_pages_total * (D.page / D.ix_ratio) * D.ix_dim, &pool_bytes);
     // K/V, optional scales and indexer keys: count their actual padded allocations.
@@ -2078,8 +2099,8 @@ struct Engine::Impl {
     } dev_guard{prev, cfg.device};
     if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
-    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
     VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.k) + static_cast<size_t>(dst_phys) * kb,
                             static_cast<size_t>(P.n_pages_total) * kb,
                             static_cast<const uint8_t*>(P.k) + static_cast<size_t>(src_phys) * kb,
@@ -2090,8 +2111,8 @@ struct Engine::Impl {
                             static_cast<const uint8_t*>(P.v) + static_cast<size_t>(src_phys) * vb,
                             static_cast<size_t>(P.n_pages_total) * vb,
                             vb, static_cast<size_t>(n_qsa), cudaMemcpyDeviceToDevice, st));
-    if (P.kv_mode == KvMode::Int8) {
-      const size_t sb = (elems / kKvQ8Group) * sizeof(__half);
+    const size_t sb = static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, elems));
+    if (sb > 0) {
       VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale) + static_cast<size_t>(dst_phys) * sb,
                               static_cast<size_t>(P.n_pages_total) * sb,
                               reinterpret_cast<uint8_t*>(P.k_scale) + static_cast<size_t>(src_phys) * sb,
@@ -2545,6 +2566,13 @@ struct Engine::Impl {
       for (const Track* t : active) {
         if (std::string(t->name) != "s4") continue;
         PfConfig pc{};
+        const char* env_hi = std::getenv("VX_PF_HI");
+        const char* env_hilo = std::getenv("VX_PF_HILO");
+        const bool opt_pf_hi = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+                                !cfg.sel.has_disable("pf_hi") &&
+                                (cfg.sel.has_opt_in("pf_hi") || (env_hi && std::atoi(env_hi) != 0)));
+        if (env_hilo && *env_hilo) pc.hilo = (std::atoi(env_hilo) != 0);
+        else if (opt_pf_hi) pc.hilo = false;
         const char* env_bufs = std::getenv("VX_PF_BUFS");
         const bool explicit_bufs = env_bufs && (std::atoi(env_bufs) == 1 || std::atoi(env_bufs) == 2);
         if (explicit_bufs) pc.bufs = std::atoi(env_bufs);
@@ -2554,7 +2582,7 @@ struct Engine::Impl {
           pc.chunk = 8192;
         double stage_layer_max = -1;
         for (const auto& w : L) stage_layer_max = std::max(stage_layer_max, static_cast<double>(w.blob) * D.n_expert);
-        double bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+        double bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
           bool wddm_low_vram = false;
@@ -2566,6 +2594,11 @@ struct Engine::Impl {
               const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
               const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
               free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
+              char pci_bus[32] = {};
+              if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), cfg.device) == cudaSuccess) {
+                const uint64_t nvml_free = plan::nvml_phys_free_bytes_for_pci(pci_bus);
+                if (nvml_free > 0) free_b = std::min<size_t>(free_b, static_cast<size_t>(nvml_free));
+              }
               wddm_low_vram = (total_b <= 9'000'000'000ULL);  // 8 GiB WDDM cards only (excludes 10/12 GB cards)
             }
           }
@@ -2575,11 +2608,13 @@ struct Engine::Impl {
             total_b = cfg.card.vram;
             free_b = std::min(free_b, cfg.card.vram > used_b ? static_cast<size_t>(cfg.card.vram - used_b) : 0);
           }
-          if (!explicit_bufs && pf_host::pf_should_auto_1buf(stage_layer_max, total_b)) {
+          if (!explicit_bufs && (cfg.auto_prefill_bufs == 1 || pf_host::pf_should_auto_1buf(stage_layer_max, total_b))) {
             pc.bufs = 1;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
           }
-          const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + 600e6;
+          const double d2_res_b = static_cast<double>(
+              std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52)));
+          const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + d2_res_b + 600e6;
           double stage_exp_b = 0;
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
           const bool has_explicit_chunk = (std::getenv("VX_PF_CHUNK") && std::atoi(std::getenv("VX_PF_CHUNK")) > 0);
@@ -2591,16 +2626,16 @@ struct Engine::Impl {
             const int wsub = raw_wsub > 0 ? std::clamp(raw_wsub, 256, 4096) : 0;
             if (wsub > 0 && pc.sub > wsub) {
               pc.sub = wsub;
-              bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+              bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
             }
           }
-          if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + 0.35e9 < static_cast<double>(free_b)) {
+          if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + d2_res_b + 0.35e9 < static_cast<double>(free_b)) {
             const bool is_s7_stage = cfg.track_opts.count("s7") != 0;
             const int min_avs_c = (is_s7_stage && cfg.max_context >= 16384) ? 1024 : 256;
             const double avs_guard = (is_s7_stage || cfg.max_requests > 1) ? 0.35e9 : 0.20e9;
             PfConfig pc_avs = pc;
-            double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
-            while (ws_avs + stage_exp_b + 0.40e9 > static_cast<double>(free_b)) {
+            double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
+            while (ws_avs + stage_exp_b + d2_res_b + 0.40e9 > static_cast<double>(free_b)) {
               const int eff = std::min(pc_avs.chunk, cfg.max_context);
               if (eff > min_avs_c) {
                 pc_avs.chunk = std::max(min_avs_c, eff / 2);
@@ -2608,9 +2643,9 @@ struct Engine::Impl {
               } else {
                 break;
               }
-              ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
+              ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
             }
-            if (ws_avs + stage_exp_b + avs_guard <= static_cast<double>(free_b)) {
+            if (ws_avs + stage_exp_b + d2_res_b + avs_guard <= static_cast<double>(free_b)) {
               pc = pc_avs;
               stage_layer_max = 0.0;
               bytes = ws_avs;
@@ -2621,16 +2656,17 @@ struct Engine::Impl {
           if (clamp_2048_on && total_b <= (18ULL << 30) && pc.chunk > 2048 && stage_layer_max > 0 && !has_explicit_chunk &&
               free_b < static_cast<size_t>(bytes + overhead + 2.0e9)) {
             pc.chunk = 2048;
+            pc.sub = std::min(pc.sub, pc.chunk);
             pc.bufs = 1;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
           }
           while (stage_layer_max != 0.0 && (bytes + overhead) > static_cast<double>(free_b)) {
             const int eff = std::min(pc.chunk, cfg.max_context);
-            if (eff > 2048) pc.chunk = std::max(2048, eff / 2);
+            if (eff > 2048) { pc.chunk = std::max(2048, eff / 2); pc.sub = std::min(pc.sub, pc.chunk); }
             else if (pc.bufs > 1) pc.bufs = 1;
-            else if (eff > 512) pc.chunk = std::max(512, eff / 2);
+            else if (eff > 512) { pc.chunk = std::max(512, eff / 2); pc.sub = std::min(pc.sub, pc.chunk); }
             else break;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device);
           }
         }
         if (!std::isfinite(bytes) || bytes < 0 || bytes >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
@@ -2679,6 +2715,11 @@ struct Engine::Impl {
         const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
         const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
         free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), cfg.device) == cudaSuccess) {
+          const uint64_t nvml_free = plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) free_b = std::min<size_t>(free_b, static_cast<size_t>(nvml_free));
+        }
       }
     }
 #endif
@@ -2966,7 +3007,10 @@ struct Engine::Impl {
   static int sel_rows(int R) { return R > kGemvRows ? kGemvRows : R; }
   const Entry* need(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (!e) {
       const Entry* any = reg.find(op, fmt, R, cfg.card, Selection{Mode::Default, {}, true, {}});
       fail("gpu: no registry entry for {} {} R={} on {} in this mode{}", op, format_name(fmt), R,
@@ -2980,7 +3024,10 @@ struct Engine::Impl {
   }
   const Entry* pick(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (e) {
       used[{op, e->impl, fmt}][R0] = e->grade(R);
       if (e->kcheck_compat && e->grade(R) == Precision::Unverified) compat_used.emplace(op, fmt);
@@ -2991,8 +3038,11 @@ struct Engine::Impl {
   // used only when the mode allows it in every R bucket of the graphs - otherwise a row's bits would depend on the
   // bucket (e.g. offering hc_down_norm / hc_up_mix for R 1-2 only would break N=1 vs N>=3 invariance).
   const Entry* pick_all(const char* op, uint32_t fmt, int R) const {
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
     for (int b : buckets)
-      if (!reg.find(op, fmt, sel_rows(b), cfg.card, cfg.sel)) return nullptr;
+      if (!reg.find(op, fmt, sel_rows(b), cfg.card, eff_sel)) return nullptr;
     return pick(op, fmt, R);
   }
   void ck() { VX_CK(cudaGetLastError()); }

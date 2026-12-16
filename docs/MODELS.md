@@ -47,7 +47,7 @@ All 7 tiers retain dense projections (`2.8B`) in `Q8_0` and routers in `BF16`, e
 
 ## 3. Speculative Drafters (`DFlash2` / `DMTP`, `B=16` & `B=8`)
 
-All drafters below run on **both Linux and Windows** (Same-GPU Zero-Copy co-location, dedicated Aux GPU, NVLink `TP+EP`, or Pure-PCIe Auto-TP) with automatic 128K EN+KO / 64K KO compact head selection and optional `Q4_0` runtime compression (`VX_DFLASH2_Q4=2`).
+All drafters below run on **both Linux and Windows** (Same-GPU Zero-Copy co-location, dedicated Aux GPU, NVLink `TP+EP`, or Pure-PCIe Auto-TP) with automatic 128K EN+KO / 64K KO compact head selection, chunked 4096-row head loading, zero-copy pinned-RAM `token_embd` on `<= 13.5 GB` GPUs (`VX_DFLASH2_HOST_EMB=auto`), and automatic `Q4_1` runtime compression on `< 10 GiB` Volta+ GPUs (`VX_DFLASH2_Q4=auto`, override with `0..5`).
 
 | Target Model | Hugging Face Repository (`karwin7664`) | `vx pull` Preset | Type / Block | Size | Notes |
 |---|---|---|---|---:|---|

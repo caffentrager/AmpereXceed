@@ -25,7 +25,7 @@ struct PfConfig {
   int bufs = 2;             // expert stream buffers (2 = double buffering, 3 = triple)
   bool hilo = true;         // activations as fp16 hi + lo (exact-grade candidate); false = hi only (single fp16)
   bool timing = false;      // GPU timestamps per layer phase (dense / attention / experts / ...)
-  int logit_rows = 64;      // rows per head launch when logits are kept
+  int logit_rows = 8;       // rows per head launch when logits are kept (all_logits loops in batches of logit_rows)
   int sel_rows = 256;       // query rows per indexer score tile pass (score buffer = sel_rows x max_blocks floats)
   bool attn_tc = true;      // registry-approved TC attention for this KV format; otherwise SIMT (I8 TC is verify-only)
   bool idx_tc = true;       // indexer selection: certified tensor-core path (v2, same ids as S1), else S1's exact scores (v1)

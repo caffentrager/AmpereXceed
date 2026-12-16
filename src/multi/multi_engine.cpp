@@ -357,9 +357,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   st_cfg.n_expert = mb.hp.n_expert;
   {
     const KvMode km = gpu::resolve_kv_mode(cfg_.base);
-    st_cfg.kv_k_bytes = kv_k_bytes(km);
-    st_cfg.kv_v_bytes = kv_v_bytes(km);
-    st_cfg.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    st_cfg.set_kv(km);
   }
   const plan::StateShape st_shape = plan::state_shape(mb);
   const plan::StateBytes st_all = plan::state_bytes(st_shape, st_cfg);
@@ -481,6 +479,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
     }
   }
+  std::map<int, int> dev_stage_counts;
+  for (const auto& st : cfg_.stages) ++dev_stage_counts[st.device];
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -491,6 +491,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     const bool in_terminal_group = (gi + 1 == groups_.size());
     gpu::Config sc = cfg_.base;
     sc.device = s.device;
+    sc.shared_device = sc.shared_device || (dev_stage_counts[s.device] >= 2);
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
     if (is_tp_rank) {

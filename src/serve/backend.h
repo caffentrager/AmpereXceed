@@ -23,10 +23,12 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/kv_mode.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
 #include "vision/vision_types.h"
@@ -55,6 +57,8 @@ struct BackendInfo {
   bool snapshots = false;          // snapshot / restore of slot state supported
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
+  std::optional<KvMode> kv_mode;   // effective resolved KV precision (after explicit flags / VramBudgetPlan)
+  uint64_t dense_rq_savings_bytes = 0;  // bytes saved by automatic dense/head requantization (for startup notice)
   std::string mode;                // engine mode: default / exact / reproducible
   std::vector<std::string> lossy;  // enabled lossy approximations (default-on and opt-in), for the startup notice
   bool offloading = false;         // S3 expert offloading active (routed experts not 100% static in VRAM)

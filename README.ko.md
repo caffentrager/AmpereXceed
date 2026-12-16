@@ -68,6 +68,52 @@
 
 ---
 
+## GPU 구성별 최적 조합 가이드 (`TP+EP` + `DFlash2` / `DMTP`)
+
+실제 추론 속도는 **양자화 티어 × 병렬 모드 × 투기 드래프터** 조합에 따라 **`2×~3×`**까지 차이가 납니다. 특히 **NVLink가 없는 2장 이상 PCIe 멀티 GPU**에서는 아래 원칙이 핵심입니다.
+
+### 1. 2장 이상 멀티 GPU 핵심 원칙: `PP` 대신 All-VRAM `TP+EP` + `DFlash2`/`DMTP` 우선 고려
+- **왜 `TP+EP` + `DFlash2`가 `PP`보다 압도적으로 빠른가?**
+  - `DFlash2` / `DMTP`는 타깃 모델의 5개 중간 레이어 히든 탭(`Qwen4-35B`: `L20/24/28/32/36`, `Flash-Next`: `L5/15/25/35/45`)을 한 랭크에서 모두 수집해야 합니다.
+  - **파이프라인 병렬(`PP`)** 및 **Hybrid**는 레이어가 카드별로 나뉘어 `VX_DFLASH2_MODEL`을 붙일 수 없으므로 사용 가능한 MTP 드래프터가 있으면 **1-레이어 Native MTP로 폴백**됩니다(MTP 드래프터가 없으면 타깃 단독 디코딩).
+  - 반면 **`TP+EP`**(NVLink 없는 **Pure-PCIe Auto-TP** 포함)는 모든 레이어를 전 카드가 함께 실행하므로 종단 TP 랭크에서 5개 탭을 모두 수집해 **`B=16` `DFlash2`/`DMTP`를 활성화**할 수 있습니다(`PP` + `@embedded MTP` 대비 **`+47~80%`**, 코드·구조화 워크로드 최대 **`2×+`** 향상).
+- **`--stages auto`의 Pure-PCIe `TP+EP` 자동 우선 평가 조건**: **`VX_DFLASH2_MODEL=<드래프터 폴더>`**와 함께 **`--stages auto`**를 지정하면, Pure-PCIe TP 조건(`K ∈ {2, 4}`, `min_link >= 6.0 GB/s`, `min_spd >= 0.70 × max_spd`, VRAM 동질성 — DFlash2 우대 시 완화 — 및 랭크별 라우팅 전문가 `100%` 상주 `expert_vram == expert_total`)을 충족하는 후보에 **`0.70×` 실효 지연 우대**를 적용해 플래너의 비용·동률 비교에서 유리할 때 `TP+EP`를 자동 선택합니다. *(PLE 테이블은 가용 메모리와 배치 정책에 따라 호스트 RAM, SSD 또는 VRAM에 배치됩니다.)* 단, `--stages auto`는 계획 또는 멀티 GPU 초기화 실패 시 단일 GPU로 폴백할 수 있으므로 `TP+EP`를 엄격히 요구하려면 `--stages 0,1 --parallel tp_ep`처럼 장치 목록을 함께 지정하세요.
+- **2× 12 GB / 2× 16 GB 소비자 GPU 핵심 팁**:
+  - `TP+EP`는 각 카드의 전문가 슬라이스가 **`100%` VRAM에 상주**해야 활성화됩니다. 큰 양자화로 `PP`·오프로드에 빠지는 것보다 **FITQ 티어를 한 단계 낮춰 All-VRAM `TP-2` + `DFlash2 B=16`을 켜는 편이 체감 속도가 훨씬 빠릅니다.**
+  - 단독 **`DFlash2` (`qwen4-dflash2-b16`)**는 미사용 `@embedded` MTP 자동 로드를 생략해 **VRAM을 `~0.8 GB` 절약**하며, VRAM이 빠듯할 때 **`VX_DFLASH2_Q4=2`**를 추가하면 드래프터 가중치를 **비대칭 4비트(`Q4_1` 계열)**로 런타임 압축해 KV 캐시 여유를 더 확보할 수 있습니다.
+
+### 2. 내 GPU 구성별 추천 시작 조합표
+
+> 실제 상주율과 KV 여유 공간은 컨텍스트 길이·Windows 커밋/WDDM 한도·드래프터 초기화 피크에 따라 달라지므로, `vx serve` 최종 기동 출력에서 `engine` 표시가 `(TP-EP-2)` 또는 `(TP-EP-4)`인지, 이후 `falling back to single card` 경고가 없는지, 그리고 최종 `dflash2: LIVE engine loaded` (`B=16` / `dmtp`) 로그가 출력됐는지 함께 확인하세요.
+
+| GPU 구성 | 추천 모델 (`vx pull`) | 병렬 모드 | 추천 드래프터 | 실전 운영 팁 |
+|---|---|---|---|---|
+| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(8 GB는 `qwen4-2.2bpw` 선택 가능)* | 단일 GPU `VR` 오프로드 | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(코드/구조화)*; 또는 Native MTP (`VX_DFLASH2_MODEL` 미설정, `--drafter @embedded`) *(산문)* | 저VRAM 자동 최적화(`<= 13.5 GB` `VX_DFLASH2_HOST_EMB=auto` 제로카피 RAM 임베딩, `< 10 GiB` `VX_DFLASH2_Q4=2` + `64K` 헤드 자동 적용 → 8 GB에서 `~0.69 GB` VRAM 무설정 구동); AVX2 FITQ CPU 레인 자동 동작 |
+| **1× 24 GB** (`RTX 3090/3090 Ti/A5000`) | `qwen4-4.2bpw` / `qwen4-3.4bpw` | 단일 GPU All-VRAM | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` *(또는 `T=0.7`용 `qwen4-dmtp-b16`)* | 단일 GPU Zero-Copy; 긴 컨텍스트·`mmproj` 병행 시 `qwen4-3.4bpw` 권장 |
+| **2× 12 GB PCIe** (`2× RTX 3060 / 3080 Ti`, NVLink 없음) | **`qwen4-3.4bpw`** *(Linux: `qwen4-4.2bpw` 타이트)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(DMTP 대비 `~0.8 GB` 절약)* | `2× 12 GB` `TP-2`+`DFlash2` 추천 시작 조합 (Windows WDDM 여유 부족 시 `VX_DFLASH2_Q4=2` 권장) |
+| **2× 16–24 GB PCIe** (`2× RTX 3090 / A4000 / A5000`, NVLink 없음) | **`qwen4-5.1bpw`** *(또는 `qwen4-4.5bpw`; 48 GB는 `qwen4-q8` 가능)* | **Pure-PCIe Auto-TP (`TP-2`)** | `VX_DFLASH2_MODEL`: **`qwen4-dflash2-b16`** *(T=0/C8)* / **`qwen4-dmtp-b16`** *(T=0.7)* | 고정밀 All-VRAM `TP-2` + `B=16` 드래프터 권장 조합 |
+| **4× 16–24 GB PCIe / 2× 40–48 GB** (`A40 / A6000 / A100-40GB`) | `flash-3.4bpw` / `flash-4.2bpw` *(125.7B)* | **Auto-TP (`TP-4` / `TP-2`)** | `VX_DFLASH2_MODEL`: `flash-dflash2` *(T=0/C8)* / `flash-dmtp-b16` *(T=0.7)* | 여분 카드가 있으면(`N+1`) `--stages <TP카드>` + `VX_DFLASH2_DEVICE=<보조GPU>`로 전용 비동기 드래프팅 |
+| **1× 64–80 GB** (`CMP 170HX / A100-80GB`) | `flash-3.4bpw` *(64 GB)* / `flash-4.2bpw` *(80 GB)* | 단일 GPU All-HBM | `VX_DFLASH2_MODEL`: `flash-dflash2` / `flash-dmtp-b16` | 또는 `1× A100`에서 `qwen4-4.2bpw` (`697.1 tok/s`) / `qwen4-5.1bpw` (`653.6 tok/s`) + `qwen4-dflash2-b16` |
+| **2× 80 GB NVLink** (`2× A100-SXM4-80GB`) | `qwen4-4.2bpw` / `qwen4-5.1bpw` 또는 `flash-4.2bpw` / `flash-5.1bpw` | **NVLink `TP-2`** | `VX_DFLASH2_MODEL`: `qwen4-dflash2-b16` / `flash-dflash2` *(T=0/C8)* 또는 `qwen4-dmtp-b16` / `flash-dmtp-b16` *(T=0.7/산문)* | 단일 요청 `799.8` (Qwen4) / `552.5 tok/s` (Flash-Next), `C8` `1,314 tok/s` |
+
+```bash
+# 예시: 2× 12GB PCIe (RTX 3060 / 3080 Ti × 2) 추천 시작 실행 (All-VRAM TP-2 + DFlash2 B=16)
+./build-ampere/vx pull qwen4-3.4bpw --dir ./models/qwen4-3.4bpw
+./build-ampere/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16
+VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
+  ./build-ampere/vx serve ./models/qwen4-3.4bpw/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw-00001-of-00002.gguf \
+  --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+```
+
+### 3. 드래프터 선택 한눈에 보기
+- **`DFlash2 B=16`** (`VX_DFLASH2_MODEL=<폴더>`, `qwen4-dflash2-b16` 또는 `flash-dflash2`): **기본 추천.** `T=0.0`, 코딩, 구조화 출력, Grammar JSON, 다중 요청(`C8`) 최강. 미사용 `@embedded` MTP 생략으로 VRAM `~0.8 GB` 절약.
+- **`DMTP B=16`** (`VX_DFLASH2_MODEL=<폴더>`, `qwen4-dmtp-b16` 또는 `flash-dmtp-b16`): **`T=0.7` 무손실 샘플링·창작 산문·자유 JSON 최강**(`T=0.7`에서 DFlash2 대비 `+16~35%`). Native MTP(`@embedded` 또는 `--drafter mtp.vxd`)의 `T1` 예측을 조건으로 `T2..T15`를 병렬 생성(Native MTP가 없으면 DMTP 비활성화).
+- **Native MTP 단독** (`VX_DFLASH2_MODEL` 미설정; 자동 탐색 또는 `--drafter @embedded` / `VX_DRAFTER=@embedded` / `--drafter mtp.vxd`): 추가 VRAM 부담 최소. `PP` 분할 환경이나 8–12 GB 단일 카드 산문 위주 사용에 적합.
+
+세부 VRAM 계산, Pure-PCIe Auto-TP 판정 조건(`--parallel tp_ep`, `VX_TP_HOST_FP16`, `VX_DFLASH2_Q4`) 및 하드웨어별 실측표는 [profiles/ampere/README.md](profiles/ampere/README.md)를 참고하세요.
+
+---
+
 ## 주요 타깃 하드웨어
 
 - **GA100 (`sm_80`, 주력)**:
