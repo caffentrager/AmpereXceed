@@ -1374,7 +1374,11 @@ struct SpecEngine::Impl {
               return out_v;
             };
             const int d1_dev = da.resolved_dev1(cfg.device);
-            const uint64_t d1_phys = query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL);
+            const uint64_t d1_phys = dflash2::effective_draft_vram_bytes(
+                d1_dev, query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL));
+            const uint64_t exec_phys = on_secondary
+                ? dflash2::effective_draft_vram_bytes(cfg.device, query_dev_vram(cfg.device, cfg.card.vram))
+                : d1_phys;
             int cc_maj = cfg.card.cc_major > 0 ? cfg.card.cc_major : 8;
             int cc_attr = 0;
             if (cudaDeviceGetAttribute(&cc_attr, cudaDevAttrComputeCapabilityMajor, cfg.device) == cudaSuccess && cc_attr > 0) {
@@ -1386,7 +1390,7 @@ struct SpecEngine::Impl {
             const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
             const auto vp = dflash2::make_env_engine_vram_params(
                 *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
-                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows);
+                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys);
             cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
           }
         }
