@@ -541,9 +541,13 @@ struct MoeStage::Impl {
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
     // pre-launched window (pre_quiesce / pre_cancel_window / pre_redo_window). A pre-launched window that holds a P1 lease
     // or opened layer-drain sources is not cancelled there, so those two stay refused with pre_launch.
-    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || cfg.pf_slots || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
+    // M6.1: pf_slots with pf_transient > 0 (default = 1) keeps its prefetch ring completely outside MovingMarket
+    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend & M3 slot_lend!
+    // Only promo slot-exchange mode (pf_transient == 0) remains disallowed alongside ws_lend.
+    const bool pf_promo_clash = cfg.pf_slots && (pf_transient == 0);
+    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || pf_promo_clash || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
       fail("s3: ws_lend needs the default mode without an S5 tier (a lent slot holds only a copy of a RAM expert), "
-           "without pf_slots (prefetch ring exchange may retain a lent address after the S4 workspace is reclaimed), "
+           "without promo-mode pf_slots (VX_PF_SLOTS_TRANSIENT=0 prefetch ring exchange may retain a lent address after reclaim), "
            "and with pre_launch no P1 rank and no layer drain (a pre-launched window with their leases cannot be cancelled)");
     if (cfg.q2_live >= 0 && (!cfg.tier || !cfg.gate_elide || cfg.q2_rank >= 0 || cfg.reproducible || cfg.q2_live < 1 ||
                              cfg.q2_live > cfg.n_used || cfg.n_expert > 512))

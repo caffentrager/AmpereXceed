@@ -123,9 +123,16 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     const uint64_t s = sd + sh;
     return (d > s) ? (d - s) : 0ULL;
   };
+  auto cur_mtp_bytes = [&]() -> uint64_t {
+    uint64_t m = in.mtp_fixed_bytes;
+    if (p.dmtp_diet && in.mtp_diet_savings > 0) {
+      m = (m > in.mtp_diet_savings) ? (m - in.mtp_diet_savings) : 0ULL;
+    }
+    return m;
+  };
   auto cur_non_expert = [&]() -> uint64_t {
     return cur_dense_bytes() + cur_kv_bytes() + cur_gdn_bytes() + in.runtime_fixed_bytes + cur_draft_bytes() +
-           cur_pf_bytes();
+           cur_mtp_bytes() + cur_pf_bytes();
   };
   auto cur_base_avail_exp = [&]() -> uint64_t {
     const uint64_t ne = cur_non_expert();
@@ -193,11 +200,17 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     if (!in.has_tier_ssd && cur_cov() < 0.50) {
       p.s3_staging_compact = true;
     }
-    // Rung 2b (Lossless drafter Q4=2 weight diet under MoE offload, cov < 75%):
-    // Target verification remains strictly lossless while reclaiming ~430-630 MB VRAM for S3
-    // dynamic experts (+12-15% throughput on 12 GB GPUs) and keeping full 128K multilingual vocab.
+    // Rung 2b (Lossless drafter Q4=2 + DMTP Native MTP diet under MoE offload):
+    // Target verification remains strictly lossless while reclaiming ~430-630 MB (DFlash2) or ~850-950 MB (DMTP)
+    // VRAM for S3 dynamic experts and keeping full 128K multilingual vocab.
+    const double pre_diet_cov = cur_cov();
+    const double q4_cov_thr = in.is_dmtp ? 0.95 : 0.75;
+    if (in.is_dmtp && !in.exact_mode && !in.reproducible && pre_diet_cov < 0.95 &&
+        (in.mtp_fixed_bytes > 0 || in.mtp_diet_savings > 0)) {
+      p.dmtp_diet = true;
+    }
     if (in.draft_full_bytes > 0 && !in.dflash2_q4_explicit && in.allow_draft_q4 &&
-        in.cc_major >= 7 && p.dflash2_q4 == 0 && cur_cov() < 0.75) {
+        in.cc_major >= 7 && p.dflash2_q4 == 0 && pre_diet_cov < q4_cov_thr) {
       const bool has_q4_opt = (in.draft_q4_savings > 0 ||
                                (in.draft_head64k_savings == 0 && in.draft_q4_head64k_savings > 0));
       if (has_q4_opt) {
@@ -619,6 +632,18 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.draft_cb_savings = b_he > b_hcb ? (b_he - b_hcb) : 0ULL;
       vbi.draft_q4_savings = b_hcb > b_q4 ? (b_hcb - b_q4) : 0ULL;
       vbi.draft_head64k_savings = b_h64_ref > b_h64_cmp ? (b_h64_ref - b_h64_cmp) : 0ULL;
+      if (vp_full.is_dmtp) {
+        vbi.is_dmtp = true;
+        if (mb.bytes.mtp > 0) {
+          const uint64_t mtp_base =
+              tp_ep_cliff ? (mb.bytes.mtp / std::max<size_t>(1, n_stages)) : mb.bytes.mtp;
+          const uint64_t mtp_head_est = 148'000'000ULL;  // default 64K Q8_0 compact head when !draft_with_main_head
+          vbi.mtp_fixed_bytes = mtp_base + mtp_head_est;
+          // Lossless DMTP Native MTP diet: share target lm_head (0 B) + LRU 3/8 expert residency (96/256 on Qwen4-35B)
+          const uint64_t mtp_exp_save = (!tp_ep_cliff && mb.hp.n_expert >= 128) ? ((mtp_base * 5ULL) / 8ULL) : 0ULL;
+          vbi.mtp_diet_savings = mtp_head_est + mtp_exp_save;
+        }
+      }
       if (vbi.dflash2_q4_explicit) {
         auto vp_eq4 = vp_hcb;
         vp_eq4.q4_mode = spec::dflash2::resolve_q4_mode(vbi.explicit_dflash2_q4, vbi.cc_major);

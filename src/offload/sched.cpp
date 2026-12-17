@@ -195,6 +195,13 @@ void Scheduler::build_tables() {
         int slots = (blob > 0.0 && std::isfinite(room) && room > 0.0)
                         ? static_cast<int>(std::min(room / blob, static_cast<double>(max_pf)))
                         : 0;
+        // M6.1: After initial exploration windows, cap prefetch slots by the target layer's actual expected misses
+        // and require EWMA precision >= pf_min_prec so idle-link prefetch never floods PCIe on low-miss / low-precision layers.
+        if (windows_ >= 4) {
+          const int miss_cap = std::isfinite(ma_tgt) ? static_cast<int>(std::ceil(std::max(0.0, ma_tgt))) : 0;
+          slots = std::min(slots, miss_cap);
+          if (pf_prec_[static_cast<size_t>(tgt)] < cfg_.pf_min_prec) slots = 0;
+        }
         const double t_blob = blob / link_Bpus_;
         const double gain = pf_prec_[static_cast<size_t>(tgt)] * rho_[static_cast<size_t>(tgt)] * t_blob;
         if (gain <= price_link_ * t_blob + (cfg_.pf_no_rent ? 0.0 : rent_us_per_B_ * blob)) slots = 0;

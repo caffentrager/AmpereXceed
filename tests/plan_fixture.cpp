@@ -5659,6 +5659,78 @@ int main(int argc, char** argv) {
       std::puts("PASS 43 sm_80+ pf_hi Mode::Default auto-promotion and Exact/Reproducible/sm_70/--disable isolation verified");
     }
 
+    // PASS 44 (M6): Cross-layer prefetch precision/miss-cap gate (Scheduler::build_tables) & Lightweight DMTP diet (VramBudgetPlan)
+    {
+      // 44.1: Scheduler pf1[l] must throttle to 0 after warmup on 0-miss or low-precision layers, and stay active on high-miss/good-precision layers
+      vx::offload::SchedConfig sc{};
+      sc.n_layers = 4;
+      sc.blob = {1'600'000.0, 1'600'000.0, 1'600'000.0, 1'600'000.0};
+      sc.link_Bpus = 12'000.0;  // 12 GB/s
+      sc.cpu_workers = 8;
+      sc.pf_on = true;
+      sc.pf_no_rent = true;
+      sc.pf_max = 4;
+      sc.pf_min_prec = 0.20;
+      vx::offload::Scheduler sch(sc);
+      std::vector<vx::offload::LayerObs> obs(4);
+      for (int i = 0; i < 4; ++i) {
+        obs[static_cast<size_t>(i)].cells = 8;
+        obs[static_cast<size_t>(i)].layer_ns = 600'000u;
+        obs[static_cast<size_t>(i)].overlap_ns = 200'000u;
+      }
+      // layer 1 = 0 misses; layer 2 = 4 misses + good prec (2/4 = 0.50); layer 3 = 4 misses + bad prec (0/4 -> 0)
+      obs[1].misses = 0; obs[1].pf_issued = 4; obs[1].pf_hits = 0;
+      obs[2].misses = 4; obs[2].pf_issued = 4; obs[2].pf_hits = 2; obs[2].link_pulls = 1; obs[2].pull_ns = 135'000u;
+      obs[3].misses = 4; obs[3].pf_issued = 4; obs[3].pf_hits = 0; obs[3].link_pulls = 1; obs[3].pull_ns = 135'000u;
+      const std::vector<uint32_t> gu_t = {62u, 62u, 62u, 62u};
+      for (int w = 0; w < 12; ++w) sch.window(obs, 25'000.0, 0.0, nullptr, gu_t);
+      const auto& sp = sch.params();
+      check(sp.pf1[0] == 0, "PASS 44.1: pf1[0] must throttle to 0 when target layer 1 has 0 misses");
+      check(sp.pf1[1] >= 1 && sp.pf1[1] <= 4, "PASS 44.1: pf1[1] must remain active when target layer 2 has misses and prec >= pf_min_prec");
+      check(sp.pf1[2] == 0, "PASS 44.1: pf1[2] must throttle to 0 when target layer 3 precision collapses below pf_min_prec");
+
+      // 44.2: VramBudgetPlan lightweight DMTP diet & co-resident MTP VRAM accounting
+      using namespace vx::plan;
+      auto make_dmtp_in = [](uint64_t avail_vram, uint64_t exp_bytes) {
+        VramBudgetInput v{};
+        v.vram_avail_bytes = avail_vram;
+        v.dense_bytes = 3'100'000'000ULL;
+        v.routed_expert_bytes = exp_bytes;
+        v.kv_fp16_bytes = 250'000'000ULL;
+        v.gdn_state_fp32_bytes = 132'000'000ULL;
+        v.runtime_fixed_bytes = 650'000'000ULL;
+        v.pf_2buf_bytes = 1'600'000'000ULL;
+        v.pf_1buf_bytes = 1'180'000'000ULL;
+        v.draft_full_bytes = 1'250'000'000ULL;
+        v.draft_emb_savings = 460'000'000ULL;
+        v.draft_cb_savings = 100'000'000ULL;
+        v.draft_q4_savings = 430'000'000ULL;
+        v.mtp_fixed_bytes = 654'000'000ULL;
+        v.mtp_diet_savings = 430'000'000ULL;
+        v.is_dmtp = true;
+        v.cc_major = 8;
+        v.cc_minor = 6;
+        return v;
+      };
+      // RTX 3060 12 GB (4.2bpw) & RTX 3090 24 GB (5.1bpw ~19.8 GB exp -> cov < 0.90): both activate lossless dmtp_diet + q4=2
+      const auto p_3060 = compute_vram_budget_plan(make_dmtp_in(11'000'000'000ULL, 16'610'000'000ULL));
+      const auto p_3090_51 = compute_vram_budget_plan(make_dmtp_in(23'000'000'000ULL, 19'800'000'000ULL));
+      check(p_3060.dmtp_diet && p_3060.dflash2_q4 == 2 && p_3060.dflash2_prefer_128k,
+            "PASS 44.2: RTX 3060 12GB DMTP must activate lossless dmtp_diet + q4=2 while keeping 128K vocab");
+      check(p_3090_51.dmtp_diet && p_3090_51.dflash2_q4 == 2 && p_3090_51.dflash2_prefer_128k,
+            "PASS 44.2: RTX 3090 24GB 5.1bpw DMTP (cov < 90%) must activate lossless dmtp_diet + q4=2");
+      // Surplus A100 80 GB & Exact/Reproducible must remain strictly untouched (Tier 0)
+      const auto p_a100 = compute_vram_budget_plan(make_dmtp_in(78'000'000'000ULL, 19'800'000'000ULL));
+      auto v_repro = make_dmtp_in(11'000'000'000ULL, 16'610'000'000ULL);
+      v_repro.reproducible = true;
+      const auto p_repro = compute_vram_budget_plan(v_repro);
+      check(!p_a100.dmtp_diet && p_a100.dflash2_q4 == 0 && p_a100.surplus_all_resident,
+            "PASS 44.2: A100 80GB surplus must remain Tier 0 untouched for DMTP");
+      check(!p_repro.dmtp_diet && p_repro.dflash2_q4 == 0,
+            "PASS 44.2: Reproducible mode must never activate dmtp_diet or dflash2_q4");
+      std::puts("PASS 44 cross-layer prefetch precision/miss-cap gate and lightweight DMTP diet verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

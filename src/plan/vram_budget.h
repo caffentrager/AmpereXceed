@@ -50,6 +50,10 @@ struct VramBudgetInput {
   uint64_t draft_q4_savings = 0;          // bytes saved by q4=2 (0 when VX_DFLASH2_Q8=0 or cc<7 or explicit q4=0)
   uint64_t draft_head64k_savings = 0;     // bytes saved by 64K vs 128K vocab head (0 when vocab fixed/unavailable)
   uint64_t draft_q4_head64k_savings = 0;  // legacy combined savings (used only if draft_q4_savings==0 && draft_head64k_savings==0)
+  // Co-resident embedded Native MTP footprint (active alongside DMTP checkpoints)
+  uint64_t mtp_fixed_bytes = 0;           // embedded MTP weights + default compact head bytes
+  uint64_t mtp_diet_savings = 0;          // lossless savings from main-head sharing + LRU partial mtp_resident
+  bool is_dmtp = false;                   // true when co-resident drafter is a DMTP T1-conditioned model
   // Optional S4 prefill workspace breakdown (all 0 if prefill disabled)
   uint64_t pf_2buf_bytes = 0;
   uint64_t pf_1buf_bytes = 0;
@@ -97,6 +101,7 @@ struct VramBudgetPlan {
   bool s3_staging_compact = false;  // cap D.n_stage <= 48 when offloading & !tier
   bool s3_auto_grow = false;        // enable dynamic s3:grow when offloading
   bool ws_lend_async = false;       // async ws_lend refill when offloading
+  bool dmtp_diet = false;           // M6.2: lossless DMTP Native MTP diet (main-head + compact mtp_rows + LRU mtp_resident)
   // Rung 3/4 (near-zero-loss KV INT8 / GDN FP16 / 1-buf S4 / 4-bit Hadamard KV)
   KvMode kv_mode = KvMode::F16;
   bool gdn_fp16 = false;

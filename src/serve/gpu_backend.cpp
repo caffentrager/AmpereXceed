@@ -1352,6 +1352,11 @@ class GpuBackend final : public Backend {
     sc.draft_pph = get(o, "draft-pph", "");
     sc.mtp_joint_norm = get(o, "mtp-norm", "joint") != "stream";
     sc.draft_with_main_head = get(o, "main-head", "0") != "0";
+    const bool dmtp_diet_active = d2_is_dmtp_dir && vram_plan.dmtp_diet && !has_multi_stages &&
+                                  c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance;
+    if (dmtp_diet_active && !o.count("main-head") && !o.count("draft-vocab")) {
+      sc.draft_with_main_head = true;  // M6.2: share target lm_head (0 B vs 147 MB duplicate Q8_0 head, exact 248K T1 vocab)
+    }
     bool drafter_was_auto = false;
     if (c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm")) {
       namespace fs = std::filesystem;
@@ -1530,9 +1535,11 @@ class GpuBackend final : public Backend {
       }
     }
     const int dflt_mtp_rows =
-        (!o.count("mtp-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
-            ? 16
-            : 32;
+        (dmtp_diet_active && !o.count("mtp-rows") && !o.count("rows"))
+            ? std::max(4, std::min(slots, 16))
+            : ((!o.count("mtp-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
+                   ? 16
+                   : 32);
     const int raw_mtp_rows = parse_strict_int(get(o, "mtp-rows", get(o, "rows", std::to_string(dflt_mtp_rows))), "--mtp-rows");
     if (raw_mtp_rows < 1 || raw_mtp_rows > kMaxRows) fail("--mtp-rows {}: expected in [1, {}]", raw_mtp_rows, kMaxRows);
     sc.mtp_max_rows = align_bucket(raw_mtp_rows);
@@ -1556,7 +1563,8 @@ class GpuBackend final : public Backend {
             sc.drafter.empty()
                 ? 0ULL
                 : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
-                       ? (mb.bytes.mtp + 128'000'000ULL)
+                       ? (dmtp_diet_active ? (mb.bytes.mtp * 3ULL / 8ULL + 96'000'000ULL)
+                                           : (mb.bytes.mtp + 128'000'000ULL))
                        : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
         const uint64_t base_rt_b =
             has_multi_stages ? 900'000'000ULL : (c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL);
@@ -1668,6 +1676,14 @@ class GpuBackend final : public Backend {
     sc.mtp_in_fuse = get(o, "mtp-in-fuse", "1") != "0";
     sc.mtp_miss_skip = get(o, "mtp-miss-skip", "0") != "0";
     sc.mtp_resident = parse_strict_int(get(o, "mtp-resident", "-1"), "--mtp-resident");
+    if (dmtp_diet_active && !o.count("mtp-resident") && sc.mtp_resident < 0 && mb.hp.n_expert >= 128) {
+      const int most_diet = sc.mtp_max_rows * mb.hp.n_expert_used;
+      const int diet_res = std::min(mb.hp.n_expert, std::max(most_diet + 32, (mb.hp.n_expert * 3) / 8));
+      if (diet_res < mb.hp.n_expert) sc.mtp_resident = diet_res;
+      std::fprintf(stderr,
+                   "[vx serve] note: lightweight DMTP diet active (main-head=%d, mtp_rows=%d, mtp_resident=%d/%d, dflash2 q4=%d)\n",
+                   sc.draft_with_main_head ? 1 : 0, sc.mtp_max_rows, sc.mtp_resident, mb.hp.n_expert, vram_plan.dflash2_q4);
+    }
     sc.after_late = get(o, "after-late", "1") == "1";
     sc.commit_sync = get(o, "commit-sync", "0") != "0";
     if (const char* cs_e = std::getenv("VX_COMMIT_SYNC"); cs_e && *cs_e) sc.commit_sync = (std::atoi(cs_e) != 0);

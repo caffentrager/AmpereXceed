@@ -2059,12 +2059,16 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (!o.count("defer_after") && single_stage && !s.cfg.uma_zerocopy) s.cfg.defer_after = true;
       if (!o.count("pre_launch") && single_stage && s.cfg.defer_after && !will_drain && s.cfg.p1_rank < 0) s.cfg.pre_launch = 3;
     }
+    const bool pf_promo_on = [] {
+      const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT");
+      return (s_pt && *s_pt) ? (std::atoi(s_pt) == 0) : false;
+    }();
     if (s.cfg.uma_zerocopy && !o.count("ws_lend")) {
       s.cfg.ws_lend = false;
     } else if (s.cfg.ws_lend && !o.count("ws_lend") &&
-        (will_tier || s.cfg.pf_slots || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain)))) {
+        (will_tier || (s.cfg.pf_slots && pf_promo_on) || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain)))) {
       s.cfg.ws_lend = false;
-    } else if (!will_tier && !o.count("ws_lend") && !s.cfg.pf_slots &&
+    } else if (!will_tier && !o.count("ws_lend") && !(s.cfg.pf_slots && pf_promo_on) &&
                !(s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain))) {
       s.cfg.ws_lend = true;
     }
@@ -2092,7 +2096,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (s.cfg.pred == offload::PredMode::Off)
         s.cfg.pred = s.cfg.learned_file.empty() ? offload::PredMode::MeanGate : offload::PredMode::Learned;
       s.cfg.sched.pf_on = s.cfg.sched.pf_max > 0;
-      if (!o.count("ws_lend")) s.cfg.ws_lend = false;
+      if (!o.count("ws_lend") && pf_promo_on) s.cfg.ws_lend = false;
     }
     const kern::Entry* act_e = e.pick("moe_cpu_act", kern::kAnyFormat, 1);
     const bool reg_act_q8 = act_e && act_e->impl == "cpu-act-q8" && offload::host_cpu_has_avx2() &&
@@ -3104,8 +3108,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   }
   if (drain_opt == "0" && s.tier) fail("VX_S3 drain=0 with an S5 tier (its sources need the layer drain)");
   if (drain_opt == "auto") s.cfg.layer_drain = s.tier != nullptr || (!s7_opt_env() && drain_pp);
+  const bool pf_promo_late = [] {
+    const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT");
+    return (s_pt && *s_pt) ? (std::atoi(s_pt) == 0) : false;
+  }();
   if (s.cfg.ws_lend && !o.count("ws_lend") &&
-      (s.cfg.pf_slots || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || s.cfg.layer_drain)))) {
+      ((s.cfg.pf_slots && pf_promo_late) || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || s.cfg.layer_drain)))) {
     s.cfg.ws_lend = false;
   }
   if (!s.cfg.layer_drain) cpu_note += "S3 layer drain records off (single stage, no tier; drain=1 keeps them). ";
