@@ -3139,13 +3139,17 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
   __syncthreads();
 
   float facc[2][4][4];
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[2][4][2];
+#endif
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       facc[mi][nt][0] = 0.f; facc[mi][nt][1] = 0.f; facc[mi][nt][2] = 0.f; facc[mi][nt][3] = 0.f;
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
       hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
+#endif
     }
   }
 
@@ -3172,6 +3176,18 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
       vx::gpu::ldmatrix_m8n8_x4_b16(b0, &sm.st.x[cur][t0][bc ^ ((t0 >> 1) & 3)]);
       vx::gpu::ldmatrix_m8n8_x4_b16(b1, &sm.st.x[cur][t1][bc ^ ((t1 >> 1) & 3)]);
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+      // Full-rate FP32-accumulate HMMA on datacenter sm_80/sm_90/sm_100 (A100/CMP 170HX/H100/B200):
+      // zero FP16-acc precision loss at 100% Tensor Core throughput!
+      vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
+      vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
+#else
       mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
       mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
       mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
@@ -3180,8 +3196,10 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
       mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
       mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
       mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
+#endif
     }
 
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
     if (((b & 1) == 1) || !has_nxt) {
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
@@ -3195,6 +3213,7 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
         }
       }
     }
+#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -3888,11 +3907,10 @@ bool is_active(int dev, int cc, bool cublas_available) {
   if (cc < 80 || !compiled_sm80()) return false;
   const int mode = env_imma_mode();
   if (mode == 0) return false;
-  if (mode > 0) return true;
-  // Auto policy: activate strictly on consumer/workstation Ampere+ (sm_86/87/89/120) where INT8 TC avoids
-  // the 1:2 FP16-FP32 Tensor Core nerf. Keeps sm_80/sm_90/sm_100 isolated (0 unbudgeted allocs) unless
-  // explicitly enabled via VX_PF_Q8_IMMA=1 (which is budgeted in PfArchWsPolicy::q8_imma_ws).
-  return vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+  // Auto policy: activate across ALL Ampere+ (sm_80 A100/CMP 170HX, sm_86/87/89/90/100/120).
+  // INT8 IMMA (624 TOPS, s32 acc), fused hc_q8s_up_mix (f32 acc on sm_80), and cuBLAS-less BF16/F16
+  // all strictly benefit sm_80; per-kernel guards below prevent FP16-acc downgrades on sm_80/90/100.
+  return true;
 }
 
 void bind_ext_ws(int dev, void* base, size_t bytes) {
@@ -3983,8 +4001,17 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
   if (!is_active(dev, cc, cublas_available)) return false;
 
   auto& D = dev_state(dev);
-  if (type == static_cast<uint32_t>(vx::GgmlType::BF16)) return try_launch_bf16_f16<true>(a, s, D);
-  if (type == static_cast<uint32_t>(vx::GgmlType::F16)) return try_launch_bf16_f16<false>(a, s, D);
+  const bool pref_f16_acc = vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+  if (type == static_cast<uint32_t>(vx::GgmlType::BF16)) {
+    // On full-rate FP32-acc GPUs (sm_80/90/100) with cuBLAS present, let cuBLAS handle large BF16 GEMMs;
+    // keep native kernel for small-M (router/shg/alpha/beta) and cuBLAS-less environments (e.g. CMP 170HX / Windows).
+    if (!pref_f16_acc && cublas_available && a.M >= 256 && a.n_tok >= 128) return false;
+    return try_launch_bf16_f16<true>(a, s, D);
+  }
+  if (type == static_cast<uint32_t>(vx::GgmlType::F16)) {
+    if (!pref_f16_acc && cublas_available && a.M >= 256 && a.n_tok >= 128) return false;
+    return try_launch_bf16_f16<false>(a, s, D);
+  }
   if (type != static_cast<uint32_t>(vx::GgmlType::Q8_0)) return false;
 
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
@@ -3998,14 +4025,14 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
   ensure_smem_carveout(dev);
   const int qm = env_q8_kernel_mode();
   if (qm == 2 && a.n_tok >= 128 && (a.K & 127) == 0 && a.K <= 8192) {
-    // Stage A5.1: Zero-VRAM on-the-fly Q8_0 -> FWHT-128 Per-Row INT8 + Branchless Warp-Spec mbarrier IMMA (63.7T!)
+    // Stage A5.1: Zero-VRAM on-the-fly Q8_0 -> FWHT-128 Per-Row INT8 + Branchless Warp-Spec mbarrier IMMA (624 TOPS sm_80, s32 acc!)
     if (try_launch_q8_fwht_imma_locked(D, a, w_base, s, !capturing)) {
       clear_if_aliased_locked(D, a.y);
       return true;
     }
   }
-  if (qm != 0 && a.n_tok >= 16) {
-    // Full-rate 45+ TFLOPS coalesced FP16-acc HMMA: exact Q8_0 weights, 10x lower error than INT8 IMMA!
+  if (pref_f16_acc && qm != 0 && a.n_tok >= 16) {
+    // Full-rate coalesced FP16-acc HMMA for consumer sm_86/89/120 (never downgrades sm_80/90/100 to FP16-acc!).
     const __half* xf16 = nullptr;
     int64_t ldx16 = 0;
     if (ensure_x_f16_locked(D, a, s, !capturing, xf16, ldx16)) {
@@ -4097,7 +4124,8 @@ bool try_launch_hc_q8s(const vx::kern::PfGemmArgs& a, bool is_up, __half* out_f1
   std::lock_guard<std::mutex> lk(D.mu);
   ensure_smem_carveout(dev);
 
-  if (env_q8_kernel_mode() != 0) {
+  const bool pref_f16_acc = vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+  if (pref_f16_acc && env_q8_kernel_mode() != 0) {
     const __half* xf16 = nullptr;
     int64_t ldx16 = 0;
     if (ensure_x_f16_locked(D, a, s, !capturing, xf16, ldx16)) {

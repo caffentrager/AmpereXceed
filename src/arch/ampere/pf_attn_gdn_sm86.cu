@@ -79,6 +79,14 @@ __device__ __forceinline__ void mma_m16n8k16_f16(uint32_t& d0, uint32_t& d1, uin
       : "=r"(d0), "=r"(d1)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
 }
+[[maybe_unused]] __device__ __forceinline__ void mma_m16n8k16_f32(float& d0, float& d1, float& d2, float& d3,
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ void mma_m16n8k32_s8_acc(int32_t& c0, int32_t& c1, int32_t& c2, int32_t& c3,
                                                     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                     uint32_t b0, uint32_t b1) {
@@ -682,6 +690,16 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
       issue_load_kv(cur, sm.v, true);
 
       float sh[4] = {0.f, 0.f, 0.f, 0.f};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+#pragma unroll
+      for (int ks = 0; ks < 16; ++ks) {
+        const int k0 = ks * 16;
+        uint32_t ah0, ah1, ah2, ah3, b0, b1;
+        ldmatrix_x4(ah0, ah1, ah2, ah3, sm.qh + sw256_e(a_row, k0 + a_c8));
+        ldmatrix_x2(b0, b1, sm.k + sw256_e(w * 8 + k_ldm_r, k0 + k_ldm_c8));
+        mma_m16n8k16_f32(sh[0], sh[1], sh[2], sh[3], ah0, ah1, ah2, ah3, b0, b1);
+      }
+#else
 #pragma unroll
       for (int kh = 0; kh < 2; ++kh) {
         uint32_t sh_h0 = 0u, sh_h1 = 0u;
@@ -697,6 +715,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&sh_h1));
         sh[0] += f0.x; sh[1] += f0.y; sh[2] += f1.x; sh[3] += f1.y;
       }
+#endif
 
       const int col_w = w * 8 + 2 * t_m;
       const uint32_t um0 = sm.u_mask0[cur];
@@ -771,8 +790,27 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
       ldmatrix_x4(ph10, ph11, ph12, ph13, sm.ph + sw32_e(a_row, 16 + a_c8));
 #pragma unroll
       for (int np = 0; np < 4; ++np) {
-        uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
         uint32_t b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+        float of0[4] = {0.f, 0.f, 0.f, 0.f}, of1[4] = {0.f, 0.f, 0.f, 0.f};
+        ldmatrix_x4_trans(b0, b1, b2, b3, sm.v + sw256_e(v_r_in, w * 64 + np * 16 + v_c8));
+        mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph00, ph01, ph02, ph03, b0, b1);
+        mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph00, ph01, ph02, ph03, b2, b3);
+
+        ldmatrix_x4_trans(b0, b1, b2, b3, sm.v + sw256_e(16 + v_r_in, w * 64 + np * 16 + v_c8));
+        mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph10, ph11, ph12, ph13, b0, b1);
+        mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph10, ph11, ph12, ph13, b2, b3);
+
+        O[2 * np + 0][0] = fmaf(O[2 * np + 0][0], a0, of0[0] * b0_sc);
+        O[2 * np + 0][1] = fmaf(O[2 * np + 0][1], a0, of0[1] * b0_sc);
+        O[2 * np + 0][2] = fmaf(O[2 * np + 0][2], a1, of0[2] * b1_sc);
+        O[2 * np + 0][3] = fmaf(O[2 * np + 0][3], a1, of0[3] * b1_sc);
+        O[2 * np + 1][0] = fmaf(O[2 * np + 1][0], a0, of1[0] * b0_sc);
+        O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], a0, of1[1] * b0_sc);
+        O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], a1, of1[2] * b1_sc);
+        O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], a1, of1[3] * b1_sc);
+#else
+        uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
         ldmatrix_x4_trans(b0, b1, b2, b3, sm.v + sw256_e(v_r_in, w * 64 + np * 16 + v_c8));
         mma_m16n8k16_f16(oh00, oh01, ph00, ph01, ph02, ph03, b0, b1, oh00, oh01);
         mma_m16n8k16_f16(oh10, oh11, ph00, ph01, ph02, ph03, b2, b3, oh10, oh11);
@@ -793,6 +831,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
         O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], a0, f10.y * b0_sc);
         O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], a1, f11.x * b1_sc);
         O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], a1, f11.y * b1_sc);
+#endif
       }
     }
 
@@ -1096,8 +1135,27 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_int8_sm86_kernel(QsaS
 
 #pragma unroll
     for (int np = 0; np < 16; ++np) {
-      uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
       uint32_t b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+      float of0[4] = {0.f, 0.f, 0.f, 0.f}, of1[4] = {0.f, 0.f, 0.f, 0.f};
+      ldmatrix_x4_trans(b0, b1, b2, b3, sm.u.v_h + sw256_e(v_r_in, np * 16 + v_c8));
+      mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph[0][0], ph[0][1], ph[0][2], ph[0][3], b0, b1);
+      mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph[0][0], ph[0][1], ph[0][2], ph[0][3], b2, b3);
+
+      ldmatrix_x4_trans(b0, b1, b2, b3, sm.u.v_h + sw256_e(16 + v_r_in, np * 16 + v_c8));
+      mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph[1][0], ph[1][1], ph[1][2], ph[1][3], b0, b1);
+      mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph[1][0], ph[1][1], ph[1][2], ph[1][3], b2, b3);
+
+      O[2 * np + 0][0] = fmaf(O[2 * np + 0][0], alpha0, of0[0] * beta0);
+      O[2 * np + 0][1] = fmaf(O[2 * np + 0][1], alpha0, of0[1] * beta0);
+      O[2 * np + 0][2] = fmaf(O[2 * np + 0][2], alpha1, of0[2] * beta1);
+      O[2 * np + 0][3] = fmaf(O[2 * np + 0][3], alpha1, of0[3] * beta1);
+      O[2 * np + 1][0] = fmaf(O[2 * np + 1][0], alpha0, of1[0] * beta0);
+      O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], alpha0, of1[1] * beta0);
+      O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], alpha1, of1[2] * beta1);
+      O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], alpha1, of1[3] * beta1);
+#else
+      uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
       ldmatrix_x4_trans(b0, b1, b2, b3, sm.u.v_h + sw256_e(v_r_in, np * 16 + v_c8));
       mma_m16n8k16_f16(oh00, oh01, ph[0][0], ph[0][1], ph[0][2], ph[0][3], b0, b1, oh00, oh01);
       mma_m16n8k16_f16(oh10, oh11, ph[0][0], ph[0][1], ph[0][2], ph[0][3], b2, b3, oh10, oh11);
@@ -1118,6 +1176,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_int8_sm86_kernel(QsaS
       O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], alpha0, f10.y * beta0);
       O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], alpha1, f11.x * beta1);
       O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], alpha1, f11.y * beta1);
+#endif
     }
     __syncthreads();
   }
@@ -1495,8 +1554,27 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_int8_sm86_kernel(Q
       ldmatrix_x4(ph10, ph11, ph12, ph13, sm.ph + sw32_e(a_row_p, 16 + a_c8_p));
 #pragma unroll
       for (int np = 0; np < 4; ++np) {
-        uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
         uint32_t b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+        float of0[4] = {0.f, 0.f, 0.f, 0.f}, of1[4] = {0.f, 0.f, 0.f, 0.f};
+        ldmatrix_x4_trans(b0, b1, b2, b3, sm.v_h + sw256_e(v_r_in, w * 64 + np * 16 + v_c8));
+        mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph00, ph01, ph02, ph03, b0, b1);
+        mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph00, ph01, ph02, ph03, b2, b3);
+
+        ldmatrix_x4_trans(b0, b1, b2, b3, sm.v_h + sw256_e(16 + v_r_in, w * 64 + np * 16 + v_c8));
+        mma_m16n8k16_f32(of0[0], of0[1], of0[2], of0[3], ph10, ph11, ph12, ph13, b0, b1);
+        mma_m16n8k16_f32(of1[0], of1[1], of1[2], of1[3], ph10, ph11, ph12, ph13, b2, b3);
+
+        O[2 * np + 0][0] = fmaf(O[2 * np + 0][0], a0, of0[0] * b0_sc);
+        O[2 * np + 0][1] = fmaf(O[2 * np + 0][1], a0, of0[1] * b0_sc);
+        O[2 * np + 0][2] = fmaf(O[2 * np + 0][2], a1, of0[2] * b1_sc);
+        O[2 * np + 0][3] = fmaf(O[2 * np + 0][3], a1, of0[3] * b1_sc);
+        O[2 * np + 1][0] = fmaf(O[2 * np + 1][0], a0, of1[0] * b0_sc);
+        O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], a0, of1[1] * b0_sc);
+        O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], a1, of1[2] * b1_sc);
+        O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], a1, of1[3] * b1_sc);
+#else
+        uint32_t oh00 = 0u, oh01 = 0u, oh10 = 0u, oh11 = 0u;
         ldmatrix_x4_trans(b0, b1, b2, b3, sm.v_h + sw256_e(v_r_in, w * 64 + np * 16 + v_c8));
         mma_m16n8k16_f16(oh00, oh01, ph00, ph01, ph02, ph03, b0, b1, oh00, oh01);
         mma_m16n8k16_f16(oh10, oh11, ph00, ph01, ph02, ph03, b2, b3, oh10, oh11);
@@ -1517,6 +1595,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_int8_sm86_kernel(Q
         O[2 * np + 1][1] = fmaf(O[2 * np + 1][1], a0, f10.y * b0_sc);
         O[2 * np + 1][2] = fmaf(O[2 * np + 1][2], a1, f11.x * b1_sc);
         O[2 * np + 1][3] = fmaf(O[2 * np + 1][3], a1, f11.y * b1_sc);
+#endif
       }
     }
 
@@ -1610,10 +1689,11 @@ int qsa_sm86_mode(int dev, int cc_major) {
   }();
   if (env_mode >= 0) return env_mode;
   const int cc = dev_exact_cc(dev);
-  if (cc < 80) return 0;
-  // Auto: activate ONLY on GeForce/Workstation Ampere+ (sm_86/87/89/120) where HMMA.F16 is 2x HMMA.F32.
-  // Keeps sm_80 (A100 / Unlocked CMP 170HX) 100% untouched on existing FP32-acc Ampere QSA path!
-  return vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32 ? 1 : 0;
+  // Auto: activate across ALL Ampere+ (sm_80 A100/CMP 170HX & sm_86+):
+  //   - INT8 KV Dense FA2 (624 TOPS IMMA) and Br=2 Sorted-Union Sparse QSA (~1.85x less HBM, f32 acc on sm_80)
+  //     strictly benefit sm_80/sm_90/sm_100 too.
+  //   - Dense Causal F16/Q4 FA2 stays on FP32-acc arch_pf_ops_hook on sm_80/sm_90/sm_100 (guarded below).
+  return (cc >= 80) ? 1 : 0;
 }
 
 void ensure_smem_attrs(int dev, int optin_smem) {
@@ -1650,13 +1730,18 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
 
   ensure_smem_attrs(dev, optin_smem);
 
+  const bool pref_f16_acc = vx::gpu::arch_traits_for(dev_exact_cc(dev) * 10).prefer_imma_over_hmma_f32;
   if (is_dense_causal) {
     if (n_rows < 16) return false;
     const dim3 g_fa2(static_cast<unsigned>((n_rows + 63) / 64), static_cast<unsigned>(qp.q_heads));
     if (qp.kv_mode == vx::KvMode::Int8) {
+      // 624 TOPS INT8 IMMA Q*K^T (with full-rate FP32-acc P*V on sm_80/90/100): wins on ALL sm_80+!
       pf_qsa_fa2_dense_int8_sm86_kernel<<<g_fa2, 128, 0, s>>>(qp, n_rows);
       return true;
     }
+    // Dense F16/Q4 FA2 uses FP16-acc HMMA for GeForce/Workstation sm_86/89/120 only;
+    // keep sm_80/sm_90/sm_100 on arch_pf_ops_hook's full-rate FP32-acc Dense FA2.
+    if (!pref_f16_acc) return false;
     if (optin_smem >= static_cast<int>(sizeof(PfFa2Sm86Smem))) {
       if (qp.kv_mode == vx::KvMode::F16) {
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::F16><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);

@@ -740,9 +740,9 @@ struct Prefiller::Impl {
     }
     if (!missing.empty()) fail("prefill: no registry entry allowed in this mode for{} (Unverified entries run only with --verify)", missing);
     if (!use_hilo && I.cfg.sel.mode != Mode::Exact) {
-      const bool auto_sm86 = pf_host::pf_hi_auto_default(I.cfg.card.cc_major, I.cfg.card.cc_minor, I.cfg.sel) &&
+      const bool auto_sm80 = pf_host::pf_hi_auto_default(I.cfg.card.cc_major, I.cfg.card.cc_minor, I.cfg.sel) &&
                              !I.cfg.sel.has_opt_in("pf_hi");
-      I.record_lossy(auto_sm86 ? "pf-hi (default sm_86+)" : "pf-hi (opt-in)");
+      I.record_lossy(auto_sm80 ? "pf-hi (default sm_80+)" : "pf-hi (opt-in)");
     }
     if (I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
         I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr) {

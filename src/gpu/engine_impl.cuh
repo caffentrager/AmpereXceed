@@ -3367,7 +3367,8 @@ struct Engine::Impl {
     a.ldy = ldy;
     a.epi = epi;
     a.flags = pb.flags;
-    a.hilo = cfg.sel.has_opt_in("pf_hi") ? 0 : 1;
+    const bool auto_pf_hi = pf_host::pf_hi_auto_default(cfg.card.cc_major, cfg.card.cc_minor, cfg.sel);
+    a.hilo = (cfg.sel.has_opt_in("pf_hi") || auto_pf_hi) ? 0 : 1;
     bool f32_tc_ok = false;
     if (w.type == T_F32) {
       const char* s_tc = std::getenv("VX_PF_F32_TC");

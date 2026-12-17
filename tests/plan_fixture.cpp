@@ -5465,8 +5465,8 @@ int main(int argc, char** argv) {
         const auto pol_nonamp = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "86", false);
         check(!pol_sm70.sm80_compiled && !pol_sm70.fitq_imma_ws && !pol_sm70.gdn_amp_ws && !pol_sm70.q8_imma_ws,
               "PASS 42.1b: sm_70 must keep all Ampere workspace flags off");
-        check(pol_sm80.sm80_compiled && !pol_sm80.sm86_opt && pol_sm80.fitq_imma_ws && pol_sm80.gdn_amp_ws && !pol_sm80.q8_imma_ws,
-              "PASS 42.1b: sm_80 default must budget FITQ+GDN external scratch, keep sm86_opt=false, and leave Q8 IMMA off");
+        check(pol_sm80.sm80_compiled && !pol_sm80.sm86_opt && pol_sm80.fitq_imma_ws && pol_sm80.gdn_amp_ws && pol_sm80.q8_imma_ws,
+              "PASS 42.1b: sm_80 default must budget FITQ+GDN+Q8 IMMA external scratch while keeping sm86_opt=false (FP32-acc/164KB traits)");
         check(pol_sm86.sm80_compiled && pol_sm86.sm86_opt && pol_sm86.fitq_imma_ws && pol_sm86.gdn_amp_ws && pol_sm86.q8_imma_ws,
               "PASS 42.1b: sm_86 default must enable FITQ+GDN+Q8 budgeted external workspaces");
         check(pol_mix86.sm80_compiled && pol_mix86.fitq_imma_ws && pol_mix86.gdn_amp_ws && pol_mix86.q8_imma_ws,
@@ -5509,14 +5509,12 @@ int main(int argc, char** argv) {
               "PASS 42.1d: workspace sizing must match for MTP and non-MTP models (0-byte discrepancy)");
 
         if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
-          check(ws_sm80_hi == ws_sm90_hi && ws_sm86_hi == ws_sm89_hi,
-                "PASS 42.1c: sm_80/sm_90 and sm_86/sm_89 must share their respective workspace profiles");
-          check(ws_sm86_hi > ws_sm80_hi + 35'000'000.0 && ws_sm86_hi < ws_sm80_hi + 42'000'000.0,
-                "PASS 42.1c: sm_86 vs sm_80 delta must equal budgeted Q8 IMMA workspace (~37.8 MB at S=4096)");
-          check(ws_sm70_hi - ws_sm86_hi > 150'000'000.0 && ws_sm70_hi - ws_sm80_hi > 190'000'000.0,
+          check(ws_sm80_hi == ws_sm90_hi && ws_sm80_hi == ws_sm86_hi && ws_sm86_hi == ws_sm89_hi,
+                "PASS 42.1c: all sm_80+ GPUs (A100/CMP/RTX 30/40/H100) must share the unified FITQ+GDN+Q8 IMMA workspace profile");
+          check(ws_sm70_hi - ws_sm86_hi > 150'000'000.0 && ws_sm70_hi - ws_sm80_hi > 150'000'000.0,
                 "PASS 42.1c: unified FITQ IMMA scratch on sm_80/sm_86 (!hilo) must save >150 MB net vs legacy PB/PG/yfx");
 
-          // Verify env toggles (VX_PF_FITQ_IMMA=0, VX_PF_Q8_IMMA=1 on sm_80, VX_PF_Q8_IMMA=0 on sm_86, VX_PF_AMPERE_GDN=0)
+          // Verify env toggles (VX_PF_FITQ_IMMA=0, VX_PF_Q8_IMMA=0 on sm_80/sm_86, VX_PF_AMPERE_GDN=0)
           {
             ScopedEnv disable_imma("VX_PF_FITQ_IMMA", "0");
             const double ws_sm86_no_imma = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
@@ -5524,16 +5522,12 @@ int main(int argc, char** argv) {
                   "PASS 42.1e: VX_PF_FITQ_IMMA=0 must revert pf_workspace_bytes to legacy non-IMMA PB/PG/yfx sizing (>240 MB delta)");
           }
           {
-            ScopedEnv force_q8("VX_PF_Q8_IMMA", "1");
-            const double ws_sm80_q8 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0, false, "80,86");
-            check(ws_sm80_q8 == ws_sm86_hi,
-                  "PASS 42.1e: VX_PF_Q8_IMMA=1 on sm_80 must explicitly budget Q8 IMMA workspace matching sm_86");
-          }
-          {
             ScopedEnv disable_q8("VX_PF_Q8_IMMA", "0");
+            const double ws_sm80_no_q8 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 0, false, "80,86");
             const double ws_sm86_no_q8 = vx::gpu::pf_host::pf_workspace_bytes(mb, p_hi, 16896, 1, -1.0, 8, 6, false, "80,86");
-            check(ws_sm86_no_q8 == ws_sm80_hi,
-                  "PASS 42.1e: VX_PF_Q8_IMMA=0 on sm_86 must omit Q8 IMMA workspace matching sm_80 default");
+            check(ws_sm80_no_q8 == ws_sm86_no_q8 &&
+                      ws_sm80_hi > ws_sm80_no_q8 + 35'000'000.0 && ws_sm80_hi < ws_sm80_no_q8 + 42'000'000.0,
+                  "PASS 42.1e: VX_PF_Q8_IMMA=0 must omit the budgeted Q8 IMMA workspace (~37.8 MB at S=4096) identically on sm_80 & sm_86");
           }
           {
             ScopedEnv disable_gdn("VX_PF_AMPERE_GDN", "0");
@@ -5601,7 +5595,7 @@ int main(int argc, char** argv) {
       std::puts("PASS 42 Track A sm_86 prefill invariants (unified FITQ IMMA workspace savings, sm_80/sm_86 arch_traits isolation, Tier 0 invariance) verified");
     }
 
-    // PASS 43 (M4): sm_86+ Mode::Default pf_hi auto-promotion & strict Exact/Reproducible/sm_70/sm_80/--disable isolation
+    // PASS 43 (M4/M4.5): sm_80+ Mode::Default pf_hi auto-promotion & strict Exact/Reproducible/sm_70/--disable isolation
     {
       using namespace vx::kern;
       const Registry& vreg = validation_registry();
@@ -5616,46 +5610,53 @@ int main(int argc, char** argv) {
       Selection sel_bi{}; sel_bi.mode = Mode::Default; sel_bi.require_batch_invariance = true;
       Selection sel_dis{}; sel_dis.mode = Mode::Default; sel_dis.disable = {"pf_hi"};
 
-      // sm_70 & sm_80 stay strictly opt-in (full-rate FP32-acc HMMA)
-      check(!vx::gpu::pf_host::pf_hi_auto_default(7, 0, sel_def) &&
-                !vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_def),
-            "PASS 43.1: pf_hi_auto_default must stay false on sm_70 (V100) and sm_80 (A100/CMP)");
-      check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, v100, sel_def) == nullptr &&
-                vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, a100, sel_def) == nullptr,
-            "PASS 43.1: pf_gemm_hi must remain OptIn on sm_70 and sm_80 without --opt-in pf_hi");
+      // sm_70 stays strictly opt-in (Volta has no INT8 IMMA / Ampere pack prefill)
+      check(!vx::gpu::pf_host::pf_hi_auto_default(7, 0, sel_def),
+            "PASS 43.1: pf_hi_auto_default must stay false on sm_70 (V100)");
+      check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, v100, sel_def) == nullptr,
+            "PASS 43.1: pf_gemm_hi must remain OptIn on sm_70 without --opt-in pf_hi");
 
-      // Ampere arch pack promotes pf_hi on sm_86+ in Mode::Default only
+      // Ampere arch pack promotes pf_hi across ALL sm_80+ (A100/CMP 170HX/RTX 30xx/40xx) in Mode::Default only
       if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
-        check(vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def) &&
+        check(vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_def) &&
+                  vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def) &&
                   vx::gpu::pf_host::pf_hi_auto_default(8, 9, sel_def),
-              "PASS 43.2: Ampere pack must auto-enable pf_hi in Mode::Default on sm_86+ (RTX 30xx/40xx)");
-        check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, rtx3090, sel_def) != nullptr &&
+              "PASS 43.2: Ampere pack must auto-enable pf_hi in Mode::Default across all sm_80+ (A100/CMP/RTX 30xx/40xx)");
+        check(vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, a100, sel_def) != nullptr &&
+                  vreg.find("pf_gemm_hi", 62u /* FITQ_T4 */, 2048, rtx3090, sel_def) != nullptr &&
                   vreg.find("pf_gemm_hi", 8u /* Q8_0 */, 2048, rtx4090, sel_def) != nullptr,
-              "PASS 43.2: pf_gemm_hi must resolve as Lossy::DefaultOn in Mode::Default on sm_86+");
+              "PASS 43.2: pf_gemm_hi must resolve as Lossy::DefaultOn in Mode::Default across all sm_80+");
       }
 
       // Exact, Reproducible, require_batch_invariance, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0 must ALWAYS stay hilo
-      check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_ex) &&
+      check(!vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_ex) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_rep) &&
+                !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_ex) &&
                 !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_rep) &&
                 !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_bi) &&
                 !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_dis),
             "PASS 43.3: Exact/Reproducible/batch-invariant/--disable pf_hi must strictly block pf_hi auto-promotion");
-      check(vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_ex) == nullptr &&
+      check(vreg.find("pf_gemm_hi", 62u, 2048, a100, sel_ex) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, a100, sel_rep) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, a100, sel_dis) == nullptr &&
+                vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_ex) == nullptr &&
                 vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_rep) == nullptr &&
                 vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_bi) == nullptr &&
                 vreg.find("pf_gemm_hi", 62u, 2048, rtx3090, sel_dis) == nullptr,
-            "PASS 43.3: registry must reject pf_gemm_hi under Exact/Reproducible/batch-invariant/--disable pf_hi on sm_86");
+            "PASS 43.3: registry must reject pf_gemm_hi under Exact/Reproducible/batch-invariant/--disable pf_hi on sm_80 & sm_86");
       {
         ScopedEnv g_hilo("VX_PF_HILO", "1");
-        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
-              "PASS 43.4: VX_PF_HILO=1 must override sm_86+ pf_hi auto-promotion");
+        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_def) &&
+                  !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
+              "PASS 43.4: VX_PF_HILO=1 must override sm_80+ pf_hi auto-promotion");
       }
       {
         ScopedEnv g_hi0("VX_PF_HI", "0");
-        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
-              "PASS 43.4: VX_PF_HI=0 must override sm_86+ pf_hi auto-promotion");
+        check(!vx::gpu::pf_host::pf_hi_auto_default(8, 0, sel_def) &&
+                  !vx::gpu::pf_host::pf_hi_auto_default(8, 6, sel_def),
+              "PASS 43.4: VX_PF_HI=0 must override sm_80+ pf_hi auto-promotion");
       }
-      std::puts("PASS 43 sm_86+ pf_hi Mode::Default auto-promotion and Exact/Reproducible/sm_70/sm_80/--disable isolation verified");
+      std::puts("PASS 43 sm_80+ pf_hi Mode::Default auto-promotion and Exact/Reproducible/sm_70/--disable isolation verified");
     }
 
 #if defined(VX_HAVE_CUDA)

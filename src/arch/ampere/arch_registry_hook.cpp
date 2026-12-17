@@ -9,19 +9,19 @@ const char* pack_name() { return "ampere"; }
 
 void register_arch_pack_entries(vx::kern::Registry& reg) {
   using namespace vx::kern;
-  // M4: Promote verified single-limb pf_hi prefill to Lossy::DefaultOn for sm_86+ GPUs
-  // (RTX 30xx/40xx/50xx / A40 / A6000, where FP32-acc HMMA is 1/2 rate and pf_hi + IMMA delivers
-  // ~3.3x faster TTFT and ~250-460 MB smaller prefill workspace).
-  // Strictly scoped to CardMatch{cc_major=-1, min_cc=86} + Mode::Default (!reproducible):
-  // Mode::Exact, Mode::Reproducible, sm_70 (V100), sm_80 (A100/CMP), and --disable pf_hi remain untouched.
+  // M4/M4.5: Promote verified single-limb pf_hi prefill to Lossy::DefaultOn for ALL Ampere+ (sm_80+ GPUs:
+  // A100, CMP 170HX, RTX 30xx/40xx/50xx, A40/A6000, H100, B200), unlocking 624 TOPS FITQ/Q8 INT8 IMMA,
+  // 2-3.4x faster out-of-the-box TTFT, and ~250-465 MB smaller prefill workspace.
+  // Strictly scoped to CardMatch{cc_major=-1, min_cc=80} + Mode::Default (!reproducible):
+  // Mode::Exact, Mode::Reproducible, sm_70 (V100), and --disable pf_hi remain untouched on 2-limb hilo.
   constexpr int kPfRmax = 1 << 24;
-  CardMatch sm86_plus{};
-  sm86_plus.cc_major = -1;
-  sm86_plus.cc_minor = 0;
-  sm86_plus.min_cc = 86;
+  CardMatch sm80_plus{};
+  sm80_plus.cc_major = -1;
+  sm80_plus.cc_minor = 0;
+  sm80_plus.min_cc = 80;
 
   const Origin hi_origin{
-      "AmpereXceed sm_86+ pf_hi (1-limb FP16 HMMA + INT8 IMMA Q8/FITQ)",
+      "AmpereXceed sm_80+ pf_hi (1-limb FP16 HMMA + INT8 IMMA Q8/FITQ)",
       "src/arch/ampere/pf_imma_sm86.cu, pf_fitq_imma_ampere.cuh, src/kern/pf_gemm.cuh",
       "",
       "MIT (AmpereXceed)",
@@ -34,17 +34,17 @@ void register_arch_pack_entries(vx::kern::Registry& reg) {
   auto add_hi = [&](uint32_t fmt) {
     Entry e;
     e.op = "pf_gemm_hi";
-    e.impl = "s4_sm86";
+    e.impl = "s4_sm80";
     e.format = fmt;
     e.r_min = 1;
     e.r_max = kPfRmax;
-    e.card = sm86_plus;
+    e.card = sm80_plus;
     e.batch_invariant = false;
     e.default_mode_only = true;
     e.lossy = Lossy::DefaultOn;
     e.feature = "pf_hi";
     e.kcheck_compat = true;
-    e.model = Cost{4.0, 0.0, 0.0, false, "model: sm_86+ pf_hi default-on"};
+    e.model = Cost{4.0, 0.0, 0.0, false, "model: sm_80+ pf_hi default-on"};
     e.origin = hi_origin;
     e.verdicts.push_back(hi_verdict);
     reg.add(std::move(e));

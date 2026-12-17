@@ -46,9 +46,9 @@ inline constexpr bool pf_arch_pack_is_ampere() {
 #endif
 }
 
-// Automatic pf_hi (single-limb FP16 / sm_86+ IMMA) promotion in Mode::Default on sm_86+ GPUs.
-// Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible, require_batch_invariance,
-// --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70/sm_80 (full-rate FP32-acc HMMA).
+// Automatic pf_hi (single-limb FP16 / INT8 IMMA) promotion in Mode::Default on Ampere+ (sm_80+: A100, CMP 170HX,
+// RTX 30xx/40xx/50xx, H100, B200). Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible,
+// require_batch_invariance, --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70 / pre-Ampere GPUs.
 inline bool pf_hi_auto_default(int cc_major, int cc_minor, const kern::Selection& sel) {
   if constexpr (!pf_arch_pack_is_ampere()) {
     (void)cc_major; (void)cc_minor; (void)sel;
@@ -58,7 +58,7 @@ inline bool pf_hi_auto_default(int cc_major, int cc_minor, const kern::Selection
   if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
   if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
   if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
-  return (cc_major * 10 + cc_minor) >= 86;
+  return (cc_major * 10 + cc_minor) >= 80;
 }
 
 #if defined(VX_COMPILED_CUDA_ARCHS)
@@ -105,7 +105,8 @@ inline PfArchWsPolicy pf_arch_ws_policy(int cc_major, int cc_minor, bool hilo, b
 
   const char* env_q8 = std::getenv("VX_PF_Q8_IMMA");
   const int q8_mode = (!env_q8 || !*env_q8) ? -1 : (std::atoi(env_q8) != 0 ? 1 : 0);
-  out.q8_imma_ws = !hilo && (q8_mode > 0 || (q8_mode < 0 && out.sm86_opt));
+  // Budget Q8/HC INT8 IMMA & FP16 X workspace across ALL sm_80+ GPUs (A100/CMP 170HX 624 TOPS IMMA + sm_86+).
+  out.q8_imma_ws = !hilo && (q8_mode != 0);
   return out;
 }
 
