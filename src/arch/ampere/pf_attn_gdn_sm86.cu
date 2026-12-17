@@ -215,7 +215,13 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
         row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      if constexpr (KM == vx::KvMode::Int8) {
+      constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
+      constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
+      constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
+      constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
+      const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
+      const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
+      if (cur_i8) {
         const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
         const int8_t* src = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
         const __half* sc = is_v ? qp.v_scale : qp.k_scale;
@@ -225,7 +231,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
           const uint4 val = valid ? vx::kern::kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
           *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
         }
-      } else if constexpr (KM == vx::KvMode::Q4) {
+      } else if (cur_q4) {
         const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
         const uint8_t* src = static_cast<const uint8_t*>(is_v ? qp.v : qp.k);
         const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? qp.v_scale : qp.k_scale);
@@ -245,7 +251,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
         }
       }
     }
-    if constexpr (KM == vx::KvMode::F16) cp_async_commit();
+    if ((!is_v && (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8)) || (is_v && KM == vx::KvMode::F16)) cp_async_commit();
   };
 
   float O[32][4];
@@ -272,7 +278,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
 
   for (int c0 = 0; c0 <= max_pos; c0 += BC) {
     issue_kv(c0, false);
-    if constexpr (KM == vx::KvMode::F16) cp_async_wait<0>();
+    if constexpr (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8) cp_async_wait<0>();
     __syncthreads();
 
     // Q * K^T via full-rate HMMA.16816.F16 (2 halves of 128 dims folded into FP32!)
@@ -574,7 +580,13 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
           row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
         }
         row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-        if constexpr (KM == vx::KvMode::Int8) {
+        constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
+        constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
+        constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
+        constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
+        const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
+        const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
+        if (cur_i8) {
           const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
           const int8_t* src = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
           const __half* sc = is_v ? qp.v_scale : qp.k_scale;
@@ -584,7 +596,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
             const uint4 val = valid ? vx::kern::kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
           }
-        } else if constexpr (KM == vx::KvMode::Q4) {
+        } else if (cur_q4) {
           const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
           const uint8_t* src = static_cast<const uint8_t*>(is_v ? qp.v : qp.k);
           const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? qp.v_scale : qp.k_scale);
@@ -604,7 +616,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
           }
         }
       }
-      if constexpr (KM == vx::KvMode::F16) cp_async_commit();
+      if ((!is_v && (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8)) || (is_v && KM == vx::KvMode::F16)) cp_async_commit();
     };
 
     if (w == 0) {
@@ -684,7 +696,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
       const int nh = sm.u_cnt[cur];
       if (nh <= 0) break;
 
-      if constexpr (KM == vx::KvMode::F16) cp_async_wait<0>();
+      if constexpr (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8) cp_async_wait<0>();
       __syncthreads();
 
       issue_load_kv(cur, sm.v, true);
@@ -1711,11 +1723,15 @@ void ensure_smem_attrs(int dev, int optin_smem) {
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Int8>), sizeof(PfFa2Sm86Smem));
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_int8_sm86_kernel), 0);
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Q4>), sizeof(PfFa2Sm86Smem));
+  cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::K16V8>), sizeof(PfFa2Sm86Smem));
+  cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::K8V4>), sizeof(PfFa2Sm86Smem));
 #define X_CFG_U(G_)                                                                                                 \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::F16>), 0);                     \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Int8>), 0);                    \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_int8_sm86_kernel<G_>), 0);                                 \
-  cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Q4>), 0);
+  cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Q4>), 0);                      \
+  cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::K16V8>), 0);                   \
+  cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::K8V4>), 0);
   X_CFG_U(2) X_CFG_U(4) X_CFG_U(6) X_CFG_U(8)
 #undef X_CFG_U
 }
@@ -1725,7 +1741,8 @@ void ensure_smem_attrs(int dev, int optin_smem) {
 bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_causal, int n_rows, bool hilo,
                          const QsaSm86Params& qp, cudaStream_t s) {
   if (hilo || qp.hd != 256 || n_rows <= 0) return false;
-  if (qp.kv_mode != vx::KvMode::F16 && qp.kv_mode != vx::KvMode::Int8 && qp.kv_mode != vx::KvMode::Q4) return false;
+  if (qp.kv_mode != vx::KvMode::F16 && qp.kv_mode != vx::KvMode::Int8 && qp.kv_mode != vx::KvMode::Q4 &&
+      qp.kv_mode != vx::KvMode::K16V8 && qp.kv_mode != vx::KvMode::K8V4) return false;
   if (qp.kv_heads <= 0 || (qp.q_heads % qp.kv_heads) != 0) return false;
   const int mode = qsa_sm86_mode(dev, cc_major);
   if (mode <= 0) return false;
@@ -1741,7 +1758,7 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
       pf_qsa_fa2_dense_int8_sm86_kernel<<<g_fa2, 128, 0, s>>>(qp, n_rows);
       return true;
     }
-    // Dense F16/Int8/Q4 FA2 uses FP16-acc HMMA for GeForce/Workstation sm_86/89/120 only;
+    // Dense F16/Int8/Q4/K16V8/K8V4 FA2 uses FP16-acc HMMA for GeForce/Workstation sm_86/89/120 only;
     // keep sm_80/sm_90/sm_100 on arch_pf_ops_hook's full-rate FP32-acc Dense FA2.
     if (!pref_f16_acc) return false;
     if (optin_smem >= static_cast<int>(sizeof(PfFa2Sm86Smem))) {
@@ -1749,6 +1766,10 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::F16><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
       } else if (qp.kv_mode == vx::KvMode::Int8) {
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Int8><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
+      } else if (qp.kv_mode == vx::KvMode::K16V8) {
+        pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::K16V8><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
+      } else if (qp.kv_mode == vx::KvMode::K8V4) {
+        pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::K8V4><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
       } else {
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Q4><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
       }
@@ -1771,7 +1792,11 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
         pf_qsa_sparse_union_int8_sm86_kernel<G_><<<g_sp, 128, 0, s>>>(qp, n_rows);                                  \
       else                                                                                                          \
         pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Int8><<<g_sp, 128, 0, s>>>(qp, n_rows);                     \
-    } else                                                                                                          \
+    } else if (qp.kv_mode == vx::KvMode::K16V8)                                                                     \
+      pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::K16V8><<<g_sp, 128, 0, s>>>(qp, n_rows);                      \
+    else if (qp.kv_mode == vx::KvMode::K8V4)                                                                        \
+      pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::K8V4><<<g_sp, 128, 0, s>>>(qp, n_rows);                       \
+    else                                                                                                            \
       pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Q4><<<g_sp, 128, 0, s>>>(qp, n_rows);                         \
     return true;
   switch (G) {

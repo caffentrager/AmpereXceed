@@ -366,7 +366,9 @@ ResolvedCliKv resolve_cli_kv_policy(const kern::Selection& sel,
   bool pinned = cli_kv.has_value() || cli_kv_was_set;
   if (!eff_kv.has_value() && sel.mode != kern::Mode::Exact) {
     const bool has_kv_opt = (sel.has_opt_in("kv_q4") && !sel.has_disable("kv_q4")) ||
+                            (sel.has_opt_in("kv_k8v4") && !sel.has_disable("kv_k8v4")) ||
                             (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
+                            (sel.has_opt_in("kv_k16v8") && !sel.has_disable("kv_k16v8")) ||
                             (sel.has_opt_in("kv_k32") && !sel.has_disable("kv_k32"));
     if (!has_kv_opt && sel.has_disable("kv_fp16")) {
       eff_kv = KvMode::F32;
@@ -375,7 +377,8 @@ ResolvedCliKv resolve_cli_kv_policy(const kern::Selection& sel,
   }
   const char* kv_env_raw = std::getenv("VX_KV_DTYPE");
   const bool kv_env_explicit = kv_env_raw && *kv_env_raw && std::string_view(kv_env_raw) != "auto";
-  const bool kv_opt_explicit = sel.has_opt_in("kv_int8") || sel.has_opt_in("kv_q4") || sel.has_opt_in("kv_k32");
+  const bool kv_opt_explicit = sel.has_opt_in("kv_int8") || sel.has_opt_in("kv_q4") ||
+                               sel.has_opt_in("kv_k16v8") || sel.has_opt_in("kv_k8v4") || sel.has_opt_in("kv_k32");
   ResolvedCliKv out{};
   out.mode = gpu::resolve_kv_mode(sel, eff_kv);
   out.is_explicit = pinned || kv_env_explicit || kv_opt_explicit;

@@ -1999,6 +1999,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
   else if (km == KvMode::Int8) bi.lossy.push_back("kv-int8");
   else if (km == KvMode::Q4) bi.lossy.push_back("kv-q4");
+  else if (km == KvMode::K16V8) bi.lossy.push_back("kv-k16v8");
+  else if (km == KvMode::K8V4) bi.lossy.push_back("kv-k8v4");
   if (mvp.plan.dense_rq != plan::DenseRqAuto::None) {
     bi.lossy.push_back(std::string("dense_rq:") + plan::dense_rq_env_str(mvp.plan.dense_rq));
   }

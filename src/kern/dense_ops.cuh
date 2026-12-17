@@ -60,20 +60,25 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
   // this lane's 8 dims of the QG query heads (always exact FP32 Q even for Int8/Q4 KV, avoiding Q-INT8 double-quant drift)
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
   float qv[QG][8];
+  float qjl[KvTypes<KM>::k_is_q4 ? QG : 1][KvTypes<KM>::k_is_q4 ? 8 : 1];
+  (void)qjl;
 #pragma unroll
   for (int h = 0; h < QG; ++h) {
     const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
     const float4 a = __ldg(qp), b = __ldg(qp + 1);
     qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
+    if constexpr (KvTypes<KM>::k_is_q4) {
+      if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv[h], qjl[h], lane);
+    }
   }
   __syncthreads();
   for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
     const int t2 = t + 8 < nt ? t + 8 : t;
     float kf[8], kg[8];
-    if constexpr (KvTypes<KM>::is_int8) {
+    if constexpr (KvTypes<KM>::k_is_int8) {
       kvq8_load8(p.k_as<const int8_t>(), p.k_scale, koff[t] + 8 * lane, kf);
       kvq8_load8(p.k_as<const int8_t>(), p.k_scale, koff[t2] + 8 * lane, kg);
-    } else if constexpr (KvTypes<KM>::is_q4) {
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
       kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t] + 8 * lane, kf);
       kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t2] + 8 * lane, kg);
     } else {
@@ -86,6 +91,12 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
 #pragma unroll
       for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+      if constexpr (KvTypes<KM>::k_is_q4) {
+        if (p.k_qjl) {
+          s += kvq4_dot_qjl_warp8(p.k_qjl, koff[t] >> 8, qjl[h], lane);
+          u += kvq4_dot_qjl_warp8(p.k_qjl, koff[t2] >> 8, qjl[h], lane);
+        }
+      }
       s = group_sum<32>(s);
       u = group_sum<32>(u);
       if (lane == h) {
@@ -117,10 +128,10 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
   for (int h = 0; h < QG; ++h) o[h] = 0.f;
   for (int t0 = 0; t0 < nt; t0 += 8) {  // tokens in order; their 8 loads are issued before the FMAs
     float v[8];
-    if constexpr (KvTypes<KM>::is_int8) {
+    if constexpr (KvTypes<KM>::v_is_int8) {
 #pragma unroll
       for (int u = 0; u < 8; ++u) v[u] = t0 + u < nt ? kvq8_get(p.v_as<const int8_t>(), p.v_scale, koff[t0 + u] + tid) : 0.f;
-    } else if constexpr (KvTypes<KM>::is_q4) {
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
 #pragma unroll
       for (int u = 0; u < 8; ++u) v[u] = t0 + u < nt ? kvq4_get(p.v_as<const uint8_t>(), p.v_scale_u8(), koff[t0 + u] + tid) : 0.f;
     } else {
@@ -167,6 +178,12 @@ inline void launch_qsa_attn2_part_qg(dim3 grid, cudaStream_t st, const WindowHea
       return;
     case KvMode::Q4:
       qsa_attn2_part_kernel<KvMode::Q4, QG><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
+      return;
+    case KvMode::K16V8:
+      qsa_attn2_part_kernel<KvMode::K16V8, QG><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
+      return;
+    case KvMode::K8V4:
+      qsa_attn2_part_kernel<KvMode::K8V4, QG><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
       return;
   }
 }

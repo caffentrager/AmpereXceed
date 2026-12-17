@@ -315,8 +315,10 @@ uint64_t state_bytes_for_pos(const gpu::Engine::Impl& e, int pos) {
   if (np > 0 && e.n_qsa > 0) {
     const uint64_t per_page = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
     const uint64_t per_pool = static_cast<uint64_t>(D.page / D.ix_ratio) * D.ix_dim;
+    const uint64_t qjl_pg = P.k_qjl ? kv_qjl_span_bytes(P.kv_mode, per_page) : 0ull;
     const uint64_t qsa_page_bytes = kv_k_span_bytes(P.kv_mode, per_page) + kv_v_span_bytes(P.kv_mode, per_page) +
-                                    2ull * kv_scale_span_bytes(P.kv_mode, per_page) + per_pool * 4ull;
+                                    kv_k_scale_span_bytes(P.kv_mode, per_page) + kv_v_scale_span_bytes(P.kv_mode, per_page) +
+                                    qjl_pg + per_pool * 4ull;
     total += static_cast<uint64_t>(e.n_qsa) * static_cast<uint64_t>(np) * qsa_page_bytes;
   }
   return total;
@@ -338,7 +340,9 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
   const int64_t per_page = static_cast<int64_t>(D.page) * D.kv_heads * D.hd, per_pool = static_cast<int64_t>(D.page / D.ix_ratio) * D.ix_dim;
   const uint64_t k_page_b = kv_k_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
   const uint64_t v_page_b = kv_v_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
-  const uint64_t sc_page_b = kv_scale_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
+  const uint64_t ksc_page_b = kv_k_scale_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
+  const uint64_t vsc_page_b = kv_v_scale_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page));
+  const uint64_t qjl_page_b = P.k_qjl ? kv_qjl_span_bytes(P.kv_mode, static_cast<uint64_t>(per_page)) : 0ull;
   if (e.kv_pool.enabled) {
     if (s < 0 || static_cast<size_t>(s) >= e.kv_pool.slot_pages.size())
       fail("tier: paged KV slot {} out of range ({})", s, e.kv_pool.slot_pages.size());
@@ -360,14 +364,22 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
         const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
         add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(pidx) * v_page_b, v_page_b);
       }
-      if (sc_page_b > 0) {
+      if (ksc_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
           const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(pidx) * sc_page_b, sc_page_b);
+          add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(pidx) * ksc_page_b, ksc_page_b);
         }
+      }
+      if (vsc_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
           const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(pidx) * sc_page_b, sc_page_b);
+          add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(pidx) * vsc_page_b, vsc_page_b);
+        }
+      }
+      if (qjl_page_b > 0) {
+        for (int64_t p = 0; p < np; ++p) {
+          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+          add(reinterpret_cast<const uint8_t*>(P.k_qjl) + static_cast<size_t>(pidx) * qjl_page_b, qjl_page_b);
         }
       }
       for (int64_t p = 0; p < np; ++p) {
@@ -381,9 +393,14 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
     const int64_t first = static_cast<int64_t>(q) * P.n_pages_total + static_cast<int64_t>(s) * D.max_pages;  // static block table
     add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(first) * k_page_b, static_cast<uint64_t>(np) * k_page_b);
     add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(first) * v_page_b, static_cast<uint64_t>(np) * v_page_b);
-    if (sc_page_b > 0) {
-      add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(first) * sc_page_b, static_cast<uint64_t>(np) * sc_page_b);
-      add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(first) * sc_page_b, static_cast<uint64_t>(np) * sc_page_b);
+    if (ksc_page_b > 0) {
+      add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(first) * ksc_page_b, static_cast<uint64_t>(np) * ksc_page_b);
+    }
+    if (vsc_page_b > 0) {
+      add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(first) * vsc_page_b, static_cast<uint64_t>(np) * vsc_page_b);
+    }
+    if (qjl_page_b > 0) {
+      add(reinterpret_cast<const uint8_t*>(P.k_qjl) + static_cast<size_t>(first) * qjl_page_b, static_cast<uint64_t>(np) * qjl_page_b);
     }
     add(P.pooled + first * per_pool, static_cast<uint64_t>(np * per_pool) * 4);
   }

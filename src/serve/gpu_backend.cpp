@@ -364,7 +364,9 @@ class GpuBackend final : public Backend {
     }
     if (!c.kv_mode.has_value() && c.sel.mode != kern::Mode::Exact) {
       const bool has_kv_opt = (c.sel.has_opt_in("kv_q4") && !c.sel.has_disable("kv_q4")) ||
+                              (c.sel.has_opt_in("kv_k8v4") && !c.sel.has_disable("kv_k8v4")) ||
                               (c.sel.has_opt_in("kv_int8") && !c.sel.has_disable("kv_int8")) ||
+                              (c.sel.has_opt_in("kv_k16v8") && !c.sel.has_disable("kv_k16v8")) ||
                               (c.sel.has_opt_in("kv_k32") && !c.sel.has_disable("kv_k32"));
       const bool dis_fp16 = c.sel.has_disable("kv_fp16");
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;

@@ -97,10 +97,10 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   uint64_t kv_per_head = 0;
   if (c.kv_mode.has_value()) {
     kv_per_head = kv_k_span_bytes(*c.kv_mode, kl) + kv_v_span_bytes(*c.kv_mode, vl) +
-                  kv_scale_span_bytes(*c.kv_mode, kl) + kv_scale_span_bytes(*c.kv_mode, vl);
+                  kv_k_scale_span_bytes(*c.kv_mode, kl) + kv_v_scale_span_bytes(*c.kv_mode, vl);
   } else if (c.kv_k_bytes == 0 && c.kv_v_bytes == 0 && c.kv_group_scale_bytes == 4) {
     kv_per_head = kv_k_span_bytes(KvMode::Q4, kl) + kv_v_span_bytes(KvMode::Q4, vl) +
-                  kv_scale_span_bytes(KvMode::Q4, kl) + kv_scale_span_bytes(KvMode::Q4, vl);
+                  kv_k_scale_span_bytes(KvMode::Q4, kl) + kv_v_scale_span_bytes(KvMode::Q4, vl);
   } else {
     kv_per_head = kl * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
                   vl * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +

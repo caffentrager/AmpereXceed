@@ -6071,6 +6071,66 @@ int main(int argc, char** argv) {
       std::puts("PASS 48 v0.5.0 M1 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req isolation) verified");
     }
 
+    // PASS 49: v0.5.0 M2 Asymmetric KV modes (K16V8 / K8V4) & TurboQuant 1-bit QJL span accounting
+    {
+      using namespace vx;
+      check(parse_kv_mode("k16v8") == KvMode::K16V8 && parse_kv_mode("kv-k16v8") == KvMode::K16V8,
+            "PASS 49.1: parse_kv_mode recognizes k16v8 aliases");
+      check(parse_kv_mode("k8v4") == KvMode::K8V4 && parse_kv_mode("kv-k8v4") == KvMode::K8V4,
+            "PASS 49.1: parse_kv_mode recognizes k8v4 aliases");
+      check(std::string_view(kv_mode_name(KvMode::K16V8)) == "k16v8" &&
+                std::string_view(kv_mode_name(KvMode::K8V4)) == "k8v4",
+            "PASS 49.1: kv_mode_name returns k16v8 and k8v4");
+
+      // Exact asymmetric per-tensor slice bytes for 256 elements (1 head)
+      const auto sl_16_8 = kv_slice_bytes(KvMode::K16V8, 256, 256);
+      check(sl_16_8.k_bytes == 512 && sl_16_8.v_bytes == 256 &&
+                sl_16_8.k_scale_bytes == 0 && sl_16_8.v_scale_bytes == 8,
+            "PASS 49.2: K16V8 slice bytes exact (K=512B/0sc, V=256B/8Bsc)");
+      const auto sl_8_4 = kv_slice_bytes(KvMode::K8V4, 256, 256);
+      check(sl_8_4.k_bytes == 256 && sl_8_4.v_bytes == 128 &&
+                sl_8_4.k_scale_bytes == 8 && sl_8_4.v_scale_bytes == 16,
+            "PASS 49.2: K8V4 slice bytes exact (K=256B/8Bsc, V=128B/16Bsc)");
+      check(kv_qjl_span_bytes(KvMode::Q4, 256) == 36 && kv_qjl_span_bytes(KvMode::F16, 256) == 0 &&
+                kv_qjl_span_bytes(KvMode::K8V4, 256) == 0,
+            "PASS 49.2: TurboQuant 1-bit QJL sidecar is 36 B/head for Q4 and 0 for other modes");
+
+      // Selection validation: requires Default non-reproducible + opt-in, rejected in Exact/Reproducible
+      vx::kern::Selection s_k16v8{};
+      s_k16v8.mode = vx::kern::Mode::Default;
+      s_k16v8.opt_in = {"kv-k16v8"};
+      check(vx::gpu::resolve_kv_mode(s_k16v8) == KvMode::K16V8,
+            "PASS 49.3: --opt-in kv-k16v8 resolves to KvMode::K16V8");
+      vx::kern::Selection s_k8v4{};
+      s_k8v4.mode = vx::kern::Mode::Default;
+      s_k8v4.opt_in = {"kv_k8v4"};
+      check(vx::gpu::resolve_kv_mode(s_k8v4) == KvMode::K8V4,
+            "PASS 49.3: --opt-in kv_k8v4 resolves to KvMode::K8V4");
+      bool threw_no_opt = false;
+      try {
+        (void)vx::gpu::resolve_kv_mode(vx::kern::Selection{}, KvMode::K8V4);
+      } catch (const std::exception&) {
+        threw_no_opt = true;
+      }
+      check(threw_no_opt, "PASS 49.3: explicit --kv k8v4 without --opt-in kv_k8v4 must fail validation");
+
+      // Monotonic KV token byte savings: F16 > K16V8 > Int8 > K8V4 > Q4
+      vx::plan::StateShape ss{};
+      ss.n_qsa = 10; ss.kv_heads = 2; ss.key_len = 256; ss.value_len = 256; ss.ix_dim = 128; ss.ix_ratio = 4;
+      auto tok_b = [&](KvMode km) {
+        vx::plan::StateConfig sc{};
+        sc.kv_mode = km;
+        return vx::plan::state_bytes(ss, sc).kv_per_token;
+      };
+      check(tok_b(KvMode::F16) > tok_b(KvMode::K16V8) &&
+                tok_b(KvMode::K16V8) > tok_b(KvMode::Int8) &&
+                tok_b(KvMode::Int8) > tok_b(KvMode::K8V4) &&
+                tok_b(KvMode::K8V4) > tok_b(KvMode::Q4),
+            "PASS 49.4: KV bytes/token strictly monotonic: F16 > K16V8 > Int8 > K8V4 > Q4");
+
+      std::puts("PASS 49 v0.5.0 M2 Asymmetric KV (K16V8 / K8V4) & TurboQuant 1-bit QJL verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

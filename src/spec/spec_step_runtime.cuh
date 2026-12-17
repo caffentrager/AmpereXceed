@@ -4745,9 +4745,16 @@
           const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, static_cast<uint64_t>(base) * pe, pe);
           io(static_cast<uint8_t*>(p.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
           io(static_cast<uint8_t*>(p.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
-          if (sl.scale_bytes > 0) {
-            io(reinterpret_cast<uint8_t*>(p.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
-            io(reinterpret_cast<uint8_t*>(p.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+          if (sl.k_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.k_scale) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+          }
+          if (sl.v_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.v_scale) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+          }
+          if (p.k_qjl) {
+            const uint64_t qoff = kv_qjl_span_bytes(p.kv_mode, static_cast<uint64_t>(base) * pe);
+            const uint64_t qlen = kv_qjl_span_bytes(p.kv_mode, pe);
+            io(reinterpret_cast<uint8_t*>(p.k_qjl) + qoff, static_cast<size_t>(qlen));
           }
           io(p.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
         }
@@ -4780,7 +4787,8 @@
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
       const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, 0, pe);
-      const size_t per_pg = static_cast<size_t>(sl.k_bytes + sl.v_bytes + 2ULL * sl.scale_bytes) + pp * sizeof(float);
+      const size_t qlen = p.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, pe)) : 0u;
+      const size_t per_pg = static_cast<size_t>(sl.k_bytes + sl.v_bytes + sl.k_scale_bytes + sl.v_scale_bytes) + qlen + pp * sizeof(float);
       const size_t npg = static_cast<size_t>((n + D.page - 1) / D.page);
       return static_cast<size_t>(nq) * npg * per_pg;
     };
@@ -4811,9 +4819,16 @@
         const KvSliceBytes sl = kv_slice_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe, pe);
         io(static_cast<uint8_t*>(mp.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
         io(static_cast<uint8_t*>(mp.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
-        if (sl.scale_bytes > 0) {
-          io(reinterpret_cast<uint8_t*>(mp.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
-          io(reinterpret_cast<uint8_t*>(mp.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+        if (sl.k_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.k_scale) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.v_scale) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (mp.k_qjl) {
+          const uint64_t qoff = kv_qjl_span_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe);
+          const uint64_t qlen = kv_qjl_span_bytes(mp.kv_mode, pe);
+          io(reinterpret_cast<uint8_t*>(mp.k_qjl) + qoff, static_cast<size_t>(qlen));
         }
         io(mp.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
       }
@@ -4977,9 +4992,15 @@
         const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, idx, row);
         append(out, static_cast<const uint8_t*>(p.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
         append(out, static_cast<const uint8_t*>(p.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
-        if (sl.scale_bytes > 0) {
-          append(out, reinterpret_cast<const uint8_t*>(p.k_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
-          append(out, reinterpret_cast<const uint8_t*>(p.v_scale) + sl.scale_off, static_cast<size_t>(sl.scale_bytes));
+        if (sl.k_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.k_scale) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.v_scale) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (p.k_qjl) {
+          append(out, reinterpret_cast<const uint8_t*>(p.k_qjl) + kv_qjl_span_bytes(p.kv_mode, idx),
+                 static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, row)));
         }
         if (t % D.ix_ratio == D.ix_ratio - 1)
           append(out, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + (t / D.ix_ratio) % per_page) * D.ix_dim,
@@ -5938,7 +5959,7 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(p.kv_mode, row));
       const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(p.kv_mode, row));
       k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
-      v.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(vb);
+      v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
         const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
@@ -5959,22 +5980,22 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       out.push_back(std::move(k));
       out.push_back(std::move(v));
       out.push_back(std::move(pl));
-      if (const size_t sc_row_b = static_cast<size_t>(kv_scale_span_bytes(p.kv_mode, row)); sc_row_b > 0) {
-        for (int part = 0; part < 2; ++part) {
-          StatePart sp;
-          sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
-          sp.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : 2;
-          for (int t = 0; t < n_ctx; ++t) {
-            const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-            const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-            const size_t at = sp.bytes.size();
-            sp.bytes.resize(at + sc_row_b);
-            const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(part == 0 ? p.k_scale : p.v_scale) +
-                                    static_cast<size_t>(kv_scale_span_bytes(p.kv_mode, idx));
-            VX_CK(cudaMemcpy(sp.bytes.data() + at, src_sc, sc_row_b, cudaMemcpyDeviceToHost));
-          }
-          out.push_back(std::move(sp));
+      for (int part = 0; part < 2; ++part) {
+        const size_t sc_row_b = static_cast<size_t>(part == 0 ? kv_k_scale_span_bytes(p.kv_mode, row) : kv_v_scale_span_bytes(p.kv_mode, row));
+        if (sc_row_b == 0) continue;
+        StatePart sp;
+        sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
+        sp.elem_bytes = ((part == 0 && p.kv_mode == KvMode::Q4) || (part == 1 && (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4))) ? 1 : 2;
+        for (int t = 0; t < n_ctx; ++t) {
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+          const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
+          const size_t at = sp.bytes.size();
+          sp.bytes.resize(at + sc_row_b);
+          const uint64_t sc_off = (part == 0) ? kv_k_scale_span_bytes(p.kv_mode, idx) : kv_v_scale_span_bytes(p.kv_mode, idx);
+          const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(part == 0 ? p.k_scale : p.v_scale) + static_cast<size_t>(sc_off);
+          VX_CK(cudaMemcpy(sp.bytes.data() + at, src_sc, sc_row_b, cudaMemcpyDeviceToHost));
         }
+        out.push_back(std::move(sp));
       }
       take(std::format("L{} qsa{} raw ring", l + I.E->lb, ql), p.raw_keys + (static_cast<size_t>(slot) * I.n_qsa + ql) * 4 * D.ix_dim,
            sizeof(float) * 4 * D.ix_dim, 4);

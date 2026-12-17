@@ -162,15 +162,22 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   VX_CK(cudaMemcpy(hv.data(), I.P.v, hv.size(), cudaMemcpyDeviceToHost));
   std::vector<__half> hks, hvs;
   std::vector<uint8_t> hks_q4, hvs_q4;
-  if (km == KvMode::Int8) {
+  const bool k_is_i8 = (km == KvMode::Int8 || km == KvMode::K8V4);
+  const bool v_is_i8 = (km == KvMode::Int8 || km == KvMode::K16V8);
+  const bool k_is_q4 = (km == KvMode::Q4);
+  const bool v_is_q4 = (km == KvMode::Q4 || km == KvMode::K8V4);
+  if (k_is_i8) {
     hks.resize(per / kern::kKvQ8Group);
-    hvs.resize(per / kern::kKvQ8Group);
     VX_CK(cudaMemcpy(hks.data(), I.P.k_scale, hks.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-    VX_CK(cudaMemcpy(hvs.data(), I.P.v_scale, hvs.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-  } else if (km == KvMode::Q4) {
-    hks_q4.resize(static_cast<size_t>(kv_scale_span_bytes(km, per)));
-    hvs_q4.resize(static_cast<size_t>(kv_scale_span_bytes(km, per)));
+  } else if (k_is_q4) {
+    hks_q4.resize(static_cast<size_t>(kv_k_scale_span_bytes(km, per)));
     VX_CK(cudaMemcpy(hks_q4.data(), I.P.k_scale, hks_q4.size(), cudaMemcpyDeviceToHost));
+  }
+  if (v_is_i8) {
+    hvs.resize(per / kern::kKvQ8Group);
+    VX_CK(cudaMemcpy(hvs.data(), I.P.v_scale, hvs.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+  } else if (v_is_q4) {
+    hvs_q4.resize(static_cast<size_t>(kv_v_scale_span_bytes(km, per)));
     VX_CK(cudaMemcpy(hvs_q4.data(), I.P.v_scale, hvs_q4.size(), cudaMemcpyDeviceToHost));
   }
   const auto read_f32 = [](const uint8_t* p, size_t idx) {
@@ -201,12 +208,14 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
           fail("gpu: dump_kv page_id={} out of range [0, {})", page_id, I.P.n_pages_total);
         const size_t src = static_cast<size_t>(((static_cast<int64_t>(q) * I.P.n_pages_total + page_id) * I.D.page + t % I.D.page)) * row;
         float* dst = &out[((static_cast<size_t>(part) * I.n_qsa + q) * n + t) * row];
-        if (km == KvMode::Int8) {
+        const bool part_i8 = (part == 0) ? k_is_i8 : v_is_i8;
+        const bool part_q4 = (part == 0) ? k_is_q4 : v_is_q4;
+        if (part_i8) {
           const auto* codes = reinterpret_cast<const int8_t*>((part == 0 ? hk : hv).data());
           const auto& scales = part == 0 ? hks : hvs;
           for (size_t i = 0; i < row; ++i)
             dst[i] = static_cast<float>(codes[src + i]) * __half2float(scales[(src + i) >> 6]);
-        } else if (km == KvMode::Q4) {
+        } else if (part_q4) {
           const uint8_t* codes = (part == 0 ? hk : hv).data();
           const uint8_t* scales = (part == 0 ? hks_q4 : hvs_q4).data();
           for (size_t i = 0; i < row; ++i)

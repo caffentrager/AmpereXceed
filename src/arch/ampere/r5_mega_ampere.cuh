@@ -2132,7 +2132,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       __syncthreads();
       r5_qsa_rmsnorm256(sm->prep.x, p->q_norm, d.eps, sm->prep.sh, tid);
       r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
-      if constexpr (vx::kern::KvTypes<KM>::is_q4) {
+      if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
         vx::kern::kvq4_hadamard256_inplace128(sm->prep.x, tid);
       }
       p->q_out[b * 256 + tid] = sm->prep.x[tid];
@@ -2146,24 +2146,31 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
       const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + pos / d.page]);
       const int64_t k = vx::kern::kv_index(d, p->P, p->ql, page_id, pos % d.page, j);
-      if constexpr (vx::kern::KvTypes<KM>::is_int8) {
-        const int g64 = warp * 64 + lane;
+      const int g64 = warp * 64 + lane;
+      if constexpr (vx::kern::KvTypes<KM>::k_is_int8) {
         r5_qsa_kvq8_store_row128(p->P.k_as<int8_t>(), p->P.k_scale, k, sm->prep.x[g64], sm->prep.x[g64 + 32], warp, lane);
+      } else if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
+        vx::kern::kvq4_hadamard256_inplace128(sm->prep.x, tid);
+        const float kr0 = sm->prep.x[g64];
+        const float kr1 = sm->prep.x[g64 + 32];
+        float kh0 = 0.0f, kh1 = 0.0f;
+        vx::kern::kvq4_store_row_nohad128(p->P.k_as<uint8_t>(), p->P.k_scale_u8(), k, kr0, kr1, warp, lane, &kh0, &kh1);
+        if (p->P.k_qjl) vx::kern::kvq4_store_qjl_128(p->P.k_qjl, k >> 8, kr0, kh0, kr1, kh1, sm->prep.x, tid);
+      } else {
+        using KT = typename vx::kern::KvTypes<KM>::k_t;
+        vx::kern::kv_put(p->P.k_as<KT>()[k + tid], sm->prep.x[tid]);
+        vx::kern::kv_put(p->P.k_as<KT>()[k + tid + 128], sm->prep.x[tid + 128]);
+      }
+      if constexpr (vx::kern::KvTypes<KM>::v_is_int8) {
         const float v0 = p->vb[j * 256 + g64];
         const float v1 = p->vb[j * 256 + g64 + 32];
         r5_qsa_kvq8_store_row128(p->P.v_as<int8_t>(), p->P.v_scale, k, v0, v1, warp, lane);
-      } else if constexpr (vx::kern::KvTypes<KM>::is_q4) {
-        vx::kern::kvq4_hadamard256_inplace128(sm->prep.x, tid);
-        const int g64 = warp * 64 + lane;
-        vx::kern::kvq4_store_row_nohad128(p->P.k_as<uint8_t>(), p->P.k_scale_u8(), k, sm->prep.x[g64], sm->prep.x[g64 + 32], warp, lane);
+      } else if constexpr (vx::kern::KvTypes<KM>::v_is_q4) {
         const float v0 = p->vb[j * 256 + g64];
         const float v1 = p->vb[j * 256 + g64 + 32];
         vx::kern::kvq4_store_row_nohad128(p->P.v_as<uint8_t>(), p->P.v_scale_u8(), k, v0, v1, warp, lane);
       } else {
-        using KT = typename vx::kern::KvTypes<KM>::k_t;
         using VT = typename vx::kern::KvTypes<KM>::v_t;
-        vx::kern::kv_put(p->P.k_as<KT>()[k + tid], sm->prep.x[tid]);
-        vx::kern::kv_put(p->P.k_as<KT>()[k + tid + 128], sm->prep.x[tid + 128]);
         vx::kern::kv_put(p->P.v_as<VT>()[k + tid], p->vb[j * 256 + tid]);
         vx::kern::kv_put(p->P.v_as<VT>()[k + tid + 128], p->vb[j * 256 + tid + 128]);
       }
@@ -2403,6 +2410,8 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
     // Each warp owns heads {warp, warp+4, warp+8} (< qg_n): scoped Q*K block frees qv regs before P*V -> 0 spills!
     {
       float qv[3][8];
+      float qjl[vx::kern::KvTypes<KM>::k_is_q4 ? 3 : 1][vx::kern::KvTypes<KM>::k_is_q4 ? 8 : 1];
+      (void)qjl;
 #pragma unroll
       for (int hi = 0; hi < 3; ++hi) {
         const int h = warp + 4 * hi;
@@ -2411,6 +2420,9 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
           const float4 a = qp[0], b = qp[1];
           qv[hi][0] = a.x; qv[hi][1] = a.y; qv[hi][2] = a.z; qv[hi][3] = a.w;
           qv[hi][4] = b.x; qv[hi][5] = b.y; qv[hi][6] = b.z; qv[hi][7] = b.w;
+          if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
+            if (p->P.k_qjl) vx::kern::kvq4_prep_q_qjl_warp8(qv[hi], qjl[hi], lane);
+          }
         }
       }
       __syncthreads();
@@ -2419,9 +2431,9 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
       for (int tb = 0; tb < nt; tb += 4) {
         if (tb + warp < nt) {
           float kf[8];
-          if constexpr (vx::kern::KvTypes<KM>::is_int8) {
+          if constexpr (vx::kern::KvTypes<KM>::k_is_int8) {
             r5_qsa_kvq8_load8(p->P.k_as<const int8_t>(), p->P.k_scale, sm->attn.koff[tb + warp] + 8 * lane, kf);
-          } else if constexpr (vx::kern::KvTypes<KM>::is_q4) {
+          } else if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
             vx::kern::kvq4_load8(p->P.k_as<const uint8_t>(), p->P.k_scale_u8(), sm->attn.koff[tb + warp] + 8 * lane, kf);
           } else {
             using KT = typename vx::kern::KvTypes<KM>::k_t;
@@ -2444,6 +2456,9 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
               float s = qv[hi][0] * kf[0];
 #pragma unroll
               for (int k = 1; k < 8; ++k) s = fmaf(qv[hi][k], kf[k], s);
+              if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
+                if (p->P.k_qjl) s += vx::kern::kvq4_dot_qjl_warp8(p->P.k_qjl, sm->attn.koff[tb + u] >> 8, qjl[hi], lane);
+              }
               s = vx::kern::group_sum<32>(s);
               if (lane == 0) sm->attn.sc[h][tb + u] = s * scale;
             }
@@ -2482,9 +2497,9 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
       for (int tb = 0; tb < nt; tb += 4) {
         if (tb + warp < nt) {
           float vf[8];
-          if constexpr (vx::kern::KvTypes<KM>::is_int8) {
+          if constexpr (vx::kern::KvTypes<KM>::v_is_int8) {
             r5_qsa_kvq8_load8(p->P.v_as<const int8_t>(), p->P.v_scale, sm->attn.koff[tb + warp] + 8 * lane, vf);
-          } else if constexpr (vx::kern::KvTypes<KM>::is_q4) {
+          } else if constexpr (vx::kern::KvTypes<KM>::v_is_q4) {
             vx::kern::kvq4_load8(p->P.v_as<const uint8_t>(), p->P.v_scale_u8(), sm->attn.koff[tb + warp] + 8 * lane, vf);
           } else {
             using VT = typename vx::kern::KvTypes<KM>::v_t;
@@ -2572,6 +2587,8 @@ __device__ __noinline__ void r5_qsa_phase4_combine(const R5QsaParams* __restrict
     case vx::KvMode::F32:    r5_qsa_phase1_prep<vx::KvMode::F32>(&sm_p); break;
     case vx::KvMode::Int8:   r5_qsa_phase1_prep<vx::KvMode::Int8>(&sm_p); break;
     case vx::KvMode::Q4:     r5_qsa_phase1_prep<vx::KvMode::Q4>(&sm_p); break;
+    case vx::KvMode::K16V8:  r5_qsa_phase1_prep<vx::KvMode::K16V8>(&sm_p); break;
+    case vx::KvMode::K8V4:   r5_qsa_phase1_prep<vx::KvMode::K8V4>(&sm_p); break;
   }
   cg::this_grid().sync();
 
@@ -2600,6 +2617,8 @@ __device__ __noinline__ void r5_qsa_phase4_combine(const R5QsaParams* __restrict
     case vx::KvMode::F32:    r5_qsa_phase3_attn_part<vx::KvMode::F32>(&sm_p, direct_mode); break;
     case vx::KvMode::Int8:   r5_qsa_phase3_attn_part<vx::KvMode::Int8>(&sm_p, direct_mode); break;
     case vx::KvMode::Q4:     r5_qsa_phase3_attn_part<vx::KvMode::Q4>(&sm_p, direct_mode); break;
+    case vx::KvMode::K16V8:  r5_qsa_phase3_attn_part<vx::KvMode::K16V8>(&sm_p, direct_mode); break;
+    case vx::KvMode::K8V4:   r5_qsa_phase3_attn_part<vx::KvMode::K8V4>(&sm_p, direct_mode); break;
   }
   cg::this_grid().sync();
 

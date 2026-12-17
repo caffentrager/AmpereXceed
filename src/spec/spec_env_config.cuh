@@ -2334,9 +2334,16 @@ struct SpecEngine::Impl {
     const size_t n_kv = static_cast<size_t>(n_qsa) * S * D.kv_heads * D.hd;
     scr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, n_kv)));
     scr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, n_kv)));
-    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, n_kv)); sb > 0) {
-      scr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
-      scr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, n_kv)); ksb > 0) {
+      scr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, n_kv)); vsb > 0) {
+      scr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    if (E && E->P.k_qjl && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, n_kv)); qjlb > 0) {
+        scr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     scr.rk = dalloc<float>(static_cast<size_t>(n_qsa) * S * D.ix_dim);
     a2_chunks = (sel_stride + kern::dense::kQsaChunk - 1) / kern::dense::kQsaChunk;
@@ -3331,9 +3338,16 @@ struct SpecEngine::Impl {
     const size_t mp_elems = static_cast<size_t>(mp.n_pages_total) * D.page * md.kv_heads * md.hd;
     mp.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, mp_elems)));
     mp.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, mp_elems)));
-    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, mp_elems)); sb > 0) {
-      mp.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
-      mp.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, mp_elems)); ksb > 0) {
+      mp.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, mp_elems)); vsb > 0) {
+      mp.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    if (this->E && this->E->P.k_qjl && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, mp_elems)); qjlb > 0) {
+        mp.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     mp.pooled = dalloc<float>(static_cast<size_t>(mp.n_pages_total) * (D.page / D.ix_ratio) * D.ix_dim);
     std::vector<int32_t> bt(static_cast<size_t>(mp.n_pages_total));
@@ -3362,9 +3376,16 @@ struct SpecEngine::Impl {
     const size_t ms_elems = static_cast<size_t>(MS) * md.kv_heads * md.hd;
     mscr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, ms_elems)));
     mscr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, ms_elems)));
-    if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(kv_mode, ms_elems)); sb > 0) {
-      mscr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
-      mscr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(sb));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, ms_elems)); ksb > 0) {
+      mscr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, ms_elems)); vsb > 0) {
+      mscr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    if (mp.k_qjl && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, ms_elems)); qjlb > 0) {
+        mscr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     mscr.rk = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);
     mscr.pooled = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);

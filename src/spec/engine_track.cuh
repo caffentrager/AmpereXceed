@@ -2694,10 +2694,15 @@ using namespace vx::kern;
         const uint64_t n_el = static_cast<uint64_t>(nt) * static_cast<uint64_t>(row);
         dev(static_cast<const uint8_t*>(P.k) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
         dev(static_cast<const uint8_t*>(P.v) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
-        if (const size_t sb = static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, n_el)); sb > 0) {
-          const size_t s0 = static_cast<size_t>(kv_scale_span_bytes(P.kv_mode, e0));
-          dev(reinterpret_cast<const uint8_t*>(P.k_scale) + s0, sb);
-          dev(reinterpret_cast<const uint8_t*>(P.v_scale) + s0, sb);
+        if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_el)); ksb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, e0)), ksb);
+        }
+        if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_el)); vsb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, e0)), vsb);
+        }
+        if (P.k_qjl) {
+          dev(reinterpret_cast<const uint8_t*>(P.k_qjl) + static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, e0)),
+              static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_el)));
         }
         const int nb = std::min(per_page, pos / D.ix_ratio - pg * per_page);  // complete blocks of this page
         if (nb > 0)

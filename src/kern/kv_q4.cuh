@@ -155,8 +155,9 @@ __device__ __forceinline__ void kvq4_hadamard256_warp8(float (&v)[8], int lane) 
 }
 
 // Store one 256-element head row (threadIdx.x = 0..255) directly into NVFP4 codes + E4M3 scales (no Hadamard;
-// caller rotates K via `kvq4_hadamard256_inplace` beforehand and passes V directly). Zero SMEM, zero barriers.
-__device__ __forceinline__ void kvq4_store_row_nohad(uint8_t* codes, uint8_t* scales, int64_t e0, float x) {
+// caller rotates K via `kvq4_hadamard256_inplace` beforehand and passes V directly). Returns dequantized value `x_hat`
+// so TurboQuant 1-bit QJL can compute the exact residual `r = x - x_hat` in registers with zero extra memory reads.
+__device__ __forceinline__ float kvq4_store_row_nohad(uint8_t* codes, uint8_t* scales, int64_t e0, float x) {
   const int i = threadIdx.x;
   const float y = isfinite(x) ? x : 0.0f;
   // 16-lane subgroup amax reduction (no barriers needed: 16 <= warpSize).
@@ -173,13 +174,125 @@ __device__ __forceinline__ void kvq4_store_row_nohad(uint8_t* codes, uint8_t* sc
   if ((i & 15) == 0) {
     scales[(e0 + i) >> 4] = sb;
   }
+  return kvq4_e2m1_val14(q) * (s * 16384.0f);
+}
+
+// ---- TurboQuant 1-bit QJL Residual Correction (ICLR 2026, Zandieh et al.) -------------------------------------------
+// Deterministic Rademacher sign vector D[0..255] in {-1, +1} + 256-pt Walsh-Hadamard projection S = H_256 * D.
+// Unbiased inner-product residual estimator:
+//   q_rot . (k_rot - k_hat) ~= sqrt(pi / (2 * 256)) * ||r||_2 * sum_{j=0..255} (S q_rot)_j * sign((S r)_j)
+// Storage per 256-elem head: 9 uint32_t words (words 0..7 = 256 packed sign bits, word 8 = float(c_qjl * ||r||_2)).
+inline constexpr float kKvQjlConst256 = 0.078332135f;  // sqrt(pi / 512)
+
+__host__ __device__ __forceinline__ float kvq4_qjl_rademacher(int i) {
+  return ((((static_cast<uint32_t>(i) * 0x9E3779B9u + 0x517CC1B7u) >> 16) & 1u) != 0u) ? 1.0f : -1.0f;
+}
+
+// Store 1-bit QJL residual sketch for one 256-element K head (blockDim.x == 256, `sh` >= 256 floats).
+// `head_idx = e0 >> 8`. Stores 9 uint32_t words at `qjl_buf + head_idx * 9`.
+__device__ __forceinline__ void kvq4_store_qjl_256(uint32_t* qjl_buf, int64_t head_idx,
+                                                   float x_rot, float x_hat, float* sh) {
+  if (!qjl_buf) return;
+  const int i = threadIdx.x;
+  const int lane = i & 31;
+  const int warp = i >> 5;
+  const float r = (isfinite(x_rot) ? x_rot : 0.0f) - (isfinite(x_hat) ? x_hat : 0.0f);
+  float r2 = r * r;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) r2 += __shfl_xor_sync(0xffffffffu, r2, o);
+  __syncthreads();
+  if (lane == 0) sh[warp] = r2;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 8) ? sh[lane] : 0.0f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) sh[0] = sqrtf(fmaxf(v, 0.0f)) * kKvQjlConst256;
+  }
+  __syncthreads();
+  const float qjl_scale = sh[0];
+  __syncthreads();
+  sh[i] = r * kvq4_qjl_rademacher(i);
+  __syncthreads();
+  kvq4_hadamard256_inplace(sh, i);
+  const uint32_t bits = __ballot_sync(0xffffffffu, sh[i] >= 0.0f);
+  uint32_t* dst = qjl_buf + head_idx * static_cast<int64_t>(kKvQjlWordsPerHead);
+  if (lane == 0) dst[warp] = bits;
+  if (i == 0) dst[8] = __float_as_uint(qjl_scale);
+}
+
+// Store 1-bit QJL residual sketch for one 256-element K head with 128 threads (`r5_qsa_phase1_prep`).
+// `sh` >= 256 floats; `x0_rot/x0_hat` at `g64 = warp*64 + lane`, `x1_rot/x1_hat` at `g64 + 32`.
+__device__ __forceinline__ void kvq4_store_qjl_128(uint32_t* qjl_buf, int64_t head_idx,
+                                                   float x0_rot, float x0_hat, float x1_rot, float x1_hat,
+                                                   float* sh, int tid) {
+  if (!qjl_buf) return;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int g64 = warp * 64 + lane;
+  const float r0 = (isfinite(x0_rot) ? x0_rot : 0.0f) - (isfinite(x0_hat) ? x0_hat : 0.0f);
+  const float r1 = (isfinite(x1_rot) ? x1_rot : 0.0f) - (isfinite(x1_hat) ? x1_hat : 0.0f);
+  float r2 = r0 * r0 + r1 * r1;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) r2 += __shfl_xor_sync(0xffffffffu, r2, o);
+  __syncthreads();
+  if (lane == 0) sh[warp] = r2;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 4) ? sh[lane] : 0.0f;
+#pragma unroll
+    for (int o = 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) sh[0] = sqrtf(fmaxf(v, 0.0f)) * kKvQjlConst256;
+  }
+  __syncthreads();
+  const float qjl_scale = sh[0];
+  __syncthreads();
+  sh[g64] = r0 * kvq4_qjl_rademacher(g64);
+  sh[g64 + 32] = r1 * kvq4_qjl_rademacher(g64 + 32);
+  __syncthreads();
+  kvq4_hadamard256_inplace128(sh, tid);
+  const uint32_t b0 = __ballot_sync(0xffffffffu, sh[g64] >= 0.0f);
+  const uint32_t b1 = __ballot_sync(0xffffffffu, sh[g64 + 32] >= 0.0f);
+  uint32_t* dst = qjl_buf + head_idx * static_cast<int64_t>(kKvQjlWordsPerHead);
+  if (lane == 0) {
+    dst[warp * 2] = b0;
+    dst[warp * 2 + 1] = b1;
+  }
+  if (tid == 0) dst[8] = __float_as_uint(qjl_scale);
+}
+
+// Prepare QJL-projected query `q_jl = H_256(D * q_rot)` in registers across a 32-lane warp (8 elems/lane).
+__device__ __forceinline__ void kvq4_prep_q_qjl_warp8(const float (&q_rot)[8], float (&q_jl)[8], int lane) {
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    q_jl[k] = q_rot[k] * kvq4_qjl_rademacher(lane * 8 + k);
+  }
+  kvq4_hadamard256_warp8(q_jl, lane);
+}
+
+// Compute this lane's 8-element partial QJL residual dot product for K head `head_idx = koff >> 8`.
+// Summed across 32 lanes via the caller's existing `group_sum<32>(s)`!
+__device__ __forceinline__ float kvq4_dot_qjl_warp8(const uint32_t* qjl_buf, int64_t head_idx,
+                                                    const float (&q_jl)[8], int lane) {
+  const uint32_t* src = qjl_buf + head_idx * static_cast<int64_t>(kKvQjlWordsPerHead);
+  const uint32_t word = __ldg(src + (lane >> 2));
+  const uint32_t bits8 = (word >> ((lane & 3) * 8)) & 0xffu;
+  const float sc = __uint_as_float(__ldg(src + 8));
+  float acc = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float sg = ((bits8 >> k) & 1u) ? 1.0f : -1.0f;
+    acc = fmaf(sg, q_jl[k], acc);
+  }
+  return acc * sc;
 }
 
 // Store one 256-element head row with 128 threads (4 warps x 32 lanes; each lane stores `y0` at `warp*64 + lane`
-// and `y1` at `warp*64 + 32 + lane`), matching `r5_qsa_kvq8_store_row128` calling convention. Zero SMEM, zero barriers.
+// and `y1` at `warp*64 + 32 + lane`), matching `r5_qsa_kvq8_store_row128` calling convention. Optional out `hat0`/`hat1`.
 __device__ __forceinline__ void kvq4_store_row_nohad128(
-    uint8_t* codes, uint8_t* scales, int64_t e0, float x0, float x1, int warp, int lane) {
-  auto store32 = [&](int64_t base, float x) {
+    uint8_t* codes, uint8_t* scales, int64_t e0, float x0, float x1, int warp, int lane,
+    float* hat0 = nullptr, float* hat1 = nullptr) {
+  auto store32 = [&](int64_t base, float x) -> float {
     const float y = isfinite(x) ? x : 0.0f;
     float amax = fabsf(y);
 #pragma unroll
@@ -195,10 +308,13 @@ __device__ __forceinline__ void kvq4_store_row_nohad128(
     if ((lane & 15) == 0) {
       scales[idx >> 4] = sb;
     }
+    return kvq4_e2m1_val14(q) * (s * 16384.0f);
   };
   const int64_t base0 = e0 + static_cast<int64_t>(warp) * 64;
-  store32(base0, x0);
-  store32(base0 + 32, x1);
+  const float h0 = store32(base0, x0);
+  const float h1 = store32(base0 + 32, x1);
+  if (hat0) *hat0 = h0;
+  if (hat1) *hat1 = h1;
 }
 
 // Store one 256-element head row (threadIdx.x = 0..255) into NVFP4 codes + E4M3 scales after 256-pt Hadamard.

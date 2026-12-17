@@ -129,6 +129,10 @@ inline kern::Selection effective_selection_for_kv(const Config& cfg) {
       s.opt_in.push_back("kv_int8");
     } else if (*cfg.kv_mode == KvMode::Q4 && !s.has_disable("kv_q4") && !s.has_opt_in("kv_q4")) {
       s.opt_in.push_back("kv_q4");
+    } else if (*cfg.kv_mode == KvMode::K16V8 && !s.has_disable("kv_k16v8") && !s.has_opt_in("kv_k16v8")) {
+      s.opt_in.push_back("kv_k16v8");
+    } else if (*cfg.kv_mode == KvMode::K8V4 && !s.has_disable("kv_k8v4") && !s.has_opt_in("kv_k8v4")) {
+      s.opt_in.push_back("kv_k8v4");
     }
   }
   return s;
@@ -148,6 +152,16 @@ inline KvMode validate_kv_mode(const kern::Selection& sel, KvMode km) {
     if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_q4_opt) {
       fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
     }
+  } else if (km == KvMode::K16V8) {
+    const bool has_opt = sel.has_opt_in("kv_k16v8") && !sel_is_disabled(sel, "kv_k16v8");
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_opt) {
+      fail("gpu: asymmetric K16+V8 KV cache (kv_k16v8) requires --mode default (non-reproducible) and explicit --opt-in kv_k16v8");
+    }
+  } else if (km == KvMode::K8V4) {
+    const bool has_opt = sel.has_opt_in("kv_k8v4") && !sel_is_disabled(sel, "kv_k8v4");
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_opt) {
+      fail("gpu: asymmetric K8+V4 KV cache (kv_k8v4) requires --mode default (non-reproducible) and explicit --opt-in kv_k8v4");
+    }
   }
   return km;
 }
@@ -164,7 +178,7 @@ inline KvMode resolve_kv_mode(const kern::Selection& sel, std::optional<KvMode> 
   }
   if (const char* ev = std::getenv("VX_KV_DTYPE"); ev && *ev && std::string_view(ev) != "auto") {
     auto p = parse_kv_mode(ev);
-    if (!p.has_value()) fail("gpu: invalid VX_KV_DTYPE={} (expected f16, k32, f32, i8, q4, or auto)", ev);
+    if (!p.has_value()) fail("gpu: invalid VX_KV_DTYPE={} (expected f16, k32, f32, i8, q4, k16v8, k8v4, or auto)", ev);
     return validate_kv_mode(sel, *p);
   }
   for (const auto& f : sel.opt_in) {
@@ -173,11 +187,15 @@ inline KvMode resolve_kv_mode(const kern::Selection& sel, std::optional<KvMode> 
     while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
     const std::string cf = kern::canonical_feature_name(sv);
     if (cf == "kv_q4" && !sel_is_disabled(sel, "kv_q4")) return validate_kv_mode(sel, KvMode::Q4);
+    if (cf == "kv_k8v4" && !sel_is_disabled(sel, "kv_k8v4")) return validate_kv_mode(sel, KvMode::K8V4);
     if (cf == "kv_int8" && !sel_is_disabled(sel, "kv_int8")) return validate_kv_mode(sel, KvMode::Int8);
+    if (cf == "kv_k16v8" && !sel_is_disabled(sel, "kv_k16v8")) return validate_kv_mode(sel, KvMode::K16V8);
     if (cf == "kv_k32" && !sel_is_disabled(sel, "kv_k32")) return validate_kv_mode(sel, KvMode::K32V16);
   }
   if (sel.has_opt_in("kv_q4") && !sel_is_disabled(sel, "kv_q4")) return validate_kv_mode(sel, KvMode::Q4);
+  if (sel.has_opt_in("kv_k8v4") && !sel_is_disabled(sel, "kv_k8v4")) return validate_kv_mode(sel, KvMode::K8V4);
   if (sel.has_opt_in("kv_int8") && !sel_is_disabled(sel, "kv_int8")) return validate_kv_mode(sel, KvMode::Int8);
+  if (sel.has_opt_in("kv_k16v8") && !sel_is_disabled(sel, "kv_k16v8")) return validate_kv_mode(sel, KvMode::K16V8);
   if (sel.has_opt_in("kv_k32") && !sel_is_disabled(sel, "kv_k32")) return validate_kv_mode(sel, KvMode::K32V16);
   if (sel_is_disabled(sel, "kv_fp16")) return KvMode::F32;
   return validate_kv_mode(sel, kDefaultKvMode);
@@ -299,7 +317,8 @@ inline void resolve_max_context(const model::ModelBinding& mb, Config& cfg, uint
                                   : (vram_b >= 15'000'000'000ULL ? 1500e6 : 400e6);
   const KvMode km = resolve_kv_mode(cfg);
   const double kv_pair_b = 0.5 * static_cast<double>(kv_k_bytes_x2(km) + kv_v_bytes_x2(km)) +
-                           (km == KvMode::Int8 ? (4.0 / 64.0) : (km == KvMode::Q4 ? (2.0 / 16.0) : 0.0));
+                           static_cast<double>(kv_k_group_scale_bytes(km) + kv_v_group_scale_bytes(km)) / 64.0 +
+                           (km == KvMode::Q4 ? (static_cast<double>(kKvQjlBytesPerHead) / 256.0) : 0.0);
   int ix_ratio = 16;
   for (int r : hp.compress_ratios)
     if (r > 0) ix_ratio = r;
