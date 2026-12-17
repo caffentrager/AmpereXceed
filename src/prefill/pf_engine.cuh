@@ -1012,10 +1012,20 @@ struct Prefiller::Impl {
     }
     auto align256 = [](size_t b) -> size_t { return (b + 255ull) & ~255ull; };
     if (dev_ok && ws_pol.q8_imma_ws) {
+      // Reuse PA.h (67.1 MiB at s=4096, kmax=8192) which is unused when native Ampere dense kernels skip prep_dense().
+      // Saves 37.75 MiB VRAM AND gives 2x headroom so FP16 X (2B/elem) and acquire_x_f16 succeed at K=8192!
       const size_t q8_x_bytes = align256(s * kmax) + align256(s * (kmax >> 5) * sizeof(float)) + 4096ull;
-      q8_imma_ws = alloc<uint8_t>(q8_x_bytes);
-      ext_q8_ws.base = q8_imma_ws;
-      ext_q8_ws.bytes = q8_x_bytes;
+      const size_t pa_h_bytes = pa_elems * sizeof(__half);
+      if (PA.h && pa_h_bytes >= q8_x_bytes) {
+        q8_imma_ws = nullptr;
+        ext_q8_ws.base = PA.h;
+        ext_q8_ws.bytes = pa_h_bytes;
+      } else {
+        const size_t alloc_b = std::max(q8_x_bytes, align256(s * kmax * sizeof(__half)) + 4096ull);
+        q8_imma_ws = alloc<uint8_t>(alloc_b);
+        ext_q8_ws.base = q8_imma_ws;
+        ext_q8_ws.bytes = alloc_b;
+      }
     }
     // scratch union: hc_ple (normed+mw+sigb), gdn (with Ampere GDN ws & ob2 alias), qsa, moe (with FITQ IMMA ws)
     size_t gdn = 0, qsa = 0, moe = 0, hc_ple = 0;
@@ -1254,6 +1264,7 @@ struct Prefiller::Impl {
     pf_tpep_cublas_invalidate_x(I.cfg.device);
     pb.raw_x = x;
     pb.raw_ldx = ldx;
+    if (pb.h == PA.h) pf_tpep_cublas_invalidate_x(I.cfg.device);
     const bool need_lo = hilo_override >= 0 ? (hilo_override != 0) : eff_hilo();
     pf_prep_x_kernel<<<n, 256, 0, cs>>>(x, ldx, K, n, pb.h, need_lo ? pb.l : nullptr, pb.s, pb.sum);
     VX_CK(cudaGetLastError());
@@ -2708,7 +2719,7 @@ struct Prefiller::Impl {
             R.idx_ev.push_back(idx_e1);
             VX_CK(cudaEventRecord(idx_e0, cs));
           }
-          if (bk.nb > D.ix_top_blocks && cfg.idx_tc && I.cfg.card.cc_major >= 7 && D.ix_heads == 4) {  // v2: certified tensor-core selection (pf_idx.cuh)
+          if (bk.nb > D_qsa.ix_top_blocks && cfg.idx_tc && I.cfg.card.cc_major >= 7 && D.ix_heads == 4) {  // v2: certified tensor-core selection (pf_idx.cuh)
             int& cv = conv[static_cast<size_t>(bk.req) * I.n_qsa + w.ql];
             if (bk.nb > cv) {
               pf_idx_p16_kernel<<<((bk.nb - cv) * 32 + 255) / 256, 256, 0, cs>>>(I.d_slots, bk.req, I.P, w.ql, cv, bk.nb, D, ist, iflag);
@@ -5618,11 +5629,16 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (ws_bytes(s, s) > budget_bytes) continue;
-    int lo = 1, hi = std::max(1, (max_rows + s - 1) / s);  // chunk = min(s x k, max_rows), the largest k that fits
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) / 2;
-      if (ws_bytes(std::min(s * mid, max_rows), s) <= budget_bytes) lo = mid;
-      else hi = mid - 1;
+    int lo = 1;
+    // Only amortize chunk > sub when expert streaming is actually active; on All-VRAM GPUs (link_s_per_pass == 0,
+    // stream_layers == 0), keeping chunk == sub (R.nsub == 1) saves hyper VRAM and keeps fuse_moe_next_norm ON at 16K+!
+    if (link_s_per_pass > 0.0 || stream_layers > 0) {
+      int hi = std::max(1, (max_rows + s - 1) / s);  // chunk = min(s x k, max_rows), the largest k that fits
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (ws_bytes(std::min(s * mid, max_rows), s) <= budget_bytes) lo = mid;
+        else hi = mid - 1;
+      }
     }
     const int c = std::min(s * lo, max_rows);
     const double first = stream_layers > 0 ? link_s_per_pass / stream_layers : 0.0;  // a pass waits for its first layer

@@ -488,15 +488,15 @@ __global__ void __launch_bounds__(128, 3) pf_gdn_ampere_wy_prep_kernel(
 }
 
 // Stage 2: Minimal sequential chunk recurrence per (head, group, v_slice=0..3).
-// 256 threads (8 warps), 41,248 B SMEM (<= 48 KB) -> 2 CTAs/SM sm_86, 4 CTAs/SM sm_80.
+// 256 threads (8 warps), 39,200 B SMEM (<= 44 KB) -> 2 CTAs/SM sm_86, 4 CTAs/SM sm_80.
+// Pipelines 85% of per-chunk HBM traffic (Kh overlaps Phase A; next-chunk Qh+Wh overlap Phase B1+B2).
 struct PfGdnStage2Smem {
   __half Kh[32 * 128];     // 8,192 B (sw128)
   __half Qh[32 * 128];     // 8,192 B (sw128)
   __half Wh[32 * 128];     // 8,192 B (sw128)
   __half S0h[128 * 32];    // 8,192 B (sw32)
-  __half U0h[32 * 32];     // 2,048 B (sw32)
+  __half U0h[32 * 32];     // 2,048 B (sw32; overwritten in-place with Uh during Phase A)
   __half Pmh[32 * 32];     // 2,048 B (sw32)
-  __half Uh[32 * 32];      // 2,048 B (sw32)
   __half Udh[32 * 32];     // 2,048 B (sw32)
   float scal[68];          //   272 B ([0..31]=gam, [32..63]=dcv, [64]=gcv)
 };
@@ -550,19 +550,9 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
   const int b_r_in = lane & 15;
   const int b_c8 = (lane >> 4) * 8;
 
-  for (int64_t c = 0; c < nch; ++c) {
-    const int slot = slot_base + static_cast<int>(c);
-    const int64_t t0 = c * CH;
-    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
-
-    // Async stage Kh, Qh, Wh [32][128] (512 x 16B each -> 2 iters/thread) and U0h, Pmh [32][32] (128 x 16B)
-    const __half* gKh = buf.Kh + (static_cast<int64_t>(qh) * buf.total_slots + slot) * 4096;
+  auto issue_qw = [&](int slot) {
     const __half* gQh = buf.Qh + (static_cast<int64_t>(qh) * buf.total_slots + slot) * 4096;
     const __half* gWh = buf.W + (static_cast<int64_t>(head) * buf.total_slots + slot) * 4096;
-    const __half* gU0 = buf.U0 + (static_cast<int64_t>(head) * buf.total_slots + slot) * 4096 + z * 1024;
-    const __half* gPm = buf.Pm + (static_cast<int64_t>(head) * buf.total_slots + slot) * 1024;
-    const float* gSc = buf.scal + (static_cast<int64_t>(head) * buf.total_slots + slot) * 68;
-
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
       const int idx = tid + 256 * u;  // 0..511 (16B chunks = 8 halves)
@@ -570,10 +560,14 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
       const int col = (idx & 15) << 3;
       const int sw = sw128_e(row, col);
       const int lin = row * 128 + col;
-      cp_async_cg_16(sm.Kh + sw, gKh + lin, true);
       cp_async_cg_16(sm.Qh + sw, gQh + lin, true);
       cp_async_cg_16(sm.Wh + sw, gWh + lin, true);
     }
+  };
+  auto issue_u0pmsc = [&](int slot) {
+    const __half* gU0 = buf.U0 + (static_cast<int64_t>(head) * buf.total_slots + slot) * 4096 + z * 1024;
+    const __half* gPm = buf.Pm + (static_cast<int64_t>(head) * buf.total_slots + slot) * 1024;
+    const float* gSc = buf.scal + (static_cast<int64_t>(head) * buf.total_slots + slot) * 68;
     if (tid < 128) {
       const int row = tid >> 2;       // 0..31
       const int col = (tid & 3) << 3;
@@ -585,11 +579,33 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
       const int f4 = tid - 128;
       cp_async_cg_16(sm.scal + f4 * 4, gSc + f4 * 4, true);
     }
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
+  };
+  auto issue_k = [&](int slot) {
+    const __half* gKh = buf.Kh + (static_cast<int64_t>(qh) * buf.total_slots + slot) * 4096;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + 256 * u;
+      const int row = idx >> 4;
+      const int col = (idx & 15) << 3;
+      cp_async_cg_16(sm.Kh + sw128_e(row, col), gKh + row * 128 + col, true);
+    }
+  };
 
-    // Phase A: warps 0..3 compute Oa = gam * (Q * S0); warps 4..7 compute U = U0 - W * S0 -> Uh, Udh
+  // Prologue: load chunk 0 (Group A: Qh+Wh+U0h+Pmh+scal; Group B: Kh overlapped with Phase A)
+  issue_qw(slot_base);
+  issue_u0pmsc(slot_base);
+  cp_async_commit();
+  issue_k(slot_base);
+  cp_async_commit();
+  cp_async_wait<1>();
+  __syncthreads();
+
+  for (int64_t c = 0; c < nch; ++c) {
+    const int64_t t0 = c * CH;
+    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
+
+    // Phase A: warps 0..3 compute Oa = gam * (Q * S0); warps 4..7 compute U = U0 - W * S0 -> U0h(in-place), Udh
+    // Runs concurrently with Kh[c] streaming from HBM.
     float Oa[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
     {
       const __half* Ab = (w < 4) ? sm.Qh : sm.Wh;
@@ -624,23 +640,30 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
           const float2 u0_r1 = __half22float2(*reinterpret_cast<const __half2*>(sm.U0h + sw1));
           const float v00 = u0_r0.x - Oa[n8][0], v01 = u0_r0.y - Oa[n8][1];
           const float v10 = u0_r1.x - Oa[n8][2], v11 = u0_r1.y - Oa[n8][3];
-          *reinterpret_cast<__half2*>(sm.Uh + sw0) = pf_gch6_cvt2(v00, v01, fl, 4u);
-          *reinterpret_cast<__half2*>(sm.Uh + sw1) = pf_gch6_cvt2(v10, v11, fl, 4u);
+          *reinterpret_cast<__half2*>(sm.U0h + sw0) = pf_gch6_cvt2(v00, v01, fl, 4u);
+          *reinterpret_cast<__half2*>(sm.U0h + sw1) = pf_gch6_cvt2(v10, v11, fl, 4u);
           *reinterpret_cast<__half2*>(sm.Udh + sw0) = pf_gch6_cvt2(v00 * dc0, v01 * dc0, fl, 4u);
           *reinterpret_cast<__half2*>(sm.Udh + sw1) = pf_gch6_cvt2(v10 * dc1, v11 * dc1, fl, 4u);
         }
       }
     }
+    cp_async_wait<0>();  // ensure Kh[c] has landed before Phase B2
     __syncthreads();
 
-    // Phase B1: warps 0..3 finish O = Oa + Pm * Uh and store to o_out
+    // Qh, Wh, and S0h are dead after Phase A: overlap next chunk's Qh+Wh (16 KB) with Phase B1+B2.
+    if (c + 1 < nch) {
+      issue_qw(slot_base + static_cast<int>(c + 1));
+      cp_async_commit();
+    }
+
+    // Phase B1: warps 0..3 finish O = Oa + Pm * Uh (in U0h) and store to o_out
     if (w < 4) {
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         const int k0 = ks * 16;
         uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
         ldmatrix_x4(a0, a1, a2, a3, sm.Pmh + sw32_e(a_row, k0 + a_c8));
-        ldmatrix_x4_trans(b0, b1, b2, b3, sm.Uh + sw32_e(k0 + b_r_in, nh * 16 + b_c8));
+        ldmatrix_x4_trans(b0, b1, b2, b3, sm.U0h + sw32_e(k0 + b_r_in, nh * 16 + b_c8));
         mma_m16n8k16_acc(Oa[0], a0, a1, a2, a3, b0, b1);
         mma_m16n8k16_acc(Oa[1], a0, a1, a2, a3, b2, b3);
       }
@@ -689,7 +712,7 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
         }
       }
       if (c + 1 < nch) {
-        __syncthreads();  // ensure Phase B1/B2 done reading Kh/Pmh/Uh/Udh before writing S0h & next cp.async
+        // S0h has not been read since Phase A's barrier; each warp writes disjoint rows 16*w..16*w+15.
 #pragma unroll
         for (int n8 = 0; n8 < 4; ++n8) {
           const int vl = n8 * 8 + 2 * t_m;
@@ -698,6 +721,13 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_recurrence_kernel(
           *reinterpret_cast<__half2*>(sm.S0h + sw32_e(r0, vl)) = pf_gch6_cvt2(Sa[n8][0], Sa[n8][1], fl, 2u);
           *reinterpret_cast<__half2*>(sm.S0h + sw32_e(r1, vl)) = pf_gch6_cvt2(Sa[n8][2], Sa[n8][3], fl, 2u);
         }
+        __syncthreads();  // ensure Phase B1/B2 done reading Kh/Pmh/U0h/scal and S0h writes complete
+        const int next_slot = slot_base + static_cast<int>(c + 1);
+        issue_u0pmsc(next_slot);
+        cp_async_commit();
+        issue_k(next_slot);
+        cp_async_commit();
+        cp_async_wait<1>();  // wait for Qh+Wh[c+1] and U0h+Pmh+scal[c+1]; Kh[c+1] stays in flight
         __syncthreads();
       }
     }

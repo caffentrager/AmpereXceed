@@ -1097,7 +1097,14 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
   const float* S = p.gdn_state + ((static_cast<int64_t>(rs.state) * p.n_gdn + gl) * d.v_heads + head) * d.kd * d.vd;
   float* dst = bak + (static_cast<int64_t>(rs.state) * d.v_heads + head) * d.kd * d.vd;
   const int total = d.kd * d.vd;
-  for (int idx = threadIdx.x; idx < total; idx += blockDim.x) dst[idx] = S[idx];
+  if ((total & 3) == 0) {
+    const int n4 = total >> 2;
+    const float4* S4 = reinterpret_cast<const float4*>(S);
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    for (int idx = threadIdx.x; idx < n4; idx += blockDim.x) dst4[idx] = S4[idx];
+  } else {
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) dst[idx] = S[idx];
+  }
 }
 
 [[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_fallback_loop_kernel(

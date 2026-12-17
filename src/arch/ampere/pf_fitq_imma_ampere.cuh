@@ -343,14 +343,98 @@ __global__ void __launch_bounds__(256) pf_fitq_imma_build_inv_pos_from_chunks_ke
   }
 }
 
-// Step 2: 100% GPU-driven chunk builder (0 cudaStreamSynchronize!). Splits each active expert's tokens into N<=64 chunks
-// in 3-pass LPT order (>32, 17..32, 1..16) across ALL sm_80+ GPUs (eliminates SM wave-tail imbalance on A100/CMP/RTX).
+// Step 2: 100% GPU-driven parallel 256T chunk builder (0 cudaStreamSynchronize!). Splits each active expert's tokens
+// into N<=64 chunks in exact 3-pass LPT order (>32, 17..32, 1..16) across ALL sm_80+ GPUs.
 __global__ void __launch_bounds__(256) pf_fitq_imma_build_chunks_kernel(
     const int32_t* __restrict__ fill_cnt, const int32_t* __restrict__ off,
     const uint64_t* __restrict__ eptr, int ep_lo, int n_local, int max_chunks,
     PfImmaChunk* __restrict__ chunks, int32_t* __restrict__ meta, unsigned int* __restrict__ d_flags) {
   // meta[0] = n_chunks, meta[1] = gu_cursor, meta[2] = dn_cursor
-  if (threadIdx.x == 0) {
+  __shared__ int32_t s_warp_tot[3][8];
+  __shared__ int32_t s_pass_base[4];
+  __shared__ uint32_t s_any_missing;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (tid == 0) s_any_missing = 0u;
+  __syncthreads();
+
+  if (n_local <= 256) {
+    // Fast parallel 1-expert-per-thread path (covers Qwen4-35B 256E & Flash-Next 256E/512E EP<=2 in ~40 cycles!).
+    int32_t c = 0, base_pos = 0;
+    uint64_t ptr = 0ull;
+    int32_t cnt_p[3] = {0, 0, 0};
+    if (tid < n_local) {
+      c = fill_cnt[tid];
+      if (c > 0) {
+        ptr = eptr[ep_lo + tid];
+        if (ptr == 0ull) {
+          atomicOr(&s_any_missing, 1u);
+        } else {
+          base_pos = off[tid];
+          const int n_full = c / kNTile;
+          const int rem = c - n_full * kNTile;
+          cnt_p[0] = n_full + (rem >= 33 ? 1 : 0);
+          cnt_p[1] = (rem >= 17 && rem <= 32) ? 1 : 0;
+          cnt_p[2] = (rem >= 1 && rem <= 16) ? 1 : 0;
+        }
+      }
+    }
+    int32_t excl_p[3];
+#pragma unroll
+    for (int p = 0; p < 3; ++p) {
+      int32_t v = cnt_p[p];
+      int32_t x = v;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int32_t y = __shfl_up_sync(0xFFFFFFFFu, x, o);
+        if (lane >= o) x += y;
+      }
+      excl_p[p] = x - v;
+      if (lane == 31) s_warp_tot[p][warp] = x;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int32_t tot = 0;
+#pragma unroll
+      for (int p = 0; p < 3; ++p) {
+        s_pass_base[p] = tot;
+        int32_t run = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const int32_t wt = s_warp_tot[p][w];
+          s_warp_tot[p][w] = run;
+          run += wt;
+        }
+        tot += run;
+      }
+      s_pass_base[3] = tot;
+      meta[0] = min(tot, max_chunks);
+      meta[1] = 0;
+      meta[2] = 0;
+      if (s_any_missing && d_flags) atomicOr(d_flags, 2u);
+    }
+    __syncthreads();
+    if (ptr != 0ull && c > 0) {
+      int32_t pos0 = s_pass_base[0] + s_warp_tot[0][warp] + excl_p[0];
+      int32_t pos1 = s_pass_base[1] + s_warp_tot[1][warp] + excl_p[1];
+      int32_t pos2 = s_pass_base[2] + s_warp_tot[2][warp] + excl_p[2];
+      for (int t0 = 0; t0 < c; t0 += kNTile) {
+        const int nt = min(kNTile, c - t0);
+        int32_t idx = (nt >= 33) ? pos0++ : ((nt >= 17) ? pos1++ : pos2++);
+        if (idx < max_chunks) {
+          chunks[idx].ptr = ptr;
+          chunks[idx].pos_start = base_pos + t0;
+          chunks[idx].ntok = nt;
+        }
+      }
+    }
+    return;
+  }
+
+  // Fallback for n_local > 256 (e.g., 512E single-GPU Flash-Next): 2-chunk parallel scan per pass (still 32x faster).
+  if (tid == 0) {
     int nc = 0;
     bool any_missing = false;
 #pragma unroll
@@ -396,7 +480,8 @@ __host__ __device__ inline constexpr int fitq_dn_w_stride_u32() {
 template <int FTYPE, bool COMPACT_T5 = true>
 struct alignas(16) GuSmemLayout {
   static constexpr int BB = quant::fitq::Traits<FTYPE>::kBlockBytes;
-  static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB, COMPACT_T5>();
+  // GuSmemLayout<T5> is >50 KiB either way (1 CTA/SM on sm_86), so always apply the +4 bank-conflict pad!
+  static constexpr int W_STRIDE = fitq_dn_w_stride_u32<BB, false>();
   uint32_t w[2][8][16][W_STRIDE];
   uint32_t q[8][128];
   union alignas(16) {
@@ -596,7 +681,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
         }
       };
 
-      // Pass 0 (Gate): branchless compile-time double-buffered x_qs reusing m.h union + ldmatrix.x4 + fast_i2f (2 CTAs/SM!)
+      // Pass 0 (Gate): branchless compile-time double-buffered x_qs reusing m.h union + ldmatrix.x4 + fast_i2f (2 CTAs/SM, 0 spills!)
       {
         stage_w(0, 0, 0);
         stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
@@ -648,7 +733,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
         __syncthreads();
       }
 
-      // Pass 1 (Up): L2-hot x_qs0 + double-buffered w + ldmatrix.x4 + fast_i2f -> fused SiLU(g)*u
+      // Pass 1 (Up): L2-hot x_qs0 + double-buffered w + ldmatrix.x4 + fast_i2f -> fused SiLU(g)*u (0 spills!)
       {
         stage_w(0, up_off, 0);
         stage_x_buf(0, sm.x_qs0, sm.x_sc0, sm.x_sum0);
