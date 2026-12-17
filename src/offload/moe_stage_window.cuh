@@ -1677,7 +1677,7 @@ MoeStage::FixedLossBinding MoeStage::fixed_loss_binding() const {
       b.tail_mode != s.cfg.tail_mode || b.tail_where != s.cfg.tail_where)
     return b;
   // This certifies fixed masks only. Dynamic pruning policies cannot present a fixed-loss certificate (except tail_depth with gate_elide).
-  if ((!s.cfg.gate_elide && s.cfg.tail_depth >= 0) || s.cfg.union_cap >= 0 || s.cfg.mass_k > 0.f) return b;
+  if ((!s.cfg.gate_elide && s.cfg.tail_depth >= 0) || s.cfg.union_cap >= 0 || s.cfg.mass_k > 0.f || s.cfg.route_tau > 0.f) return b;
   // It does not lift request/window-tail or cache-route tier policy guards unless VX_S5_WINDOW_TAIL enables window tail.
   const char* s_wt = std::getenv("VX_S5_WINDOW_TAIL");
   const int wt_val = (s_wt && *s_wt) ? std::atoi(s_wt) : 0;

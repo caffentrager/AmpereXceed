@@ -10,6 +10,7 @@
 // for reports only. An entry's precision grade is determined by its reference-check measurement (Verdict), not how the
 // kernel was built; an entry nobody has checked is Unverified and stays out of every selection but a verification run.
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -110,6 +111,17 @@ struct Verdict {
   double flips_per_1k = -1;        // -1 = not measured
 };
 
+struct ModePreset {
+  Mode mode = Mode::Default;
+  bool fast_preset = false;     // --mode fast (bundles pf_hi, pf_far, pf_lastdead, relax; individually overridable)
+  bool lossless_alias = false;  // --mode lossless (Mode::Exact + kcheck_compat lossless formats on Ampere/sm_80+)
+};
+
+// Parse mode string ("exact" | "lossless" | "reproducible" | "default" | "fast").
+ModePreset parse_mode_preset(std::string_view raw, std::string_view label = "--mode");
+// Resolve effective mode string: explicit CLI value > VX_MODE env var > fallback.
+std::string resolve_mode_string(const std::optional<std::string>& cli_mode, std::string_view fallback = "default");
+
 struct Selection {
   Mode mode = Mode::Exact;
   std::vector<std::string> opt_in;  // lossy features the user switched on (Entry::feature)
@@ -119,9 +131,18 @@ struct Selection {
   // (op, format) use one bit class per mode
   std::vector<std::string> disable;
   bool require_batch_invariance = false;  // Default with s3:repro=1 keeps Default lossy policy, but requires batch-invariant R arithmetic
+  bool fast_preset = false;               // --mode fast bundle enabled (individually overridable via --disable / --no-relax / --pf-*)
+  bool lossless_preset = false;           // --mode lossless: Mode::Exact with kcheck-verified lossless format-completeness fallback (FITQ/NL4/etc.)
+  float route_tau = 0.0f;                 // --route-tau F / VX_ROUTE_TAU (0 = off; dynamic gate drop w_k < tau * sum(w))
+  int pf_far_topk = -1;                   // --pf-far-topk N (-1 = env/default, 0 = force off, >0 = explicit far top-k)
+  int pf_far_near = -1;                   // --pf-far-near N (-1 = env/default, >=0 = explicit protected tail tokens)
+  int pf_lastdead = -1;                   // --pf-lastdead 0|1 (-1 = env/preset, 0 = force off, 1 = force on)
   bool has_opt_in(std::string_view feat) const;
   bool has_disable(std::string_view feat, bool include_wildcards = true) const;
 };
+
+// Apply parsed ModePreset to Selection (sets mode / fast_preset / lossless_preset and injects un-disabled fast bundle opt-ins).
+void apply_mode_preset(Selection& sel, const ModePreset& preset);
 
 inline constexpr uint32_t kAnyFormat = 0xffffffffu;
 // The KV store (op "kv") is graded per (K, V) element-type pair: format = kKvTag | K type << 8 | V type, with

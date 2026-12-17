@@ -234,7 +234,7 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     if (in.allow_kv_int8 && !in.kv_explicit && p.kv_mode == KvMode::F16 && in.kv_int8_bytes > 0 &&
         in.kv_int8_bytes < in.kv_fp16_bytes) {
       const bool save_material = (in.kv_fp16_bytes - in.kv_int8_bytes) >= 32'000'000ULL;
-      if (overflows_non_expert() || kv_f16_share > 0.08 || (experts_squeezed(0.25) && save_material)) {
+      if (overflows_non_expert() || kv_f16_share > 0.14 || (experts_squeezed(0.25) && save_material)) {
         p.kv_mode = KvMode::Int8;
         p.max_rung_applied = std::max(p.max_rung_applied, 3);
       }
@@ -441,7 +441,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   };
 
   const char* auto_vp_env = std::getenv("VX_AUTO_VRAM_PLAN");
-  const bool auto_vp_on = auto_vp_env ? (std::atoi(auto_vp_env) != 0) : true;
+  const bool auto_vp_lossless = auto_vp_env && spec::dflash2::iequals_ascii(auto_vp_env, "lossless");
+  const bool auto_vp_on = auto_vp_env ? (auto_vp_lossless || std::atoi(auto_vp_env) != 0) : true;
   if (!auto_vp_on || opts.avail_vram_bytes == 0) {
     // Still report explicit VX_DENSE_RQ / VX_HEAD_RQ savings & adjusted stage_d2_hint for KV budget, S3 reserve, and BackendInfo.
     if (res.dense_rq_explicit && allow_dense_rq && exp_dense_rq != DenseRqAuto::None) {
@@ -537,10 +538,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.exact_mode = exact_mode;
   vbi.reproducible = reproducible;
   vbi.has_tier_ssd = opts.has_tier_ssd;
-  vbi.allow_kv_int8 = !sel.has_disable("kv_int8");
-  vbi.allow_kv_q4 = !sel.has_disable("kv_q4");
-  vbi.allow_dense_rq = allow_dense_rq;
-  vbi.allow_head_rq = allow_head_rq;
+  vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
+  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
+  vbi.allow_dense_rq = allow_dense_rq && !auto_vp_lossless;
+  vbi.allow_head_rq = allow_head_rq && !auto_vp_lossless;
   bool d2_use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) d2_use_q8 = (std::atoi(q8) != 0);
   vbi.allow_draft_q4 = d2_use_q8 && (vbi.cc_major >= 7);

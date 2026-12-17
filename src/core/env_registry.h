@@ -15,7 +15,12 @@ struct PublicEnvVar {
 };
 
 inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
-    {"VX_DEFAULT_RELAX", "1", "precision", "Enable default-on greedy relaxed acceptance (0 disables, equivalent to --no-relax)."},
+    {"VX_MODE", "default", "precision", "Default runtime precision/acceleration mode preset (default|exact|lossless|reproducible|fast) when --mode is omitted."},
+    {"VX_DEFAULT_RELAX", "0", "precision", "Enable greedy relaxed acceptance in default mode (0=strictly lossless default, 1=R=0.30/prose=0.10; auto-enabled in --mode fast)."},
+    {"VX_ROUTE_TAU", "0", "precision", "Dynamic MoE routing gate weight threshold w_k < tau * sum(w) (0 disables; top-1 preserved; rejected in exact/lossless/reproducible)."},
+    {"VX_PF_FAR_TOPK", "", "prefill", "Override far-context prefill MoE top-k when pf_far is active (0 disables far pruning; empty uses default 4 or CLI --pf-far-topk)."},
+    {"VX_PF_FAR_KEEP", "", "prefill", "Override protected near-tail token count for far-context prefill MoE pruning (empty uses default 4096 or CLI --pf-far-near)."},
+    {"VX_PF_LASTDEAD", "0", "prefill", "Skip unused non-logit rows on the terminal layer during prefill (1 enables; auto-enabled in --mode fast unless overridden)."},
     {"VX_LANG_GUARD", "off", "generation", "Prompt-aware script guard mode (off|auto|force) applied across target and drafter heads."},
     {"VX_BAN_MASK", "", "generation", "Path to custom token ban-mask file applied across target and drafter heads."},
     {"VX_KV_DTYPE", "f16", "memory", "Runtime KV cache precision (f16|k32|f32|i8|q4|auto; exact mode enforces f32)."},

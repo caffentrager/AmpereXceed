@@ -1115,64 +1115,38 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
     kpg[tid] = pg;
   }
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
-  if constexpr (KvTypes<KM>::is_int8) {
-    int2 q_i8[QG];
-    float q_sc[QG];
+  float qv[QG][8];
+#pragma unroll
+  for (int h = 0; h < QG; ++h) {
+    const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
+    const float4 a = __ldg(qp), b = __ldg(qp + 1);
+    qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
+  }
+  __syncthreads();
+  for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
+    const int t2 = t + 8 < nt ? t + 8 : t;
+    float kf[8], kg[8];
+    if constexpr (KvTypes<KM>::is_int8) {
+      kern::kvq8_load8(kpg[t] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t] ? p.k_scale : sc.k_scale, koff[t] + 8 * lane, kf);
+      kern::kvq8_load8(kpg[t2] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t2] ? p.k_scale : sc.k_scale, koff[t2] + 8 * lane, kg);
+    } else if constexpr (KvTypes<KM>::is_q4) {
+      kern::kvq4_load8(kpg[t] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t] + 8 * lane, kf);
+      kern::kvq4_load8(kpg[t2] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t2] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t2] + 8 * lane, kg);
+    } else {
+      using KT = typename KvTypes<KM>::k_t;
+      kern::dense::kv_load8((kpg[t] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t] + 8 * lane, kf);
+      kern::dense::kv_load8((kpg[t2] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t2] + 8 * lane, kg);
+    }
 #pragma unroll
     for (int h = 0; h < QG; ++h) {
-      const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-      const float4 a = __ldg(qp), b = __ldg(qp + 1);
-      float qf[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-      kern::kvq8_quant_q_sub64(qf, q_i8[h], q_sc[h]);
-    }
-    __syncthreads();
-    for (int t = w; t < nt; t += 16) {
-      const int t2 = t + 8 < nt ? t + 8 : t;
-      uint2 kr0, kr1;
-      float ks0, ks1;
-      kern::kvq8_load8_raw(kpg[t] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t] ? p.k_scale : sc.k_scale, koff[t] + 8 * lane, kr0, ks0);
-      kern::kvq8_load8_raw(kpg[t2] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t2] ? p.k_scale : sc.k_scale, koff[t2] + 8 * lane, kr1, ks1);
+      float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
 #pragma unroll
-      for (int h = 0; h < QG; ++h) {
-        const float s = kern::kvq8_dot_dp4a_sub64(q_i8[h], q_sc[h], kr0, ks0);
-        const float u = kern::kvq8_dot_dp4a_sub64(q_i8[h], q_sc[h], kr1, ks1);
-        if (lane == h) {
-          scs[h][t] = s * scale;
-          if (t2 != t) scs[h][t2] = u * scale;
-        }
-      }
-    }
-  } else {
-    float qv[QG][8];
-#pragma unroll
-    for (int h = 0; h < QG; ++h) {
-      const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-      const float4 a = __ldg(qp), b = __ldg(qp + 1);
-      qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
-    }
-    __syncthreads();
-    for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
-      const int t2 = t + 8 < nt ? t + 8 : t;
-      float kf[8], kg[8];
-      if constexpr (KvTypes<KM>::is_q4) {
-        kern::kvq4_load8(kpg[t] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t] + 8 * lane, kf);
-        kern::kvq4_load8(kpg[t2] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t2] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t2] + 8 * lane, kg);
-      } else {
-        using KT = typename KvTypes<KM>::k_t;
-        kern::dense::kv_load8((kpg[t] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t] + 8 * lane, kf);
-        kern::dense::kv_load8((kpg[t2] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t2] + 8 * lane, kg);
-      }
-#pragma unroll
-      for (int h = 0; h < QG; ++h) {
-        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
-        s = kern::group_sum<32>(s);
-        u = kern::group_sum<32>(u);
-        if (lane == h) {
-          scs[h][t] = s * scale;
-          if (t2 != t) scs[h][t2] = u * scale;
-        }
+      for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+      s = kern::group_sum<32>(s);
+      u = kern::group_sum<32>(u);
+      if (lane == h) {
+        scs[h][t] = s * scale;
+        if (t2 != t) scs[h][t2] = u * scale;
       }
     }
   }

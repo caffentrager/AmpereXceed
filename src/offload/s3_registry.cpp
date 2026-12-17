@@ -298,6 +298,8 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                      Lossy::OptIn, 0.0, "Measured 16 GB PCIe x8 IQ3_S decode screen (union_cap=96): -11.2% throughput regression -> OptIn"},
            OptInCand{"s3_mass_k", "mass-k", "Per-row original-rank prefix reaching routed mass p, no renormalisation", true,
                      Lossy::OptIn, 0.0, "Measured 16 GB PCIe x8 IQ3_S decode screen (mass_k=0.92): -1.34% throughput regression -> OptIn"},
+           OptInCand{"s3_route_tau", "route-tau", "Per-row routing gate weight threshold w_k < tau * sum(w) (top-1 preserved, no renormalisation)", true,
+                     Lossy::OptIn, 0.0, "Dynamic routing gate threshold (--route-tau / VX_ROUTE_TAU) -> OptIn only (--opt-in route-tau)"},
            OptInCand{"s3_late_join", "late-join", "Deadline-bounded CPU-lane late join elision (s3:late=1)", false,
                      Lossy::OptIn, 0.0, "Deadline-bounded CPU-lane late join -> OptIn only (--opt-in late-join)"},
            OptInCand{"s3_tail_defer", "tail-defer", "Cross-layer deferred injection of tail-skipped experts (s3:tail_defer=1)", false,

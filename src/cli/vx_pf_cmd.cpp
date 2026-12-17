@@ -36,6 +36,7 @@
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
 
 namespace vx {
 namespace {
@@ -255,11 +256,12 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
-  const std::string m = get(o, "mode", "default");
-  if (m == "exact") c.sel.mode = kern::Mode::Exact;
-  else if (m == "reproducible") c.sel.mode = kern::Mode::Reproducible;
-  else if (m == "default") c.sel.mode = kern::Mode::Default;
-  else fail("--mode {}: exact, reproducible or default", m);
+  const std::string m = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   c.sel.verify = has(o, "verify") && get(o, "verify", "1") != "0";
   const std::string dis = get(o, "disable", "");
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), dis, has(o, "disable"));
@@ -286,6 +288,8 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
       c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
     }
   if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
+  serve::apply_cli_selection_overrides(o, c.sel);
+  kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   kern::validate_lossy_env_gates(c.sel, true);
   probe::Result pr;
@@ -335,6 +339,10 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel, const kern::Ca
   const std::string at = get(o, "attn", "tc");
   if (at != "tc" && at != "simt") fail("--attn {}: tc or simt", at);
   p.attn_tc = at == "tc";
+  p.far_topk = sel.pf_far_topk;
+  p.far_near = sel.pf_far_near;
+  p.last_dead = sel.pf_lastdead;
+  p.route_tau = sel.route_tau;
   return p;
 }
 

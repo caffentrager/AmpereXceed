@@ -120,7 +120,7 @@ namespace vx::offload {
     D.tail_depth = cfg.tail_depth; D.tail_depth_rank = cfg.tail_depth_rank;
     D.tail_depth_vram_rank = cfg.tail_depth_vram_rank;
     D.no_demand_land = cfg.no_demand_land ? 1 : 0;
-    D.union_cap = cfg.union_cap; D.mass_k = cfg.mass_k;
+    D.union_cap = cfg.union_cap; D.mass_k = cfg.mass_k; D.route_tau = cfg.route_tau;
     D.protected_at_plan = {};  // frozen BEFORE cold seed clearing
     D.global_layer_begin = cfg.global_layer_begin;
     D.topk = nullptr;
@@ -1443,7 +1443,7 @@ namespace vx::offload {
     if (!all_vram_static) build_cpu_copies(is_static);
     avs_switch = vx_s7_opt_on() && !all_vram_static && (cfg.ws_lend || cfg.grow_margin_mb >= 0) && !cfg.tier && !cfg.reproducible &&
                  (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place && !cfg.pull_async &&
-                 !cfg.pf_slots && cfg.pred == PredMode::Off && !ssd_pf_on && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner &&
+                 !cfg.pf_slots && cfg.pred == PredMode::Off && !ssd_pf_on && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner &&
                  !(cfg.tail_rank >= 0 && cfg.tail_mode == 0) && !cfg.late_join &&
                  !slog && !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer && !source_window;
     if (const char* s = std::getenv("VX_S3_AVS_SWITCH"); s && std::atoi(s) == 0) avs_switch = false;
@@ -2769,7 +2769,7 @@ namespace vx::offload {
                          ra.sh_logit_mut, ra.shg_w, ra.shg_type, ra.fitq_xq};
     // Select the lean kernel instance (omitting Tree pruning, dynamic pruning rules, drain records, tier gates, and tail_where)
     // whenever none of them is on for this launch
-    const bool lean_rest = cfg.union_cap < 0 && !(cfg.mass_k > 0.f) && cfg.tail_where == 0 &&
+    const bool lean_rest = cfg.union_cap < 0 && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && cfg.tail_where == 0 &&
                            !D.drain_records && !D.source_window && !D.tier_error_device;
     const bool lean = !v.prune.n && lean_rest;
     // a6 bit 16: speculative Tree windows attach the prune view (where prune_n is 0

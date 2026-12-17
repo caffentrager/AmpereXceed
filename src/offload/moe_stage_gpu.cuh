@@ -220,6 +220,7 @@ struct Dev {
   int tail_depth, tail_depth_rank, tail_depth_vram_rank, union_cap;
   int no_demand_land;
   float mass_k;
+  float route_tau;
   int global_layer_begin;
   loss::ProtectedView protected_at_plan;  // typed immutable model-global slice
   const uint8_t* topk;        // P3 per-layer top-k cap: [NL] cells of rank >= topk[l] dropped; nullptr = off
@@ -1252,6 +1253,8 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
         why = loss::Reason::Depth;
     }
     if (why == loss::Reason::Compute && D.mass_k > 0.f && rank >= s_mass_keep[r]) why = loss::Reason::Mass;
+    if (why == loss::Reason::Compute && D.route_tau > 0.f && loss_policy::tau_drop_slot(wts + r * NU, NU, rank, D.route_tau))
+      why = loss::Reason::Mass;
     if (why == loss::Reason::Tail && D.tdef && l == D.NL - 1) why = loss::Reason::Compute;  // no later layer: computed here
     s_reason[c] = why;
     if (D.dq) D.dq_cell[static_cast<int64_t>(l % D.def_nb) * D.MR * NU + c] = -1;  // : queue slots taken below
@@ -2245,6 +2248,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   const bool p1_ready = kLean || D.p1_rank < 0 || (D.p1_window && D.p1_window[1] && D.p1_window[0] == ep);
   // Dynamic pruning rules and tail_where (compile-time false in kLean)
   const bool k_depth = D.tail_depth >= 0, k_union = !kLean && D.union_cap >= 0, k_mass = !kLean && D.mass_k > 0.f;
+  const bool k_tau = !kLean && D.route_tau > 0.f;
   const bool k_where = !kLean && D.tail_where != 0;
   if (k_mass && e < R) s_mass_keep[e] = loss_policy::mass_keep(s_wt + e * NU, NU, D.mass_k);
   const int eff_tr = (!(D.all_vram_static || avs_rt_on(D)) && D.tail_mode == 2 && D.flags && D.flags->eff_tail_rank >= -1)
@@ -2296,6 +2300,8 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       }
     }
     if (why == loss::Reason::Compute && k_mass && rank >= s_mass_keep[r]) why = loss::Reason::Mass;
+    if (why == loss::Reason::Compute && k_tau && loss_policy::tau_drop_slot(s_wt + r * NU, NU, rank, D.route_tau))
+      why = loss::Reason::Mass;
     s_reason[c] = why;
   }
   __syncthreads();

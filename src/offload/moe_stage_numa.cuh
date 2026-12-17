@@ -301,14 +301,14 @@ struct MoeStage::Impl {
     return !s || !*s || std::atoi(s) != 0;
   }
   bool all_vram_static_fast() const {  // per window (host work, S7 CPU-window handoff, stats): static at load or now
-    return (all_vram_static || avs_now) && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+    return (all_vram_static || avs_now) && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner && !slog &&
            !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
            !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
              prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
            !source_window;
   }
   bool static_at_load() const {  // Graph-capture static state (runtime-switched stages capture dynamic graphs)
-    return all_vram_static && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+    return all_vram_static && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner && !slog &&
            !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
            !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
              prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
@@ -507,10 +507,11 @@ struct MoeStage::Impl {
     check_formats();
     build_geometry();
     if (cfg.tail_depth < -1 || (cfg.tail_depth >= 0 && (cfg.tail_depth_rank < 1 || cfg.tail_depth_rank > NU)) ||
-        cfg.union_cap < -1 || cfg.union_cap > E || !(cfg.mass_k >= 0.f && cfg.mass_k <= 1.f))
+        cfg.union_cap < -1 || cfg.union_cap > E || !(cfg.mass_k >= 0.f && cfg.mass_k <= 1.f) ||
+        !(cfg.route_tau >= 0.f && cfg.route_tau < 1.f))
       fail("s3: invalid dynamic pruning policy parameters");
-    const bool dyn_loss_active = cfg.tail_depth >= 0 || cfg.union_cap >= 0 || cfg.mass_k > 0.f;
-    if (dyn_loss_active && (cfg.reproducible || (cfg.tier_active && (!cfg.gate_elide || cfg.union_cap >= 0 || cfg.mass_k > 0.f))))
+    const bool dyn_loss_active = cfg.tail_depth >= 0 || cfg.union_cap >= 0 || cfg.mass_k > 0.f || cfg.route_tau > 0.f;
+    if (dyn_loss_active && (cfg.reproducible || (cfg.tier_active && (!cfg.gate_elide || cfg.union_cap >= 0 || cfg.mass_k > 0.f || cfg.route_tau > 0.f))))
       fail("s3: dynamic pruning candidates require default mode without tier; fixed-mask/source guards are not lifted");
     if (cfg.reproducible) cfg.force = PathForce::Gpu;
     if (cfg.force == PathForce::Gpu) cfg.sched.policy = SplitPolicy::AllLink;

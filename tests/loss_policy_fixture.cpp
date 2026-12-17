@@ -104,5 +104,18 @@ int main() {
     selection.verify = true;
     check(!entry.allowed(selection,4), "verify cannot override reproducible exclusion");
   }
+  // Dynamic per-row routing gate threshold (tau_drop_slot): top-1 preserved even when below tau, ties keep lower slot, no renorm
+  {
+    const float w[] = {0.42f, 0.31f, 0.14f, 0.08f, 0.03f, 0.02f};
+    check(!tau_drop_slot(w, 6, 0, 0.05f), "tau_drop_slot keeps rank 0 above threshold");
+    check(!tau_drop_slot(w, 6, 3, 0.05f), "tau_drop_slot keeps 0.08 >= 0.05");
+    check(tau_drop_slot(w, 6, 4, 0.05f), "tau_drop_slot drops 0.03 < 0.05");
+    check(tau_drop_slot(w, 6, 5, 0.05f), "tau_drop_slot drops 0.02 < 0.05");
+    const float uniform[] = {0.125f, 0.125f, 0.125f, 0.125f};
+    check(!tau_drop_slot(uniform, 4, 0, 0.50f), "tau_drop_slot always preserves top-1 (lowest index on tie)");
+    check(tau_drop_slot(uniform, 4, 1, 0.50f), "tau_drop_slot drops tied lower-priority slots when below tau");
+    const float bad_tau[] = {0.5f, -0.1f, 0.6f};
+    check(!tau_drop_slot(bad_tau, 3, 1, 0.50f), "tau_drop_slot keeps all slots on negative weight");
+  }
   std::printf("loss policy and actual S3 selector: %d checks passed; no CUDA/whole-model quality verdict\n", checks);
 }

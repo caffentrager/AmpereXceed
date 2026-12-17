@@ -209,6 +209,27 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
   }
   if (env_locked[idx]) return;
   const uint32_t n = count[idx];
+  if (!offload_mode) {
+    // All-VRAM / high-residency fast GPU path (exact v0.3.2 smooth spike-winsorized EWMA):
+    // avoids 2-sample hard snapping and unobserved-bucket rescaling so cold warmup/capture spikes
+    // or a single R=4/R=8 sample cannot distort the R=4..16 bucket cost ratios on RTX 3090 / A100.
+    float x_eff = x;
+    float a = (n == 0) ? 0.20f : ((n < 4) ? 0.15f : alpha);
+    if (n < 2 && x > 1.75f * r_ms[idx]) {
+      x_eff = 1.35f * r_ms[idx];
+      a = alpha;
+    } else if (n >= 2 && x > 2.5f * r_ms[idx]) {
+      x_eff = 2.0f * r_ms[idx];
+      a = alpha;
+    }
+    r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
+    count[idx] = n + 1;
+    if (idx != 4 && count[4] == 0 && !env_locked[4] && (idx == 3 || idx == 5)) {
+      r_ms[4] = 0.5f * (r_ms[3] + r_ms[5]);
+    }
+    return;
+  }
+
   if (n == 0) {
     first_obs[idx] = x;
     float x_eff = x;
@@ -220,17 +241,15 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
     r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
     count[idx] = 1;
   } else if (n == 1) {
-    // Two-sample confirmation: min(first_obs, x) rejects 1-shot graph-capture spikes on fast GPUs while
+    // Two-sample confirmation for S3 offload: min(first_obs, x) rejects 1-shot capture spikes while
     // snapping immediately to genuine offload latencies (30-200 ms) in 2 rounds instead of 30+ rounds.
     const float anchor = std::min(first_obs[idx], x);
-    const float a = offload_mode ? 0.75f : ((anchor > 1.50f * r_ms[idx] || anchor < 0.65f * r_ms[idx]) ? 0.75f : 0.45f);
-    r_ms[idx] = (1.0f - a) * r_ms[idx] + a * anchor;
+    r_ms[idx] = 0.25f * r_ms[idx] + 0.75f * anchor;
     count[idx] = 2;
   } else {
     float x_eff = x;
-    float a = (n < 6) ? (offload_mode ? 0.22f : 0.15f) : (offload_mode ? 0.14f : alpha);
-    const float spike_cap = offload_mode ? 3.0f : 2.5f;
-    if (x > spike_cap * r_ms[idx]) {
+    float a = (n < 6) ? 0.22f : 0.14f;
+    if (x > 3.0f * r_ms[idx]) {
       x_eff = 2.0f * r_ms[idx];
       a = alpha;
     }
@@ -238,8 +257,8 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
     count[idx] = n + 1;
   }
 
-  // Proportionally rescale unobserved buckets from confirmed buckets so fill_params() never flat-clamps
-  // an unobserved R=8/R=16 down to an observed R=4 (which previously tricked the optimizer into always picking R=16).
+  // Proportionally rescale unobserved buckets from confirmed buckets under S3 offload so fill_params() never
+  // flat-clamps an unobserved R=8/R=16 down to an observed R=4 (which tricks the optimizer into always picking R=16).
   double ratio_sum = 0.0;
   int ratio_cnt = 0;
   for (int i = 0; i < kNumBuckets; ++i) {

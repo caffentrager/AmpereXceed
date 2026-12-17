@@ -57,66 +57,40 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
     koff[tid] = kv_index(d, p, ql, page_id, ti % d.page, j);
   }
-  // this lane's 8 dims of the QG query heads (for Int8 KV, quantize Q once per 64-elem subgroup for __dp4a!)
+  // this lane's 8 dims of the QG query heads (always exact FP32 Q even for Int8/Q4 KV, avoiding Q-INT8 double-quant drift)
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
-  if constexpr (KvTypes<KM>::is_int8) {
-    int2 q_i8[QG];
-    float q_sc[QG];
+  float qv[QG][8];
+#pragma unroll
+  for (int h = 0; h < QG; ++h) {
+    const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
+    const float4 a = __ldg(qp), b = __ldg(qp + 1);
+    qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
+  }
+  __syncthreads();
+  for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
+    const int t2 = t + 8 < nt ? t + 8 : t;
+    float kf[8], kg[8];
+    if constexpr (KvTypes<KM>::is_int8) {
+      kvq8_load8(p.k_as<const int8_t>(), p.k_scale, koff[t] + 8 * lane, kf);
+      kvq8_load8(p.k_as<const int8_t>(), p.k_scale, koff[t2] + 8 * lane, kg);
+    } else if constexpr (KvTypes<KM>::is_q4) {
+      kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t] + 8 * lane, kf);
+      kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t2] + 8 * lane, kg);
+    } else {
+      using KT = typename KvTypes<KM>::k_t;
+      kv_load8(p.k_as<const KT>() + koff[t] + 8 * lane, kf);
+      kv_load8(p.k_as<const KT>() + koff[t2] + 8 * lane, kg);
+    }
 #pragma unroll
     for (int h = 0; h < QG; ++h) {
-      const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-      const float4 a = __ldg(qp), b = __ldg(qp + 1);
-      float qf[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-      kvq8_quant_q_sub64(qf, q_i8[h], q_sc[h]);
-    }
-    __syncthreads();
-    for (int t = w; t < nt; t += 16) {
-      const int t2 = t + 8 < nt ? t + 8 : t;
-      uint2 kr0, kr1;
-      float ks0, ks1;
-      kvq8_load8_raw(p.k_as<const int8_t>(), p.k_scale, koff[t] + 8 * lane, kr0, ks0);
-      kvq8_load8_raw(p.k_as<const int8_t>(), p.k_scale, koff[t2] + 8 * lane, kr1, ks1);
+      float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
 #pragma unroll
-      for (int h = 0; h < QG; ++h) {
-        const float s = kvq8_dot_dp4a_sub64(q_i8[h], q_sc[h], kr0, ks0);
-        const float u = kvq8_dot_dp4a_sub64(q_i8[h], q_sc[h], kr1, ks1);
-        if (lane == h) {
-          sc[h][t] = s * scale;
-          if (t2 != t) sc[h][t2] = u * scale;
-        }
-      }
-    }
-  } else {
-    float qv[QG][8];
-#pragma unroll
-    for (int h = 0; h < QG; ++h) {
-      const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-      const float4 a = __ldg(qp), b = __ldg(qp + 1);
-      qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
-    }
-    __syncthreads();
-    for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
-      const int t2 = t + 8 < nt ? t + 8 : t;
-      float kf[8], kg[8];
-      if constexpr (KvTypes<KM>::is_q4) {
-        kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t] + 8 * lane, kf);
-        kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), koff[t2] + 8 * lane, kg);
-      } else {
-        using KT = typename KvTypes<KM>::k_t;
-        kv_load8(p.k_as<const KT>() + koff[t] + 8 * lane, kf);
-        kv_load8(p.k_as<const KT>() + koff[t2] + 8 * lane, kg);
-      }
-#pragma unroll
-      for (int h = 0; h < QG; ++h) {
-        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
-        s = group_sum<32>(s);
-        u = group_sum<32>(u);
-        if (lane == h) {
-          sc[h][t] = s * scale;
-          if (t2 != t) sc[h][t2] = u * scale;
-        }
+      for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+      s = group_sum<32>(s);
+      u = group_sum<32>(u);
+      if (lane == h) {
+        sc[h][t] = s * scale;
+        if (t2 != t) sc[h][t2] = u * scale;
       }
     }
   }

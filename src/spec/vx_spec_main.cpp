@@ -17,6 +17,7 @@
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "platform/platform.h"
+#include "serve/selection_opts.h"
 #include "spec/drafter_file.h"
 #include "spec/selftest.h"
 
@@ -86,7 +87,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
       "verify", "reproducible", "no-relax", "allow-hdd", "allow-lossy-search", "ple-direct",
       "qsa-short", "qsa-long", "topk-mapped", "mtp-attn-c16", "mtp-in-fuse",
       "mtp-miss-skip", "stage-ts", "gap-ts", "after-late", "commit-sync", "s3-prune",
-      "commit-pass0"};
+      "commit-pass0", "pf-lastdead"};
   auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
     std::string lv(sv);
     for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -249,11 +250,12 @@ int main(int argc, char** argv) {
                                        it_dis != opt.end() ? it_dis->second : "", it_dis != opt.end());
       vx::kern::Selection sel;
       const auto it_m = opt.find("mode");
-      const std::string m = it_m != opt.end() ? it_m->second : "default";
-      if (m == "exact") sel.mode = vx::kern::Mode::Exact;
-      else if (m == "reproducible") sel.mode = vx::kern::Mode::Reproducible;
-      else if (m == "default") sel.mode = vx::kern::Mode::Default;
-      else vx::fail("--mode {}: expected default, exact, or reproducible", m);
+      const std::string m = vx::kern::resolve_mode_string(
+          it_m != opt.end() ? std::optional<std::string>(it_m->second) : std::nullopt, "default");
+      const vx::kern::ModePreset mp = vx::kern::parse_mode_preset(m, "--mode");
+      sel.mode = mp.mode;
+      sel.fast_preset = mp.fast_preset;
+      sel.lossless_preset = mp.lossless_alias;
       if (it_oi != opt.end()) sel.opt_in = vx::kern::split_selection_csv(it_oi->second, "--opt-in");
       if (it_dis != opt.end()) sel.disable = vx::kern::split_selection_csv(it_dis->second, "--disable");
       if (const auto it_to = opt.find("track-opt");
@@ -263,6 +265,14 @@ int main(int argc, char** argv) {
       if (const auto it_rp = opt.find("reproducible"); it_rp != opt.end() && it_rp->second != "0") {
         sel.require_batch_invariance = true;
       }
+      if (const auto it_nr = opt.find("no-relax"); it_nr != opt.end() && it_nr->second != "0") {
+        if (!sel.has_disable("relax", false)) {
+          if (sel.disable.size() == 1 && sel.disable[0] == "none") sel.disable[0] = "relax";
+          else sel.disable.push_back("relax");
+        }
+      }
+      vx::serve::apply_cli_selection_overrides(opt, sel);
+      vx::kern::apply_mode_preset(sel, mp);
       vx::kern::validate_selection_options(sel);
     }
     if (cmd == "convert" || cmd == "convert-mtp") return run_host_convert(opt);

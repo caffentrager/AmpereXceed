@@ -67,5 +67,20 @@ VX_LOSS_POLICY_HD inline bool union_keep(const float* scores, int experts, int e
   }
   return ahead < cap;
 }
+
+// Per-row dynamic routing gate threshold (rt_dyn_drop): drop slot when w[slot] < tau * sum(w),
+// always keeping the highest-weight slot (lowest index on a tie). No renormalisation; non-finite/negative weights keep all.
+VX_LOSS_POLICY_HD inline bool tau_drop_slot(const float* weights, int used, int slot, float tau) {
+  if (!weights || !(tau > 0.f && tau < 1.f) || used <= 1 || slot < 0 || slot >= used) return false;
+  float tot = 0.f;
+  int km = 0;
+  for (int k = 0; k < used; ++k) {
+    if (!nonnegative_finite(weights[k])) return false;
+    tot += weights[k];
+    if (weights[k] > weights[km]) km = k;
+  }
+  if (!(tot > 0.f)) return false;
+  return (slot != km) && (weights[slot] < tau * tot);
+}
 }  // namespace vx::offload::loss_policy
 #undef VX_LOSS_POLICY_HD

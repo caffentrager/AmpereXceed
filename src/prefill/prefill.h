@@ -30,6 +30,10 @@ struct PfConfig {
   bool attn_tc = true;      // registry-approved TC attention for this KV format; otherwise SIMT (I8 TC is verify-only)
   bool idx_tc = true;       // indexer selection: certified tensor-core path (v2, same ids as S1), else S1's exact scores (v1)
   double workspace_gb = -1; // cap of the prefill workspace (< 0: what the card has free minus 0.3 GB)
+  int far_topk = -1;        // < 0: inherit Selection/env/default (4 when pf_far active), 0: disable far pruning, > 0: explicit k
+  int far_near = -1;        // < 0: inherit Selection/env/default (4096), >= 0: protected tail token count
+  int last_dead = -1;       // < 0: inherit Selection/env/fast_preset, 0: force off, 1: force on
+  float route_tau = -1.0f;  // < 0: inherit Selection::route_tau, 0: off, (0, 1): dynamic gate drop w_k < tau * sum(w)
 };
 
 // Borrowed final-target residual, BEFORE output HC/head, FP32 [count][hch]. The producer has checked its flags.

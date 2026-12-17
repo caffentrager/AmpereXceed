@@ -242,19 +242,20 @@ __global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
 // (Impl::l3_walk) finishes verify_relaxed's rule (spec/tree.cpp) on these values. Pairs come in the kernel's arguments,
 // results go to mapped host memory: no copy either way.
 namespace l3 {
-inline constexpr int kMaxTests = 64;
+inline constexpr int kMaxTests = 160;
 inline constexpr int kBlock = 512;
 struct Test { int32_t row, tok, am, pad; double lnr_lo; };  // lnr_lo = log(R) - 1e-9: below it exp(z - zmax) < R for certain
-struct Tests { Test t[kMaxTests]; int32_t n, vocab; };
-struct Out { float zt, zm; int32_t above, pad; };  // above = -1: rank not counted
+struct Tests { Test t[kMaxTests]; int32_t n, vocab, want_pmax, pad; };
+struct Out { float zt, zm; int32_t above; float pmax; };  // above = -1: rank not counted
 __global__ void __launch_bounds__(kBlock) relax_tests_kernel(const float* __restrict__ logits, const Tests a, Out* out) {
   __shared__ uint32_t ws[kBlock / 32];
+  __shared__ float ws_se[kBlock / 32];
   const int j = blockIdx.x;
   if (j >= a.n) return;
   const Test t = a.t[j];
   if (t.tok < 0 || t.tok >= a.vocab || t.am < 0 || t.am >= a.vocab) {
     if (threadIdx.x == 0) {
-      out[j] = Out{0.f, 0.f, -1, 0};
+      out[j] = Out{0.f, 0.f, -1, 0.f};
       __threadfence_system();
     }
     return;
@@ -263,36 +264,79 @@ __global__ void __launch_bounds__(kBlock) relax_tests_kernel(const float* __rest
   const float zt = z[t.tok], zm = z[t.am];
   if (!isfinite(zt) || !isfinite(zm) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
     if (threadIdx.x == 0) {
-      out[j] = Out{zt, zm, -1, 0};
+      out[j] = Out{zt, zm, -1, 0.f};
       __threadfence_system();
     }
     return;
   }
   const int V = a.vocab, tk = t.tok;
+  const bool want_se = (a.want_pmax != 0);
+  const float se_cut = zm - 22.0f;
   uint32_t c = 0;
+  float se = 0.0f;
   int tail = 0;
   if ((reinterpret_cast<uintptr_t>(z) & 15) == 0) {
     const int V4 = V >> 2;
     const float4* z4 = reinterpret_cast<const float4*>(z);
+    if (want_se) {
 #pragma unroll 4
-    for (int i = threadIdx.x; i < V4; i += kBlock) {
-      const float4 v = z4[i];
-      const int b = i << 2;
-      c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
-      c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
-      c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
-      c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+      for (int i = threadIdx.x; i < V4; i += kBlock) {
+        const float4 v = z4[i];
+        const int b = i << 2;
+        c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
+        c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
+        c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
+        c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+        if (v.x > se_cut) se += __expf(v.x - zm);
+        if (v.y > se_cut) se += __expf(v.y - zm);
+        if (v.z > se_cut) se += __expf(v.z - zm);
+        if (v.w > se_cut) se += __expf(v.w - zm);
+      }
+    } else {
+#pragma unroll 4
+      for (int i = threadIdx.x; i < V4; i += kBlock) {
+        const float4 v = z4[i];
+        const int b = i << 2;
+        c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
+        c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
+        c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
+        c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+      }
     }
     tail = V4 << 2;
   }
-  for (int i = tail + threadIdx.x; i < V; i += kBlock) c += (z[i] > zt || (z[i] == zt && i < tk)) ? 1u : 0u;
-  for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
-  if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = c;
+  for (int i = tail + threadIdx.x; i < V; i += kBlock) {
+    const float val = z[i];
+    c += (val > zt || (val == zt && i < tk)) ? 1u : 0u;
+    if (want_se && val > se_cut) se += __expf(val - zm);
+  }
+  if (want_se) {
+    for (int o = 16; o; o >>= 1) {
+      c += __shfl_xor_sync(0xffffffffu, c, o);
+      se += __shfl_xor_sync(0xffffffffu, se, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+      ws[threadIdx.x >> 5] = c;
+      ws_se[threadIdx.x >> 5] = se;
+    }
+  } else {
+    for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+    if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = c;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     uint32_t s = 0;
-    for (int w = 0; w < kBlock / 32; ++w) s += ws[w];
-    out[j] = Out{zt, zm, static_cast<int32_t>(s), 0};
+    float se_tot = 0.0f;
+    if (want_se) {
+      for (int w = 0; w < kBlock / 32; ++w) {
+        s += ws[w];
+        se_tot += ws_se[w];
+      }
+    } else {
+      for (int w = 0; w < kBlock / 32; ++w) s += ws[w];
+    }
+    const float pmax = (want_se && isfinite(se_tot) && se_tot > 0.0f) ? fminf(1.0f, 1.0f / se_tot) : 0.0f;
+    out[j] = Out{zt, zm, static_cast<int32_t>(s), pmax};
     __threadfence_system();
   }
 }
@@ -302,7 +346,8 @@ __global__ void __launch_bounds__(kBlock) relax_tests_graph_kernel(const float* 
                                                                    const Tests* __restrict__ a,
                                                                    Out* __restrict__ out) {
   __shared__ uint32_t ws[kBlock / 32];
-  __shared__ int s_go, s_V, s_tk, s_row;
+  __shared__ float ws_se[kBlock / 32];
+  __shared__ int s_go, s_V, s_tk, s_row, s_want_se;
   __shared__ float s_zt, s_zm;
   const int j = blockIdx.x;
   if (threadIdx.x == 0) {
@@ -311,27 +356,28 @@ __global__ void __launch_bounds__(kBlock) relax_tests_graph_kernel(const float* 
     if (j < n) {
       const Test t = a->t[j];
       if (t.pad >= 0 && d_pruned[t.pad] != 0) {
-        out[j] = Out{0.f, 0.f, -1, 0};
+        out[j] = Out{0.f, 0.f, -1, 0.f};
         __threadfence_system();
       } else {
         const int32_t am = t.am >= 0 ? t.am : d_out[t.row];
         const int V = a->vocab;
         if (t.tok < 0 || t.tok >= V || am < 0 || am >= V) {
-          out[j] = Out{0.f, 0.f, -1, 0};
+          out[j] = Out{0.f, 0.f, -1, 0.f};
           __threadfence_system();
         } else if (t.tok == am) {
-          out[j] = Out{0.f, 0.f, 0, 0};
+          out[j] = Out{0.f, 0.f, 0, 1.f};
           __threadfence_system();
         } else {
           const float* z = logits + static_cast<int64_t>(t.row) * V;
           const float zt = z[t.tok], zm = z[am];
           if (!isfinite(zt) || !isfinite(zm) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
-            out[j] = Out{zt, zm, -1, 0};
+            out[j] = Out{zt, zm, -1, 0.f};
             __threadfence_system();
           } else {
             s_V = V;
             s_tk = t.tok;
             s_row = t.row;
+            s_want_se = (a->want_pmax != 0) ? 1 : 0;
             s_zt = zt;
             s_zm = zm;
             go = 1;
@@ -344,32 +390,75 @@ __global__ void __launch_bounds__(kBlock) relax_tests_graph_kernel(const float* 
   __syncthreads();
   if (!s_go) return;
   const int V = s_V, tk = s_tk;
-  const float zt = s_zt;
+  const bool want_se = (s_want_se != 0);
+  const float zt = s_zt, zm = s_zm;
+  const float se_cut = zm - 22.0f;
   const float* z = logits + static_cast<int64_t>(s_row) * V;
   uint32_t c = 0;
+  float se = 0.0f;
   int tail = 0;
   if ((reinterpret_cast<uintptr_t>(z) & 15) == 0) {
     const int V4 = V >> 2;
     const float4* z4 = reinterpret_cast<const float4*>(z);
+    if (want_se) {
 #pragma unroll 4
-    for (int i = threadIdx.x; i < V4; i += kBlock) {
-      const float4 v = z4[i];
-      const int b = i << 2;
-      c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
-      c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
-      c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
-      c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+      for (int i = threadIdx.x; i < V4; i += kBlock) {
+        const float4 v = z4[i];
+        const int b = i << 2;
+        c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
+        c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
+        c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
+        c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+        if (v.x > se_cut) se += __expf(v.x - zm);
+        if (v.y > se_cut) se += __expf(v.y - zm);
+        if (v.z > se_cut) se += __expf(v.z - zm);
+        if (v.w > se_cut) se += __expf(v.w - zm);
+      }
+    } else {
+#pragma unroll 4
+      for (int i = threadIdx.x; i < V4; i += kBlock) {
+        const float4 v = z4[i];
+        const int b = i << 2;
+        c += (v.x > zt || (v.x == zt && b < tk)) ? 1u : 0u;
+        c += (v.y > zt || (v.y == zt && b + 1 < tk)) ? 1u : 0u;
+        c += (v.z > zt || (v.z == zt && b + 2 < tk)) ? 1u : 0u;
+        c += (v.w > zt || (v.w == zt && b + 3 < tk)) ? 1u : 0u;
+      }
     }
     tail = V4 << 2;
   }
-  for (int i = tail + threadIdx.x; i < V; i += kBlock) c += (z[i] > zt || (z[i] == zt && i < tk)) ? 1u : 0u;
-  for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
-  if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = c;
+  for (int i = tail + threadIdx.x; i < V; i += kBlock) {
+    const float val = z[i];
+    c += (val > zt || (val == zt && i < tk)) ? 1u : 0u;
+    if (want_se && val > se_cut) se += __expf(val - zm);
+  }
+  if (want_se) {
+    for (int o = 16; o; o >>= 1) {
+      c += __shfl_xor_sync(0xffffffffu, c, o);
+      se += __shfl_xor_sync(0xffffffffu, se, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+      ws[threadIdx.x >> 5] = c;
+      ws_se[threadIdx.x >> 5] = se;
+    }
+  } else {
+    for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+    if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = c;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     uint32_t s = 0;
-    for (int w = 0; w < kBlock / 32; ++w) s += ws[w];
-    out[j] = Out{s_zt, s_zm, static_cast<int32_t>(s), 0};
+    float se_tot = 0.0f;
+    if (want_se) {
+      for (int w = 0; w < kBlock / 32; ++w) {
+        s += ws[w];
+        se_tot += ws_se[w];
+      }
+    } else {
+      for (int w = 0; w < kBlock / 32; ++w) s += ws[w];
+    }
+    const float pmax = (want_se && isfinite(se_tot) && se_tot > 0.0f) ? fminf(1.0f, 1.0f / se_tot) : 0.0f;
+    out[j] = Out{s_zt, s_zm, static_cast<int32_t>(s), pmax};
     __threadfence_system();
   }
 }

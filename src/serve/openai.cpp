@@ -1372,7 +1372,7 @@ struct Api::Impl {
     const bool explicit_pos_relax = (has_req_relax && req_relax > 0.f) || (has_req_relax_prose && req_relax_prose > 0.f);
     if (out_explicit_pos_relax) *out_explicit_pos_relax = explicit_pos_relax;
     const std::string& bmode = s.backend().info().mode;
-    const bool exact_or_repro = s.reproducible() || (!bmode.empty() && bmode != "default" && bmode != "mock");
+    const bool exact_or_repro = s.reproducible() || (!bmode.empty() && bmode != "default" && bmode != "fast" && bmode != "mock");
     if (explicit_pos_relax) {
       if (c.relax_disabled)
         throw ApiError(400, "relaxed acceptance is disabled on this server (--no-relax / --disable relax / --relax 0)",

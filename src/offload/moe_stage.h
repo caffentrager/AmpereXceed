@@ -190,6 +190,8 @@ struct StageConfig {
   int union_cap = -1;
   // K1: original-rank prefix reaching normalized routed mass; 0 off, 1 retains all; no renormalisation.
   float mass_k = 0.f;
+  // Dynamic routing gate weight threshold (rt_dyn_drop): drop w_k < route_tau * sum(w), top-1 preserved.
+  float route_tau = 0.f;
   // Additional opt-in lossy pruning / sparsity levers (no weight renormalization, matching Q2 / tail skip):
   //  P3 per-layer top-k: layer l retains routed cells with rank < layer_topk[l] (empty = off; configured from
   //     calibrated per-layer sensitivity tables)

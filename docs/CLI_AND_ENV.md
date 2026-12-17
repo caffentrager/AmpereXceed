@@ -67,7 +67,8 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 - **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth and CORS origin allowlist.
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
-- **`--no-relax`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision/lossy entries (see [PRECISION_MODES.md](PRECISION_MODES.md)).
+- **`--mode exact|lossless|reproducible|default|fast`** (`VX_MODE`), **`--no-relax`**, **`--relax R`**, **`--route-tau F`**, **`--pf-far-topk N`**, **`--pf-far-near N`**, **`--pf-lastdead 0|1`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision presets and individual lossy levers (see [PRECISION_MODES.md](PRECISION_MODES.md)).
+- **`--temperature T`** (`0.7`), **`--top-p P`** (`0.95`), **`--top-k K`** (`20`), **`--min-p M`** (`0.05`): server-level default sampling parameters for `vx serve` / `vx chat` when HTTP requests omit them (prevents unfiltered tail noise / foreign-script leaks; 100% overridable per request or via CLI).
 - **`--lang-guard off|auto|force`** & **`--ban-mask <file>`**: prompt-aware script guard for Korean/English generation applied consistently across target and speculative drafter heads (`auto` passes CJK prompts and JSON/GBNF structured requests through untouched).
 - **`--track-opt s3:...`**: offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
@@ -77,7 +78,10 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
+| **`VX_MODE`** | `default` | Default runtime precision/acceleration mode preset (`default\|exact\|lossless\|reproducible\|fast`) when `--mode` is omitted. |
+| **`VX_DEFAULT_RELAX`** | `0` | Enables greedy relaxed acceptance (`R=0.30, prose=0.10`) in `--mode default` (`0` = strictly lossless default; auto-enabled in `--mode fast`, overridable via `--no-relax` or `VX_DEFAULT_RELAX=0`). |
+| **`VX_ROUTE_TAU`** | `0` | Dynamic MoE routing gate weight threshold `w_k < tau * sum(w)` (`0` disables; top-1 always preserved; rejected in `exact`/`lossless`/`reproducible`). |
+| **`VX_PF_FAR_TOPK`** / **`VX_PF_FAR_KEEP`** / **`VX_PF_LASTDEAD`** | *(auto)* / *(auto)* / `0` | Far-context prefill MoE top-k (`0` disables far pruning), protected near-tail token count (`4096`), and terminal-layer unused-row skip (`1` enables; auto-enabled in `--mode fast` unless overridden). |
 | **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>`. |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `q4`, `auto`). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
@@ -114,7 +118,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PF_SHORT_MAX`** | *(auto)* | Prompt length threshold switching from `CertainChain` decode-graph prefill to S4 chunked prefill in `default` mode. |
 | **`VX_PAGED_KV`** / **`VX_RADIX_CACHE`** | `1` | 64-token physical KV paging and Copy-on-Write radix prefix caching (`0` = disable). |
 | **`VX_PREFILL_INTERLEAVE`** | `1` | Interleaves long-prompt prefill chunks with active decode requests (`0` = disable). |
-| **`VX_AUTO_KV_BUDGET`** / **`VX_AUTO_VRAM_PLAN`** | `1` / `1` | Dynamic model-footprint × available-VRAM Pareto budget planner (`VX_AUTO_VRAM_PLAN=1` in non-reproducible `--mode default`, Tier 0 surplus untouched; may step down KV `f16 -> i8 -> q4`, S4 prefill buffers `2 -> 1`, DFlash2 host tables/Q4/64K, and dense/head K-quant `dense_rq`/`head_rq` under severe VRAM squeeze). Opt-out scopes: `--kv f16` pins KV precision only; `--disable kv_int8,kv_q4,dense_rq,head_rq` or `--disable all` blocks automatic lossy KV and weight requantization; `VX_AUTO_VRAM_PLAN=0` (or `--mode reproducible`/`--mode exact`) disables all dynamic budget rungs. `VX_AUTO_KV_BUDGET=1` enables the attention HBM + offloading slope KV budgeter. |
+| **`VX_AUTO_KV_BUDGET`** / **`VX_AUTO_VRAM_PLAN`** | `1` / `1` | Dynamic model-footprint × available-VRAM Pareto budget planner (`VX_AUTO_VRAM_PLAN=1` in non-reproducible `--mode default`, Tier 0 surplus untouched; `VX_AUTO_VRAM_PLAN=lossless` keeps target-lossless Rungs 1–2 drafter/staging reclamation while blocking all automatic KV/Dense/Head lossy downgrades; `VX_AUTO_VRAM_PLAN=0` disables all rungs). Opt-out scopes: `--kv f16` pins KV precision only; `--disable kv_int8,kv_q4,dense_rq,head_rq` or `VX_AUTO_VRAM_PLAN=lossless` blocks automatic lossy KV and weight requantization; `VX_AUTO_VRAM_PLAN=0` (or `--mode reproducible`/`--mode lossless`/`--mode exact`) disables all dynamic budget rungs. `VX_AUTO_KV_BUDGET=1` enables the attention HBM + offloading slope KV budgeter. |
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
 | **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `1` / `128` | Progressive async multi-wave H2D fill for post-prefill lent S4 workspace (default `1` in non-repro mode to cut post-prefill TTFT by syncing only Wave 0 before Token 0; `0` = full sync; `VX_WS_LEND_WAVE_MB` sets per-wave MiB cap in `[64, 4096]`). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |

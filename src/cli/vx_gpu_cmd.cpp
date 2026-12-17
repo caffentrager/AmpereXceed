@@ -42,6 +42,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 
@@ -448,16 +449,20 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   const bool is_what_if = has(o, "what-if");
   const auto cards = is_what_if ? what_if_cards(get(o, "what-if")) : cards_of(get(o, "cards"), &pairs);
   kern::Selection plan_sel;
-  const std::string pm = get(o, "mode", "default");
-  if (pm == "exact") plan_sel.mode = kern::Mode::Exact;
-  else if (pm == "reproducible") plan_sel.mode = kern::Mode::Reproducible;
-  else if (pm != "default") fail("--mode {}: exact, reproducible or default", pm);
+  const std::string pm = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset pmp = kern::parse_mode_preset(pm, "--mode");
+  plan_sel.mode = pmp.mode;
+  plan_sel.fast_preset = pmp.fast_preset;
+  plan_sel.lossless_preset = pmp.lossless_alias;
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), get(o, "disable"), has(o, "disable"));
   if (has(o, "opt-in")) plan_sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
   if (has(o, "disable")) {
     const std::string pdis = get(o, "disable", "");
     if (pdis != "none") plan_sel.disable = kern::split_selection_csv(pdis, "--disable");
   }
+  serve::apply_cli_selection_overrides(o, plan_sel);
+  kern::apply_mode_preset(plan_sel, pmp);
   kern::validate_selection_options(plan_sel);
   std::optional<KvMode> plan_kv;
   if (has(o, "kv")) {
@@ -682,11 +687,12 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
   {  // kernel precision and mode selection
-    const std::string m = get(o, "mode", "default");
-    if (m == "exact") c.sel.mode = kern::Mode::Exact;
-    else if (m == "reproducible") c.sel.mode = kern::Mode::Reproducible;
-    else if (m == "default") c.sel.mode = kern::Mode::Default;
-    else fail("--mode {}: exact, reproducible or default", m);
+    const std::string m = kern::resolve_mode_string(
+        has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+    const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
+    c.sel.mode = mp.mode;
+    c.sel.fast_preset = mp.fast_preset;
+    c.sel.lossless_preset = mp.lossless_alias;
     kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), get(o, "disable"), has(o, "disable"));
     if (has(o, "opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
     if (has(o, "kv")) {
@@ -707,7 +713,9 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
         if (colon == std::string::npos || colon == 0) fail("--track-opt {}: name:key=value;...", t);
         c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
       }
-    if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
+    if (s3_repro_requested(c) || has(o, "check-invariance")) c.sel.require_batch_invariance = true;
+    serve::apply_cli_selection_overrides(o, c.sel);
+    kern::apply_mode_preset(c.sel, mp);
     kern::validate_selection_options(c.sel);
     const bool ple_map_on = has(o, "ple-map") && get(o, "ple-map", "1") != "0";
     c.ple_direct = !ple_map_on;

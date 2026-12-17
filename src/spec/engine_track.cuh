@@ -2903,7 +2903,7 @@ using namespace vx::kern;
         }
       }
       if (!std::isfinite(zm) || !std::isfinite(zt) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
-        l3_hout[j] = l3::Out{zt, zm, -1, 0};
+        l3_hout[j] = l3::Out{zt, zm, -1, 0.f};
       } else {
         const int pi = batch.n++;
         batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt};
@@ -2927,7 +2927,7 @@ using namespace vx::kern;
       for (int pi = 0; pi < batch.n; ++pi) {
         uint32_t total = 0;
         for (size_t r = 0; r < tw; ++r) total += l3_tp_hcnt[r * l3::kMaxTests + pi];
-        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0};
+        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0.f};
       }
     }
   }

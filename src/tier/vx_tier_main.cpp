@@ -327,9 +327,12 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
     fail("--expert-ram-gb must be -1 or in [0, 1e6]");
   if (c.load_threads < 1 || c.load_threads > 1024) fail("--load-threads must be in 1..1024, got {}", c.load_threads);
   if (o.count("load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"));
-  const std::string m = get(o, "mode", "reproducible");
-  if (m != "exact" && m != "reproducible" && m != "default") fail("--mode {}: exact, reproducible or default", m);
-  c.sel.mode = m == "exact" ? kern::Mode::Exact : m == "default" ? kern::Mode::Default : kern::Mode::Reproducible;
+  const std::string m = kern::resolve_mode_string(
+      o.count("mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "reproducible");
+  const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   c.sel.verify = o.count("verify") && get(o, "verify", "1") != "0";
   kern::validate_selection_csv(get(o, "opt-in"), o.count("opt-in") != 0, get(o, "disable"), o.count("disable") != 0);
   if (o.count("opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
@@ -339,6 +342,7 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
       std::find(c.sel.disable.begin(), c.sel.disable.end(), "*/dense2") == c.sel.disable.end()) {
     c.sel.disable.push_back("*/dense2");
   }
+  kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   c.allow_hdd = o.count("allow-hdd") && get(o, "allow-hdd", "1") != "0";
   if (o.count("track-off")) c.tracks_off = split(get(o, "track-off"), ',');

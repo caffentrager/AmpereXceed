@@ -5731,6 +5731,55 @@ int main(int argc, char** argv) {
       std::puts("PASS 44 cross-layer prefetch precision/miss-cap gate and lightweight DMTP diet verified");
     }
 
+    // PASS 45: v0.4.0 quality guards (--mode lossless kcheck_compat on sm_86/sm_80, VX_AUTO_VRAM_PLAN=lossless, 20-24GB F16 KV guard)
+    {
+      using namespace vx::plan;
+      using namespace vx::kern;
+      // 45.1: --mode lossless must admit kcheck_compat lossless entries on sm_86/sm_80 while keeping Exact mode strict
+      Registry reg_l;
+      Entry e_fitq;
+      e_fitq.op = "gemv";
+      e_fitq.impl = "s1";
+      e_fitq.format = 44u;  // FITQ_T4
+      e_fitq.r_min = 1;
+      e_fitq.r_max = 16;
+      e_fitq.batch_invariant = true;
+      e_fitq.kcheck_compat = true;
+      e_fitq.card = CardMatch{7, 0};  // sm_70 base match
+      reg_l.add(e_fitq);
+      CardKey rtx3090{};
+      rtx3090.cc_major = 8;
+      rtx3090.cc_minor = 6;
+      rtx3090.vram = 24ULL << 30;
+      Selection sel_ex{};
+      sel_ex.mode = Mode::Exact;
+      Selection sel_ll{};
+      apply_mode_preset(sel_ll, parse_mode_preset("lossless"));
+      check(reg_l.find("gemv", 44u, 1, rtx3090, sel_ex) == nullptr,
+            "PASS 45.1: strict --mode exact must still reject unverified sm_86 kcheck_compat");
+      check(reg_l.find("gemv", 44u, 1, rtx3090, sel_ll) != nullptr,
+            "PASS 45.1: --mode lossless must admit lossless kcheck_compat formats on sm_86/sm_80");
+
+      // 45.2: 20-24 GB card at 64K (kv_f16_share ~10% < 14%) keeps F16 KV instead of silently downgrading to Int8
+      VramBudgetInput v24{};
+      v24.vram_avail_bytes = 24'000'000'000ULL;
+      v24.dense_bytes = 3'850'000'000ULL;
+      v24.routed_expert_bytes = 16'610'000'000ULL;
+      v24.kv_fp16_bytes = 2'400'000'000ULL;  // 10.0% of 24 GB
+      v24.kv_int8_bytes = 1'310'000'000ULL;
+      v24.kv_q4_bytes = 750'000'000ULL;
+      v24.gdn_state_fp32_bytes = 120'000'000ULL;
+      v24.runtime_fixed_bytes = 650'000'000ULL;
+      v24.pf_2buf_bytes = 1'500'000'000ULL;
+      v24.pf_1buf_bytes = 1'050'000'000ULL;
+      v24.cc_major = 8;
+      v24.cc_minor = 6;
+      const auto p24 = compute_vram_budget_plan(v24);
+      check(p24.kv_mode == vx::KvMode::F16 && p24.dense_rq == DenseRqAuto::None,
+            "PASS 45.2: 24GB GPU with 10% F16 KV share must preserve F16 KV without silent Int8 downgrade");
+      std::puts("PASS 45 v0.4.0 quality guards (--mode lossless on sm_80/sm_86, 24GB F16 KV preservation) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

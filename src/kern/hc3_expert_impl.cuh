@@ -2567,7 +2567,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
         fitq_xq, L.up_off, L.gu_row,                                                                                   \
-        L.n_ff, L.n_embd, sc.gate, cells, hq_sc);                                                                      \
+        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms);                                                                 \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
 #undef XFQAFG
@@ -2578,7 +2578,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   case T:                                                                                                              \
     fitq_k::launch_fitq_ampere_down_fused<T>(max_groups, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,        \
                                              sc.gate, L.down_off, L.d_row, L.n_ff, L.n_embd, dbuf,                     \
-                                             rows, cells, hq_sc, hq_ready);                                            \
+                                             rows, cells, hq_sc, hq_ready, sms);                                       \
     break;
       XFQAFD(T_FITQ_T2) XFQAFD(T_FITQ_T2P5) XFQAFD(T_FITQ_T3) XFQAFD(T_FITQ_T3P5) XFQAFD(T_FITQ_T4) XFQAFD(T_FITQ_T5)
 #undef XFQAFD

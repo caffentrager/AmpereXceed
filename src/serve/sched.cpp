@@ -189,7 +189,7 @@ uint64_t Scheduler::submit(GenRequest g) {
 uint64_t Scheduler::submit_local(GenRequest g) {
   if (g.sampler.relaxed()) {
     const std::string& bmode = b_.info().mode;
-    if (c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock")) {
+    if (c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "fast" && bmode != "mock")) {
       Usage u_bad;
       u_bad.error_status = 400;
       safe_on_done(g.sink.get(), Finish::Error, u_bad,

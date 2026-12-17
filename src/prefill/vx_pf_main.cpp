@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
     static const std::set<std::string> kBoolFlags = {
         "timing", "check-together", "check-mixed", "check-window", "release-after-fail",
         "single", "auto-size", "ple-map", "drop-file-cache", "help"};
-    static const std::set<std::string> kBool01Flags = {"verify", "allow-hdd", "no-relax"};
+    static const std::set<std::string> kBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead"};
     auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
       std::string lv(sv);
       for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));

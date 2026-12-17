@@ -748,6 +748,11 @@ struct Prefiller::Impl {
         I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr) {
       I.record_lossy("pf-far (opt-in)");
     }
+    const float eff_tau = (cfg.route_tau >= 0.f) ? cfg.route_tau : I.cfg.sel.route_tau;
+    if (eff_tau > 0.f && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
+        I.reg.find("pf_moe_tau", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr) {
+      I.record_lossy("route-tau (opt-in)");
+    }
     if (e_gch && I.cfg.sel.mode != Mode::Exact && e_gch->grade(2048) != Precision::Exact) {
       const char* s_gch = std::getenv("VX_PF_GDN_GCH");
       const int gch_min_cfg = (s_gch && *s_gch) ? std::atoi(s_gch) : 128;
@@ -2077,7 +2082,10 @@ struct Prefiller::Impl {
     // sub-chunks, groups, gfirst (relative to the sub-chunk)
     R.subs.clear();
     std::vector<int32_t> gfv(R.rows);
+    const int cfg_far_near = (cfg.far_near >= 0) ? cfg.far_near : I.cfg.sel.pf_far_near;
+    const int cfg_far_topk_sel = (cfg.far_topk >= 0) ? cfg.far_topk : I.cfg.sel.pf_far_topk;
     const bool far_allowed = I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance && !dbg &&
+                             cfg_far_topk_sel != 0 &&
                              I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
     const char* s_far_keep = std::getenv("VX_PF_FAR_KEEP");
     const int env_far_keep = (s_far_keep && *s_far_keep) ? std::atoi(s_far_keep) : -1;
@@ -2098,7 +2106,10 @@ struct Prefiller::Impl {
         const int rtoks = static_cast<int>(rq.tokens.size());
         const int t_start = ps[k].t0 + (a - R.piece_first[k]);
         const int t_end = ps[k].t0 + (b - R.piece_first[k]);
-        const int far_keep = far_allowed ? (env_far_keep >= 0 ? env_far_keep : (rtoks > 4608 ? 4096 : 0)) : 0;
+        const int far_keep = far_allowed
+                                 ? (cfg_far_near >= 0 ? cfg_far_near
+                                                      : (env_far_keep >= 0 ? env_far_keep : (rtoks > 4608 ? 4096 : 0)))
+                                 : 0;
         const int far_head = (far_allowed && env_far_head >= 0) ? env_far_head : 0;
         const int far_keep2 = far_allowed ? (env_far_keep2 >= 0 ? env_far_keep2 : (rtoks >= 65536 ? 32768 : 0)) : 0;
         if (far_keep <= 0 || rq.all_logits || rtoks - t_end < far_keep || t_start < far_head) sb.far = false;
@@ -2149,7 +2160,9 @@ struct Prefiller::Impl {
         break;
       }
     }
-    R.last_dead_opt = pf_lastdead_env() && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
+    const int cfg_ld = (cfg.last_dead >= 0) ? cfg.last_dead : I.cfg.sel.pf_lastdead;
+    const bool want_last_dead = (cfg_ld >= 0) ? (cfg_ld != 0) : (pf_lastdead_env() || I.cfg.sel.fast_preset);
+    R.last_dead_opt = want_last_dead && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
                       I.last_stage && !tpep && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl &&
                       !R.any_d2_taps;
     for (auto& sb : R.subs) {
@@ -2805,7 +2818,9 @@ struct Prefiller::Impl {
       const exec::WindowHeader* hc_f = term_dead ? (R.dh + R.lffn_hdr0 + R.nsub + k) : hc;
       float* hy_f = term_dead ? (cur_hyper() + static_cast<size_t>(sb.ffn_r0) * D.HCH) : hy;
 
+      const int cfg_far_topk = (cfg.far_topk >= 0) ? cfg.far_topk : I.cfg.sel.pf_far_topk;
       const bool def_mode = I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
+                            cfg_far_topk != 0 &&
                             I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
       int far_topk = 0, far_topk2 = 0, far_renorm = 0, near_l28_topk = 0;
       if (def_mode) {
@@ -2817,13 +2832,17 @@ struct Prefiller::Impl {
         far_renorm = (s_rn && *s_rn) ? std::atoi(s_rn) : 0;
         const char* s_nl = std::getenv("VX_PF_NEAR_L28_TOPK");
         near_l28_topk = (s_nl && *s_nl) ? std::atoi(s_nl) : 0;
-        far_topk = env_far_topk >= 0 ? env_far_topk : 4;
-        far_topk2 = env_far_topk2 >= 0 ? env_far_topk2 : 4;
+        far_topk = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk >= 0 ? env_far_topk : 4);
+        far_topk2 = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk2 >= 0 ? env_far_topk2 : 4);
       }
       int k_keep = D.n_used;
       if (sb.very_far && far_topk2 > 0 && far_topk2 < D.n_used) k_keep = far_topk2;
       else if (sb.far && far_topk > 0 && far_topk < D.n_used) k_keep = far_topk;
       else if (def_mode && !sb.far && l >= 28 && near_l28_topk > 0 && near_l28_topk < D.n_used) k_keep = near_l28_topk;
+      const float pf_route_tau = (cfg.route_tau >= 0.f) ? cfg.route_tau : I.cfg.sel.route_tau;
+      const bool use_pf_tau = (pf_route_tau > 0.f && I.cfg.sel.mode == Mode::Default &&
+                               !I.cfg.sel.require_batch_invariance && !dbg &&
+                               I.reg.find("pf_moe_tau", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr);
 
       const bool sp_ffn = sp_sub && !term_dead;
       bool ffn_pa_prepped_full = true;
@@ -2852,6 +2871,9 @@ struct Prefiller::Impl {
           dense::launch_moe_route2(n_loc, hk_f, rlog, shl, D, chosen_loc, wts_loc, sg_loc, fast_fp32_math(), cs);
         } else {
           pf_moe_route_kernel<<<n_loc, 512, 0, cs>>>(hk_f, rlog, shl, D, k_keep, far_renorm, chosen_loc, wts_loc, sg_loc, fast_fp32_math());
+        }
+        if (use_pf_tau) {
+          pf_route_tau_drop_kernel<<<(n_loc + 127) / 128, 128, 0, cs>>>(chosen_loc, wts_loc, n_loc, k_keep, pf_route_tau);
         }
         VX_CK(cudaGetLastError());
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
@@ -2893,6 +2915,10 @@ struct Prefiller::Impl {
           dense::launch_moe_route2(n_f, hk_f, rlog, shl, D, chosen, wts, sg, fast_fp32_math(), cs);
         } else {
           pf_moe_route_kernel<<<n_f, 512, 0, cs>>>(hk_f, rlog, shl, D, k_keep, far_renorm, chosen, wts, sg, fast_fp32_math());
+        }
+        if (use_pf_tau) {
+          pf_route_tau_drop_kernel<<<(n_f + 127) / 128, 128, 0, cs>>>(chosen, wts, n_f, k_keep, pf_route_tau);
+          VX_CK(cudaGetLastError());
         }
       }
       const int cells = n_f * k_keep;
@@ -5069,6 +5095,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   // reserved at long contexts. A failed allocation is
   // cleaned up by the constructor; retry smaller instead of ending the engine.
   PfConfig cfg{};
+  cfg.far_topk = e.cfg.sel.pf_far_topk;
+  cfg.far_near = e.cfg.sel.pf_far_near;
+  cfg.last_dead = e.cfg.sel.pf_lastdead;
+  cfg.route_tau = e.cfg.sel.route_tau;
   // measurement switches (off by default; the outputs do not depend on them): VX_PF_CHUNK = rows per pass (chunk-size
   // invariance: same bits), VX_PF_TIMES = 1 a 'prefill times' line per run, 2 + in-stream phase stamps (cfg.timing)
   const char* env_chunk = std::getenv("VX_PF_CHUNK");

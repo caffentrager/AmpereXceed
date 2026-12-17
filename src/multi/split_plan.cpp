@@ -1092,9 +1092,10 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     cfg.ple_cache_gb = parse_double_strict(get("ple-cache-gb", std::to_string(cfg.ple_cache_gb)), "--ple-cache-gb");
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
     if (options.count("mode")) {
-      const std::string m = get("mode", "default");
-      if (m != "exact" && m != "reproducible" && m != "default") fail("--mode {}: exact, reproducible or default", m);
-      cfg.sel.mode = (m == "exact") ? kern::Mode::Exact : (m == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default);
+      const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
+      cfg.sel.mode = mp.mode;
+      cfg.sel.fast_preset = mp.fast_preset;
+      cfg.sel.lossless_preset = mp.lossless_alias;
     }
     if (options.count("opt-in")) cfg.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
     const std::string dis = get("disable", "");
@@ -2487,7 +2488,16 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   if (o.count("opt-in") || o.count("disable")) {
     kern::validate_selection_csv(get("opt-in", ""), o.count("opt-in") != 0,
                                  get("disable", ""), o.count("disable") != 0);
-    if (o.count("opt-in")) pc.base.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
+    if (o.count("opt-in")) {
+      const auto extra = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
+      if (pc.base.sel.fast_preset) {
+        for (const auto& f : extra) {
+          if (!pc.base.sel.has_opt_in(f)) pc.base.sel.opt_in.push_back(f);
+        }
+      } else {
+        pc.base.sel.opt_in = extra;
+      }
+    }
     if (o.count("disable")) {
       const std::string dis = get("disable", "");
       pc.base.sel.disable = (dis == "none") ? std::vector<std::string>{} : kern::split_selection_csv(dis, "--disable");

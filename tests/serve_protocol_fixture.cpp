@@ -7,6 +7,7 @@
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 
@@ -977,6 +978,70 @@ void test_grammar_fast_helpers_exact_parity() {
   }
 }
 
+void test_mode_presets_and_selection_opts() {
+  using namespace vx::serve;
+  using namespace vx::kern;
+
+  // 1. --mode default: strictly lossless greedy relax=0.0 by default
+  {
+    const std::map<std::string, std::string> opts = {{"mode", "default"}};
+    const Selection s = build_serve_selection(opts);
+    check(s.mode == Mode::Default && !s.fast_preset && !s.lossless_preset, "default mode preset");
+    float rr = -1.f, rp = -1.f;
+    resolve_serve_relax_defaults(opts, s, rr, rp);
+    check(rr == 0.0f && rp == -1.0f, "default mode keeps greedy speculative verification strictly lossless (relax=0)");
+  }
+
+  // 2. --mode fast: bundles pf_hi, pf_far, relax=0.30/0.10, individually overridable
+  {
+    const std::map<std::string, std::string> opts = {{"mode", "fast"}};
+    const Selection s = build_serve_selection(opts);
+    check(s.mode == Mode::Default && s.fast_preset && s.has_opt_in("pf_hi") &&
+              s.has_opt_in("pf_far") && s.has_opt_in("relax"),
+          "fast mode injects pf_hi, pf_far, relax opt-ins");
+    float rr = 0.f, rp = -1.f;
+    resolve_serve_relax_defaults(opts, s, rr, rp);
+    check(std::fabs(rr - 0.30f) < 1e-5f && std::fabs(rp - 0.10f) < 1e-5f,
+          "fast mode enables default greedy relax (0.30 / 0.10)");
+  }
+  {
+    const std::map<std::string, std::string> opts = {{"mode", "fast"}, {"no-relax", "1"}, {"pf-far-topk", "0"}};
+    const Selection s = build_serve_selection(opts);
+    check(s.fast_preset && s.has_disable("relax") && s.has_disable("pf_far") && s.pf_far_topk == 0,
+          "fast mode respects individual --no-relax and --pf-far-topk 0 overrides");
+    float rr = -1.f, rp = -1.f;
+    resolve_serve_relax_defaults(opts, s, rr, rp);
+    check(rr == 0.0f && rp == -1.0f, "fast mode with --no-relax disables relax cleanly");
+  }
+
+  // 3. --mode lossless: Mode::Exact + lossless_preset=true (admits kcheck_compat lossless formats on Ampere!)
+  {
+    const std::map<std::string, std::string> opts = {{"mode", "lossless"}};
+    const Selection s = build_serve_selection(opts);
+    check(s.mode == Mode::Exact && s.lossless_preset && !s.fast_preset, "lossless mode sets Exact + lossless_preset");
+    float rr = -1.f, rp = -1.f;
+    resolve_serve_relax_defaults(opts, s, rr, rp);
+    check(rr == 0.0f, "lossless mode keeps relax=0");
+  }
+
+  // 4. --route-tau validation (allowed in default/fast, rejected in exact/lossless/reproducible)
+  {
+    const std::map<std::string, std::string> opts = {{"mode", "default"}, {"route-tau", "0.04"}};
+    const Selection s = build_serve_selection(opts);
+    check(std::fabs(s.route_tau - 0.04f) < 1e-5f && s.has_opt_in("route-tau"),
+          "--route-tau auto-opts-in route-tau in default mode");
+  }
+  {
+    bool threw = false;
+    try {
+      (void)build_serve_selection({{"mode", "lossless"}, {"route-tau", "0.04"}});
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(threw, "--route-tau rejected in lossless mode");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -986,6 +1051,7 @@ int main() {
   test_dmtp_policy_host();
   test_parse_util_and_env_registry();
   test_grammar_fast_helpers_exact_parity();
+  test_mode_presets_and_selection_opts();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

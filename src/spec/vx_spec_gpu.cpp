@@ -41,6 +41,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
 #include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
@@ -352,8 +353,10 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   gpu::Config& c = s.cfg;
   c.device = parse_strict_int(get(o, "device", "0"), "--device");
   if (c.device < 0 || c.device > 1024) fail("--device {}: expected value in [0, 1024]", c.device);
-  const std::string m_init = get(o, "mode", "default");
-  const bool fast_no_s1 = has(o, "no-s1") && m_init == "default" && get(o, "verify", "0") == "0" && !has(o, "batch");
+  const std::string m_init = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset mp_init = kern::parse_mode_preset(m_init, "--mode");
+  const bool fast_no_s1 = has(o, "no-s1") && mp_init.mode == kern::Mode::Default && get(o, "verify", "0") == "0" && !has(o, "batch");
   bool fast_single_chain = fast_no_s1;
   if (fast_single_chain) {
     for (const auto& pn : split(get(o, "policies", "auto"), ',')) {
@@ -439,12 +442,12 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
       }
     }
   }
-  const std::string m = get(o, "mode", "default");
-  if (m != "default" && m != "exact" && m != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", m);
-  }
+  const std::string m = m_init;
+  const kern::ModePreset mp = mp_init;
   kern::validate_selection_csv(get(o, "opt-in", ""), has(o, "opt-in"), get(o, "disable", ""), has(o, "disable"));
-  c.sel.mode = m == "exact" ? kern::Mode::Exact : m == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   // reference-check selection by default when S1 check runs (Unverified and Pending entries may run);
   // in Default-mode pure benchmark runs (--no-s1), default to --verify 0 so verified default kernels, fast_dflt,
   // and S3 auto_policy=1 match vx serve / vx bench unless --verify 1 is explicitly passed.
@@ -587,24 +590,29 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
                      !exact_or_repro && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
+  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
+    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
+    else c.sel.disable.push_back("relax");
+  }
+  serve::apply_cli_selection_overrides(o, c.sel);
+  kern::apply_mode_preset(c.sel, mp);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
   const char* env_dr0 = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr0_off = env_dr0 && *env_dr0 && std::strtod(env_dr0, nullptr) <= 0.0;
+  const bool env_dr0_set = (env_dr0 != nullptr && *env_dr0 != '\0');
+  const bool env_dr0_on = env_dr0_set && std::strtod(env_dr0, nullptr) > 0.0;
+  const bool env_dr0_off = env_dr0_set && std::strtod(env_dr0, nullptr) <= 0.0;
   SamplerConfig probe_scfg;
   parse_validated_sampler_opts(o, probe_scfg, "0", "0", "rep", false);
   const bool dis_relax = dis_relax_raw || no_relax;
   const bool dflt_relax_on = !exact_or_repro && !dis_relax && !no_relax && !env_dr0_off &&
+                             (c.sel.fast_preset || env_dr0_on) &&
                              probe_scfg.temperature == 0.f && probe_scfg.top_k == 0 &&
                              probe_scfg.top_p >= 1.f && probe_scfg.min_p <= 0.f &&
                              probe_scfg.repeat_penalty == 1.f && !has(o, "grammar") &&
                              get(o, "policies", "auto").find("sampled") == std::string::npos;
   const SpecRelaxResolved rx =
       resolve_spec_relax_opts(o, exact_or_repro, no_relax, dis_relax_raw, opt_in_relax, env_dr0_off, dflt_relax_on, "");
-  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
-    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-    else c.sel.disable.push_back("relax");
-  }
   kern::validate_selection_options(c.sel);
   {
     kern::Selection gate_sel = c.sel;
@@ -2841,13 +2849,14 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       apply_spec_flag_token(tok, i, a, "bench --arms " + name + ": ");
     }
     {
-      const std::string am = get(a, "mode", "default");
-      if (am != "default" && am != "exact" && am != "reproducible") {
-        fail("bench --arms {}: --mode {}: expected default, exact, or reproducible", name, am);
-      }
+      const std::string am = kern::resolve_mode_string(
+          has(a, "mode") ? std::optional<std::string>(get(a, "mode")) : std::nullopt, "default");
+      const kern::ModePreset amp = kern::parse_mode_preset(am, "bench --arms " + name + ": --mode");
       kern::validate_selection_csv(get(a, "opt-in", ""), has(a, "opt-in"), get(a, "disable", ""), has(a, "disable"));
       kern::Selection asel;
-      asel.mode = am == "exact" ? kern::Mode::Exact : am == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
+      asel.mode = amp.mode;
+      asel.fast_preset = amp.fast_preset;
+      asel.lossless_preset = amp.lossless_alias;
       asel.verify = get(a, "verify", (has(a, "no-s1") && asel.mode == kern::Mode::Default) ? "0" : "1") != "0";
       if (has(a, "opt-in")) asel.opt_in = kern::split_selection_csv(get(a, "opt-in"), "--opt-in");
       asel.disable = kern::split_selection_csv(get(a, "disable", asel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
@@ -2860,6 +2869,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
         const std::string topt = get(a, "track-opt");
         if (topt.rfind("s3:", 0) == 0 && topt.find("repro=1") != std::string::npos) asel.require_batch_invariance = true;
       }
+      serve::apply_cli_selection_overrides(a, asel);
+      kern::apply_mode_preset(asel, amp);
       kern::validate_selection_options(asel);
       kern::validate_lossy_env_gates(asel, false);
     }

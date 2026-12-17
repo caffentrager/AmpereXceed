@@ -2363,9 +2363,37 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   }
   if (lane == 0) sg[r] = sigmoid_f(sh_logit[r]);
 }
+// Dynamic per-row routing gate threshold (rt_dyn_drop): drop slots with w[k] < tau * sum(w),
+// always keeping the highest-weight slot (lowest index on a tie). Dropped slots are marked chosen=-1, wts=0.
+[[maybe_unused]] static __global__ void __launch_bounds__(128) pf_route_tau_drop_kernel(
+    int32_t* __restrict__ chosen, float* __restrict__ wts, int n_rows, int k_stride, float tau) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= n_rows || k_stride <= 1 || !(tau > 0.f && tau < 1.f)) return;
+  int32_t* ch = chosen + static_cast<int64_t>(r) * k_stride;
+  float* wt = wts + static_cast<int64_t>(r) * k_stride;
+  float tot = 0.f;
+  int km = 0;
+  for (int k = 0; k < k_stride; ++k) {
+    const float w = wt[k];
+    if (!(w >= 0.f && w <= 3.402823466e+38F)) return;
+    tot += w;
+    if (w > wt[km]) km = k;
+  }
+  if (!(tot > 0.f)) return;
+  const float cut = tau * tot;
+  for (int k = 0; k < k_stride; ++k) {
+    if (k != km && wt[k] < cut) {
+      ch[k] = -1;
+      wt[k] = 0.f;
+    }
+  }
+}
 [[maybe_unused]] static __global__ void pf_moe_hist_kernel(const int32_t* chosen, int n_cells, int32_t* cnt) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c < n_cells) atomicAdd(cnt + chosen[c], 1);
+  if (c < n_cells) {
+    const int e = chosen[c];
+    if (e >= 0) atomicAdd(cnt + e, 1);
+  }
 }
 // one CTA of 512 threads (one per expert): cell offsets, tiles (expert blob pointer from eptr), route counts (warm hint).
 // Each expert's run of positions starts on a multiple of 8 (runs padded to 8, the pad positions marked -1 in order):
@@ -2410,6 +2438,7 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= n_cells) return;
   const int e = chosen[c];
+  if (e < 0) return;
   order[off[e] + atomicAdd(fill + e, 1)] = c;
 }
 // layer expert pointers: VRAM cache slot, else the stream buffer + the expert's offset in the layer's range

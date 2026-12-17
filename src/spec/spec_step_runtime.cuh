@@ -1803,11 +1803,26 @@
       return !s || !*s || std::atoi(s) != 0;
     }();
     const char* s_bn = std::getenv("VX_MTP_BURST_NODES");
-    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -5;
+    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -7;
     const char* s_bpq = std::getenv("VX_MTP_BURST_PATH_Q");
     const double env_burst_pq = (s_bpq && *s_bpq) ? std::atof(s_bpq) : -1.0;
     const char* s_bqc = std::getenv("VX_MTP_BURST_QCONF");
     const double env_burst_qc = (s_bqc && *s_bqc) ? std::atof(s_bqc) : -1.0;
+    const int max_cap_rows = buckets.empty()
+                                 ? std::min({Rm, Rw, E ? E->rows_cap : Rw})
+                                 : std::min({Rm, Rw, E ? E->rows_cap : Rw, buckets.back()});
+    static const std::shared_ptr<const DepthRule> offload_burst_rule = [] {
+      auto r = std::make_shared<DepthRule>(*DepthRule::default_16g());
+      if (r->win_ms.size() >= 8) {
+        // Keep R=4 base depths (1..3) identical; calibrate R=4->R=8 step + intra-R=8 rows (4..7)
+        // to S3 / PP-2 RAM offload bucket costs so burst_path_q (0.58) + burst_q_conf (0.75) govern extension.
+        r->win_ms[4] = 34.800;
+        r->win_ms[5] = 36.600;
+        r->win_ms[6] = 38.400;
+        r->win_ms[7] = 40.200;
+      }
+      return std::shared_ptr<const DepthRule>(std::move(r));
+    }();
     std::vector<TreePolicy> eff_pols = pols;
     for (size_t i = 0; i < N; ++i) {
       auto& ep = eff_pols[i];
@@ -1841,28 +1856,35 @@
           ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
            (!pipeline && stage_fv >= 0.95)) &&
           N == 1 && ep.chain() && !ep.prose_now &&
-          std::min(Rm, Rw) >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tpep_b16_nodes);
+          max_cap_rows >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, tpep_b16_nodes);
         ep.burst_path_q = tpep_b16_pq;
         ep.burst_q_conf = tpep_b16_qc;
       }
-      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        const int32_t d = std::min<int32_t>(std::min(Rm, Rw) - 1, dyn_chain5);
+      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
+        const int32_t d = std::min<int32_t>(max_cap_rows - 1, dyn_chain5);
         ep.max_depth = d;
         ep.max_nodes = d;
-      } else if (!batch_inv && env_burst_nodes != 0 && (env_burst_nodes > 0 || !pw_overlap()) &&
-                 N == 1 && ep.chain() && !ep.prose_now && !any_stage_tier &&
-                 stage_fv >= 0.58 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        // Cost-Aware Dynamic Chain Expansion (R=4 -> R=8 Adaptive Burst Drafting):
-        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (and L1_PW treats 3-draft windows as full),
-        // and dynamically unlock R=8 burst up to 5 drafts only when cumulative confidence at depth 3 covers the bucket step cost.
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, std::abs(env_burst_nodes));
-        ep.burst_path_q = env_burst_pq > 0.0
-                              ? env_burst_pq
-                              : (pw_overlap() ? 0.78 : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv)));
-        ep.burst_q_conf = env_burst_qc > 0.0
-                              ? static_cast<float>(env_burst_qc)
-                              : (pw_overlap() ? 0.84f : 0.62f);
+      } else if (!batch_inv && env_burst_nodes != 0 &&
+                 N == 1 && ep.chain() && !any_stage_tier &&
+                 max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3 &&
+                 (!ep.prose_now || stage_fv < 0.58 || pw_overlap())) {
+        // Cost-Aware Confidence-Gated Chain Expansion (chain3 -> chain7 in R=8 verify bucket):
+        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (<= 3 drafts),
+        // and extend up to 7 drafts (clamped to max_cap_rows - 1) on S3 offload, PP-2 offload (l1_pw),
+        // and mid-VRAM regimes whenever cumulative MTP draft probability stays high (cum_p >= 0.58, step p >= 0.75).
+        const bool offload_regime = (stage_fv < 0.58) || pw_overlap();
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, std::abs(env_burst_nodes));
+        if (offload_regime) {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (ep.prose_now ? 0.64 : 0.58);
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : (ep.prose_now ? 0.78f : 0.75f);
+        } else {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv));
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : 0.62f;
+        }
+        if (ep.burst_max_nodes > 3 && ep.depth_rule == DepthRule::default_16g()) {
+          ep.depth_rule = offload_burst_rule;
+        }
       }
       const double eff_code_qconf = (code_qconf >= 0.0)
                                         ? code_qconf
@@ -3753,6 +3775,20 @@
     if (topo_ok && E) E->record_lossy("l1-relax-wave (opt-in)");
     return topo_ok;
   }
+  static float env_relax_max_pmax() {
+    static const float v = [] {
+      const char* s = std::getenv("VX_RELAX_MAX_PMAX");
+      return (s && *s) ? static_cast<float>(std::atof(s)) : 0.0f;
+    }();
+    return v;
+  }
+  static double env_relax_min_qdraft() {
+    static const double v = [] {
+      const char* s = std::getenv("VX_RELAX_MIN_QDRAFT");
+      return (s && *s) ? std::atof(s) : 0.0;
+    }();
+    return v;
+  }
   void l3_prebuild_tests(const std::vector<VerifyItem>& items, int R_bucket) {
     l3_graph_ready = false;
     if (l3_htests) l3_htests->n = 0;
@@ -3767,8 +3803,10 @@
     }
     if (dev.empty() || dev.size() > static_cast<size_t>(std::max(sc.max_req, 1))) return;
     const bool mtp3_ru = resolve_mtp3_runner_up();
+    const float r_max_pmax = env_relax_max_pmax();
     l3_pre_pair_of.assign(dev.size(), {});
     l3_htests->vocab = D.vocab;
+    l3_htests->want_pmax = ((l3_mode() != 3) && (r_max_pmax > 0.0f && r_max_pmax < 1.0f)) ? 1 : 0;
     int32_t n_tests = 0;
     for (size_t di = 0; di < dev.size(); ++di) {
       const size_t it = dev[di];
@@ -3802,12 +3840,16 @@
     if (!l3_dout) return false;
     for (size_t it : dev)
       if (!l3_eligible(*items[it].cfg)) return false;
+    const float relax_max_pmax = env_relax_max_pmax();
+    const double relax_min_qdraft = env_relax_min_qdraft();
+    const bool relax_cert_guard = (l3_mode() != 3) && (relax_max_pmax > 0.0f && relax_max_pmax < 1.0f);
+    const bool relax_q_guard = (l3_mode() != 3) && (relax_min_qdraft > 0.0);
     const auto t0 = std::chrono::steady_clock::now();
     const bool use_graph = l3_graph_ready && l3_pre_pair_of.size() == dev.size();
     const bool relax_g_fast = resolve_l1_relax_g();
     const bool active_wave_fast = relax_g_fast && l3_mode() != 3 && dev.size() == 1 &&
                                   pw_x >= 0 && pw_y >= 0 && items[dev[0]].req == pw_win[pw_x].req;
-    if (!use_graph && main_logits_deferred && l3_mode() != 3 && !active_wave_fast) {
+    if (!use_graph && l3_mode() != 3 && !active_wave_fast) {
       const bool mtp3_ru_fast = resolve_mtp3_runner_up();
       const int32_t special_start = special_token_floor;
       const auto live_fast = [&](size_t it, int32_t c) {
@@ -3870,6 +3912,7 @@
             if (acc < 0 && r_di > 0.0 && am < special_start && !t.nodes[static_cast<size_t>(v)].order.empty()) {
               l3::Tests step_a{};
               step_a.vocab = D.vocab;
+              step_a.want_pmax = relax_cert_guard ? 1 : 0;
               int32_t step_ch[l3::kMaxTests];
               for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
                 if (!live_fast(it, ch)) continue;
@@ -3884,7 +3927,13 @@
                 step_a.t[step_a.n++] = l3::Test{row, ch_tok, am, 0, lnr_lo};
               }
               if (step_a.n > 0) {
-                run_tp_relax_tests(step_a);
+                if (main_logits_deferred) {
+                  run_tp_relax_tests(step_a);
+                } else {
+                  l3::relax_tests_kernel<<<step_a.n, l3::kBlock, 0, st>>>(logits, step_a, l3_dout);
+                  VX_CK(cudaGetLastError());
+                  VX_CK(cudaStreamSynchronize(st));
+                }
                 tot_pairs += step_a.n;
                 for (int k = 0; k < step_a.n; ++k) {
                   if (l3_hout[k].above >= 0) ++tot_ranked;
@@ -3896,6 +3945,14 @@
                   const double rel = std::exp(static_cast<double>(o.zt) - static_cast<double>(o.zm));
                   if (!(rel >= r_min)) continue;
                   if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+                  if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+                  if (relax_q_guard) {
+                    const int32_t ch_k = step_ch[k];
+                    const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+                    const double pq_c = t.nodes[static_cast<size_t>(ch_k)].path_q;
+                    const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+                    if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+                  }
                   if ((rel >= r_di && o.above < 20) || (mtp3_ru_fast && o.above == 1 && rel >= r_min)) {
                     acc = step_ch[k];
                     ++w.relaxed;
@@ -3927,6 +3984,7 @@
     }
     l3::Tests a{};
     a.vocab = D.vocab;
+    a.want_pmax = relax_cert_guard ? 1 : 0;
     std::vector<std::vector<int32_t>> pair_of(dev.size());  // [device item][child node] -> pair index, -1 = none
     std::vector<double> R(dev.size());
     const bool relax_g = resolve_l1_relax_g();
@@ -4030,6 +4088,13 @@
             const double r_min = (relax_wave2 ? std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) : (mtp3_ru_walk ? 0.65 : 1.0)) * R[di];
             if (!(rel >= r_min)) continue;
             if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+            if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+            if (relax_q_guard) {
+              const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+              const double pq_c = t.nodes[static_cast<size_t>(ch)].path_q;
+              const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+              if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+            }
             if ((rel >= R[di] && o.above < 20) ||
                 (mtp3_ru_walk && o.above == 1 && rel >= r_min) ||
                 (relax_wave2 && o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
@@ -4047,9 +4112,11 @@
               const double r_min = std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) * R[di];
               if (rel >= r_min) {
                 if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
-                if ((rel >= R[di] && o.above < 20) ||
-                    (o.above == 1 && rel >= rg_scale2 * R[di]) ||
-                    (o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
+                const bool cert_blocked = relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax;
+                if (!cert_blocked &&
+                    ((rel >= R[di] && o.above < 20) ||
+                     (o.above == 1 && rel >= rg_scale2 * R[di]) ||
+                     (o.above <= rg_rank2 && rel >= rg_scale2 * R[di]))) {
                   w.bonus = pw_win[pw_y].g;
                   ++w.relaxed;
                   break;

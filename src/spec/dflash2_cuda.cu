@@ -5411,7 +5411,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     const double raw_dms = (s->total_drafts >= 4)
         ? (s->total_draft_ms / static_cast<double>(s->total_drafts))
         : ms;
-    const double dms_cap = (offload_mode_now || !s->worker_on) ? 12.0 : 1.25;
+    const double dms_cap = offload_mode_now ? 12.0 : 1.25;
     const double dms_est = (env_dms_est >= 0.0) ? env_dms_est : std::min(dms_cap, raw_dms);
     const double g_eff = static_cast<double>(req.prose_now ? s->gamma : s->gamma_relax);
     double best_score = 1.0 / (target_ms_est(1) + dms_est + 0.30);

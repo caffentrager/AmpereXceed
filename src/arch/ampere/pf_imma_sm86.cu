@@ -3348,7 +3348,7 @@ int env_imma_mode() {
 int env_q8_kernel_mode() {
   static const int km = [] {
     const char* s = std::getenv("VX_PF_Q8_MODE");
-    if (!s || !*s) return 2;  // 0=K32 IMMA, 1=FP16-acc HMMA 128x128, 2=FWHT-128 Warp-Spec IMMA (63.7T), 3=HMMA 128x64
+    if (!s || !*s) return 1;  // 1=Exact Q8_0->FP16 HMMA (KL 0.0415, |dlp| 0.0042); 2=FWHT-128 per-row INT8 (opt-in peak speed, higher KL); 0=K32 IMMA
     return std::atoi(s);
   }();
   return km;
@@ -4048,6 +4048,11 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
       clear_if_aliased_locked(D, a.y);
       return true;
     }
+  }
+  // On full-rate FP32-acc GPUs (sm_80 A100/CMP 170HX, sm_90/100) with cuBLAS present, prefer cuBLAS FP16->FP32-acc
+  // over K32 INT8 IMMA unless explicitly opted in (VX_PF_Q8_IMMA=1 or VX_PF_Q8_MODE=0/2) for 2x lower KL drift!
+  if (!pref_f16_acc && cublas_available && env_imma_mode() < 0 && qm == 1) {
+    return false;
   }
 
   int32_t* use_qs = nullptr;

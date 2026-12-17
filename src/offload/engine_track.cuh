@@ -1091,11 +1091,13 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (s.tail_depth_vram_rank > 0 && s.tail_depth < 0) s.tail_depth = 1;
   s.union_cap = s3_parse_i(get("union_cap", "-1"));
   s.mass_k = s3_parse_f(get("mass_k", "0"));
+  s.route_tau = o.count("route_tau") ? s3_parse_f(o.at("route_tau")) : e.cfg.sel.route_tau;
   if (s.tail_depth < -1 || (s.tail_depth >= 0 && (s.tail_depth_rank < 1 || s.tail_depth_rank > e.D.n_used)))
     fail("VX_S3 tail_depth/tail_depth_rank: depth >= 0 (-1 off), rank 1..{}", e.D.n_used);
   if (s.union_cap < -1 || s.union_cap > e.D.n_expert)
     fail("VX_S3 union_cap={}: -1 off, 0..{} miss experts", s.union_cap, e.D.n_expert);
   if (!(s.mass_k >= 0.f && s.mass_k <= 1.f)) fail("VX_S3 mass_k={}: 0 off, mass in (0,1]", s.mass_k);
+  if (!(s.route_tau >= 0.f && s.route_tau < 1.f)) fail("VX_S3 route_tau={}: 0 off, threshold in [0,1)", s.route_tau);
   // r4=1 builds 4-bit R4 gate/up copies for IQ3_S / IQ3_XXS (accelerates cpu_act=q8 int8 kernels; fp32 decode prefers raw
   // weights); r4=2 also includes IQ2_S. Off by default.
   s.r4 = get("r4", "0") == "1" || get("r4", "0") == "2";
@@ -3039,6 +3041,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     s.cfg.mass_k = 0.f;
     cpu_note += "S3: K1 dynamic k left out (default-mode opt-in mass-k only). ";
   }
+  if (s.cfg.route_tau > 0.f && (!dyn_loss_mode || !e.pick("s3_route_tau", kern::kAnyFormat, 1))) {
+    if (o.count("route_tau") || e.cfg.sel.route_tau > 0.f)
+      fail("s3: route_tau={} requires Default/fast mode (non-reproducible) without disabling route-tau", s.cfg.route_tau);
+    s.cfg.route_tau = 0.f;
+    cpu_note += "S3: dynamic route_tau left out (default-mode opt-in route-tau only). ";
+  }
   const bool fixed_identity = s.cfg.q2_rank >= 0 ||
       (s.cfg.tail_rank >= 0 && (s.cfg.tail_mode == 0 || s.cfg.tail_where != 0));
   const bool supplied_provenance = o.count("identity_meta") || o.count("identity_meta_sha");
@@ -3434,6 +3442,8 @@ bool finish_placement(Engine::Impl& e, State& s) {
       e.record_lossy("union-cap (opt-in)");
     if (s.cfg.mass_k > 0.f)
       e.record_lossy("mass-k (opt-in)");
+    if (s.cfg.route_tau > 0.f)
+      e.record_lossy("route-tau (opt-in)");
   }
   static bool at_exit_set = false;
   if (!at_exit_set) {
@@ -3537,6 +3547,7 @@ bool step(Step st, StepCtx& c) {
   if (gs->cfg.tail_depth >= 0) e.need(gs->tail_depth_default_r6 ? "s3_tail_depth_r6" : "s3_tail_depth", kern::kAnyFormat, R);
   if (gs->cfg.union_cap >= 0) e.need("s3_union_cap", kern::kAnyFormat, R);
   if (gs->cfg.mass_k > 0.f) e.need("s3_mass_k", kern::kAnyFormat, R);
+  if (gs->cfg.route_tau > 0.f) e.need("s3_route_tau", kern::kAnyFormat, R);
   if (gs->cfg.p1_rank >= 0) e.need("s3_cache_route", kern::kAnyFormat, R);  // opt-in lossy pruning / routing levers
   if (!gs->cfg.layer_topk.empty()) e.need("s3_layer_topk", kern::kAnyFormat, R);
   offload::DeviceView v = view(e);

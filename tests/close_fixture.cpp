@@ -2133,6 +2133,19 @@ int main() try {
         check(s_repro_err->fin == vx::serve::Finish::Error);
         check(!repro_sched.backend_faulted());
         repro_sched.stop();
+
+        // Fast mode backend (info().mode == "fast") allows greedy relaxed acceptance cleanly
+        vx::serve::MockConfig fast_mc = mc;
+        fast_mc.mode = "fast";
+        auto fast_mock = vx::serve::make_mock_backend(fast_mc);
+        vx::serve::Scheduler fast_sched(*fast_mock, sc_api);
+        vx::serve::ApiConfig fast_ac = ac_api;
+        fast_ac.relax_r = 0.30f;
+        fast_ac.relax_r_prose = 0.10f;
+        vx::serve::Api fast_api(fast_sched, tok, &tmpl, trie, fast_ac);
+        check(fast_api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.35})").reply.status == 200);
+        check(!fast_sched.backend_faulted());
+        fast_sched.stop();
       }
 
       // 11. MovingMarket::free_slots + All-VRAM c=6 multi-spec (VX_SERVE_MULTI_SPEC=0 vs VX_SERVE_MULTI_SPEC=1)

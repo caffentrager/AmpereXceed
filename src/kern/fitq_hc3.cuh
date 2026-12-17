@@ -1554,16 +1554,20 @@ inline bool use_fitq_ampere_fused_pair(int dev, int cc, int rows, int n_ff) {
          compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 31 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
 }
 
-inline int fitq_amp_nc_for_rows(int rows) {
+inline int fitq_amp_nc_for_rows(int rows, int sms = 0) {
   static const int ov = [] {
     const char* s = std::getenv("VX_FITQ_AMP_NC");
     return (s && *s) ? std::atoi(s) : 0;
   }();
   if (ov == 2 || ov == 4 || ov == 8) return ov;
-  // Empirical RTX 3060 / sm_86 sweep (Qwen4-35B-A3B 256E):
-  //   - R <= 8: NC=2 keeps 6 CTAs/SM occupancy (+10.2% on C8: 947.4 vs 859.6 tok/s).
-  //   - R = 9..31: NC=8 halves HBM weight re-reads on hot DFlash2/C16 experts (+21.9% on DFlash2: 246.3 vs 202.1 tok/s).
-  return (rows <= 8) ? 2 : 8;
+  // Empirical Ampere sm_80/sm_86 sweeps (Qwen4-35B-A3B 256E):
+  //   - R <= 8: NC=2 keeps 6 CTAs/SM occupancy across all SM counts (+10.2% RTX 3060 C8, +48% RTX 3090 T=0.7).
+  //   - R = 9..31:
+  //       * <= 48 SMs (RTX 3060/3070): NC=8 halves HBM weight re-reads on bandwidth-starved hot experts (+21.9%).
+  //       * >  48 SMs (RTX 3080/3090/A100): NC=4 keeps kPreloadHq=true in registers and preserves SM occupancy
+  //         across 68-128 SMs (+8.6% EN Code, +33.4% EN Prose, +3.7% C2 -> 912.9 tok/s on RTX 3090).
+  if (rows <= 8) return 2;
+  return (sms > 48) ? 4 : 8;
 }
 
 // Fused 4-rows/warp continuous cp.async.cg.16B Gate+Up+SwiGLU + last-CTA in-kernel FWHT128+INT8 quant directly into
@@ -1894,7 +1898,8 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
                                          const int* n_groups_ptr, const int* ent_tok,
                                          const FitqAct128* xq, int64_t up_off, int64_t gu_row,
                                          int n_ff, int n_embd, float* hbuf_entries,
-                                         int max_entries = 0, FitqAct128* hq_scratch = nullptr) {
+                                         int max_entries = 0, FitqAct128* hq_scratch = nullptr,
+                                         int sms = 0) {
 #if defined(CX_ARCH_PACK_AMPERE)
   if (hq_scratch && max_entries > 0 && max_entries <= kFitqGuMaxEntries &&
       fitq_down_v2_enabled() && fitq_gu_quant_enabled() && (n_ff % 128) == 0 && n_ff <= 640) {
@@ -1914,13 +1919,14 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
 #else
   (void)max_entries; (void)hq_scratch;
 #endif
-  const int gy_gu = std::max(1, std::min(max_groups, 32));
+  const int gy_gu_cap = (sms > 48) ? 96 : 32;
+  const int gy_gu = std::max(1, std::min(max_groups, gy_gu_cap));
   const dim3 g(static_cast<unsigned>((n_ff + 3) / 4), static_cast<unsigned>(gy_gu));
   if (rows <= 1) {
     fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, true><<<g, 128, 0, s>>>(
         grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
   } else {
-    const int nc_cap = fitq_amp_nc_for_rows(rows);
+    const int nc_cap = fitq_amp_nc_for_rows(rows, sms);
     if (nc_cap <= 2) {
       fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 2><<<g, 128, 0, s>>>(
           grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
@@ -1942,7 +1948,7 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
                                           const float* hbuf_entries, int64_t down_off, int64_t d_row,
                                           int n_ff, int n_embd, float* dbuf,
                                           int rows = 1, int max_entries = 0, FitqAct128* hq_scratch = nullptr,
-                                          bool hq_ready = false) {
+                                          bool hq_ready = false, int sms = 0) {
 #if defined(CX_ARCH_PACK_AMPERE)
   if (hq_scratch && max_entries > 0 && fitq_down_v2_enabled()) {
     if (!hq_ready) {
@@ -1955,7 +1961,8 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
     }();
     const bool is_nb4 = (n_ff == 512);
     const bool is_nb5 = (n_ff == 640);
-    const int gy_dn = std::max(1, std::min(max_groups, 64));
+    const int gy_dn_cap = (sms > 48) ? 128 : 64;
+    const int gy_dn = std::max(1, std::min(max_groups, gy_dn_cap));
     if (rows <= 1) {
       if (is_nb4 && r1_gpw == 4) {
         // Proven Phase 2B winner for R=1 NB4: 2-row slab, GPW=2, 8 CTAs/SM (128x8=1024 CTAs -> 1.04x, 0 spills, bit-exact).
@@ -1977,7 +1984,7 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
             grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
       }
     } else {
-      const int nc_cap = fitq_amp_nc_for_rows(rows);
+      const int nc_cap = fitq_amp_nc_for_rows(rows, sms);
       const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy_dn));
       if (nc_cap <= 2) {
         if (is_nb4) {
@@ -2018,12 +2025,12 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
     }
     return;
   }
-  (void)hq_ready;
+  (void)hq_ready; (void)sms;
   const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(max_groups));
   fitq_hc3_exp_down_fused_ampere_kernel<FTYPE, 2><<<g, 128, 0, s>>>(
       grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf);
 #else
-  (void)rows; (void)max_entries; (void)hq_scratch; (void)hq_ready;
+  (void)rows; (void)max_entries; (void)hq_scratch; (void)hq_ready; (void)sms;
   const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(max_groups));
   fitq_hc3_exp_down_fused_ampere_kernel<FTYPE, 4><<<g, 128, 0, s>>>(
       grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf);

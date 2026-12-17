@@ -52,6 +52,7 @@
 #include "serve/backend.h"
 #include "serve/cli.h"
 #include "serve/engine_hooks.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
@@ -337,64 +338,19 @@ class GpuBackend final : public Backend {
     c.load_threads = parse_strict_int(get(eff_opts, "load-threads", "16"), "--load-threads");
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
-    const std::string mode = get(eff_opts, "mode", "default");
-    if (mode != "default" && mode != "exact" && mode != "reproducible") {
-      fail("--mode {}: expected default, exact, or reproducible", mode);
-    }
-    c.sel.mode = mode == "exact" ? kern::Mode::Exact : mode == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
-    c.sel.verify = get(eff_opts, "verify", "0") != "0";
-    kern::validate_selection_csv(get(eff_opts, "opt-in", ""), eff_opts.count("opt-in") > 0,
-                                 get(eff_opts, "disable", ""), eff_opts.count("disable") > 0);
-    if (eff_opts.count("disable")) {
-      c.sel.disable = kern::split_selection_csv(eff_opts.at("disable"), "--disable");
-    } else {
-      c.sel.disable = {c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"};
-    }
-    if (c.sel.mode != kern::Mode::Default && !c.sel.has_disable("*/dense2", false)) {
-      if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "*/dense2";
-      else c.sel.disable.push_back("*/dense2");
-    }
-    if (eff_opts.count("opt-in")) {
-      c.sel.opt_in = kern::split_selection_csv(eff_opts.at("opt-in"), "--opt-in");
-    }
+    const std::optional<std::string> cli_mode =
+        eff_opts.count("mode") ? std::optional<std::string>(eff_opts.at("mode")) : std::nullopt;
+    const std::string mode = kern::resolve_mode_string(cli_mode, "default");
+    c.sel = build_serve_selection(eff_opts);
     {
-      const bool repro_flag = get(eff_opts, "reproducible", "0") != "0";
-      if (repro_flag) c.sel.require_batch_invariance = true;
+      float dummy_rr = 0.0f, dummy_rp = -1.0f;
+      resolve_serve_relax_defaults(eff_opts, c.sel, dummy_rr, dummy_rp);
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
-      const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
-      const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
-      const double explicit_relax_prose_val =
-          eff_opts.count("relax-prose") ? parse_strict_double(eff_opts.at("relax-prose"), "--relax-prose") : -1.0;
-      const bool explicit_relax = eff_opts.count("relax") > 0 && explicit_relax_val > 0.0;
-      const bool explicit_relax_prose = eff_opts.count("relax-prose") > 0 && explicit_relax_prose_val > 0.0;
-      const bool dis_relax = c.sel.has_disable("relax");
-      const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax;
-      if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-        fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-      }
-      if (no_relax_flag && !c.sel.has_disable("relax", false)) {
-        if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-        else c.sel.disable.push_back("relax");
-      }
-      if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-        if (exact_or_repro) {
-          fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-               mode != "default" ? mode : "reproducible");
-        }
-      }
-      if (!opt_in_relax) {
-        if (explicit_relax && static_cast<float>(explicit_relax_val) < 0.30f) {
-          fail("--relax below 0.30 requires --opt-in relax");
-        }
-        if (explicit_relax_prose && static_cast<float>(explicit_relax_prose_val) < 0.10f) {
-          fail("--relax-prose below 0.10 requires --opt-in relax");
-        }
-      }
       const bool dis_gdn_fp16 = c.sel.has_disable("gdn-fp16");
       const bool opt_in_gdn_fp16 = c.sel.has_opt_in("gdn-fp16") && !dis_gdn_fp16;
       if (opt_in_gdn_fp16 && exact_or_repro) {
         fail("GDN fp16 recurrent state (--opt-in gdn-fp16) is lossy and cannot be used in {} mode",
-             mode != "default" ? mode : "reproducible");
+             (mode != "default" && mode != "fast") ? mode : "reproducible");
       }
     }
     if (eff_opts.count("kv")) {
@@ -3122,8 +3078,12 @@ class GpuBackend final : public Backend {
         lossy.insert("pf-hi (opt-in)");
       }
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance) {
-        if (eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
+        if (cfg_.sel.pf_far_topk != 0 &&
+            eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
           lossy.insert("pf-far (opt-in)");
+        }
+        if (cfg_.sel.route_tau > 0.f && !cfg_.sel.has_disable("route-tau")) {
+          lossy.insert("route-tau (opt-in)");
         }
         const kern::Entry* e_gch =
             any_gdn ? eng.registry().find("pf_gdn_gch", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) : nullptr;
@@ -3140,18 +3100,9 @@ class GpuBackend final : public Backend {
       collect_from_engine(se_->base());
     }
     if (cfg_.sel.mode != kern::Mode::Exact) {
-      const bool no_relax_flag = get(opts_, "no-relax", "0") != "0";
-      const bool dis_relax_info = no_relax_flag || cfg_.sel.has_disable("relax");
-      const char* env_dr_info = std::getenv("VX_DEFAULT_RELAX");
-      const bool env_dr_info_off = env_dr_info && *env_dr_info && std::strtod(env_dr_info, nullptr) <= 0.0;
-      const double relax_prose_v = opts_.count("relax-prose") ? parse_strict_double(opts_.at("relax-prose"), "--relax-prose") : -1.0;
-      const double relax_v = opts_.count("relax") ? parse_strict_double(opts_.at("relax"), "--relax") : 0.0;
-      const bool explicit_relax_prose_pos = opts_.count("relax-prose") && relax_prose_v > 0.0;
-      const bool explicit_relax_zero = opts_.count("relax") && relax_v <= 0.0 && !explicit_relax_prose_pos;
-      const bool explicit_relax_pos =
-          !dis_relax_info && ((opts_.count("relax") && relax_v > 0.0) || explicit_relax_prose_pos);
-      if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance &&
-          (explicit_relax_pos || (!dis_relax_info && !env_dr_info_off && !explicit_relax_zero))) {
+      float eff_rr = 0.0f, eff_rp = -1.0f;
+      resolve_serve_relax_defaults(opts_, cfg_.sel, eff_rr, eff_rp);
+      if (eff_rr > 0.0f || eff_rp > 0.0f) {
         lossy.insert("relax");
       }
     }

@@ -1708,10 +1708,12 @@ void ensure_smem_attrs(int dev, int optin_smem) {
     (void)cudaGetLastError();
   };
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::F16>), sizeof(PfFa2Sm86Smem));
+  cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Int8>), sizeof(PfFa2Sm86Smem));
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_int8_sm86_kernel), 0);
   cfg(reinterpret_cast<const void*>(&pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Q4>), sizeof(PfFa2Sm86Smem));
 #define X_CFG_U(G_)                                                                                                 \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::F16>), 0);                     \
+  cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Int8>), 0);                    \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_int8_sm86_kernel<G_>), 0);                                 \
   cfg(reinterpret_cast<const void*>(&pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Q4>), 0);
   X_CFG_U(2) X_CFG_U(4) X_CFG_U(6) X_CFG_U(8)
@@ -1734,17 +1736,19 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
   if (is_dense_causal) {
     if (n_rows < 16) return false;
     const dim3 g_fa2(static_cast<unsigned>((n_rows + 63) / 64), static_cast<unsigned>(qp.q_heads));
-    if (qp.kv_mode == vx::KvMode::Int8) {
-      // 624 TOPS INT8 IMMA Q*K^T (with full-rate FP32-acc P*V on sm_80/90/100): wins on ALL sm_80+!
+    if (qp.kv_mode == vx::KvMode::Int8 && mode >= 2) {
+      // Opt-in 624 TOPS INT8-Q IMMA Q*K^T (VX_PF_QSA_SM86=2); default mode==1 avoids Q-INT8 double-quantization!
       pf_qsa_fa2_dense_int8_sm86_kernel<<<g_fa2, 128, 0, s>>>(qp, n_rows);
       return true;
     }
-    // Dense F16/Q4 FA2 uses FP16-acc HMMA for GeForce/Workstation sm_86/89/120 only;
+    // Dense F16/Int8/Q4 FA2 uses FP16-acc HMMA for GeForce/Workstation sm_86/89/120 only;
     // keep sm_80/sm_90/sm_100 on arch_pf_ops_hook's full-rate FP32-acc Dense FA2.
     if (!pref_f16_acc) return false;
     if (optin_smem >= static_cast<int>(sizeof(PfFa2Sm86Smem))) {
       if (qp.kv_mode == vx::KvMode::F16) {
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::F16><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
+      } else if (qp.kv_mode == vx::KvMode::Int8) {
+        pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Int8><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
       } else {
         pf_qsa_fa2_dense_sm86_kernel<vx::KvMode::Q4><<<g_fa2, 128, sizeof(PfFa2Sm86Smem), s>>>(qp, n_rows);
       }
@@ -1762,9 +1766,12 @@ bool try_launch_qsa_sm86(int dev, int cc_major, int optin_smem, bool is_dense_ca
   case G_:                                                                                                          \
     if (qp.kv_mode == vx::KvMode::F16)                                                                              \
       pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::F16><<<g_sp, 128, 0, s>>>(qp, n_rows);                        \
-    else if (qp.kv_mode == vx::KvMode::Int8)                                                                        \
-      pf_qsa_sparse_union_int8_sm86_kernel<G_><<<g_sp, 128, 0, s>>>(qp, n_rows);                                    \
-    else                                                                                                            \
+    else if (qp.kv_mode == vx::KvMode::Int8) {                                                                      \
+      if (mode >= 2)                                                                                                \
+        pf_qsa_sparse_union_int8_sm86_kernel<G_><<<g_sp, 128, 0, s>>>(qp, n_rows);                                  \
+      else                                                                                                          \
+        pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Int8><<<g_sp, 128, 0, s>>>(qp, n_rows);                     \
+    } else                                                                                                          \
       pf_qsa_sparse_union_sm86_kernel<G_, vx::KvMode::Q4><<<g_sp, 128, 0, s>>>(qp, n_rows);                         \
     return true;
   switch (G) {

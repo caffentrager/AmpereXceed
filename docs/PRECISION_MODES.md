@@ -1,6 +1,6 @@
 # Precision Modes & Default-On Lossy Optimizations
 
-AmpereXceed separates numerical precision into three explicit runtime modes (`--mode default|reproducible|exact`) and prints every active lossy optimization in its startup notice (`vx plan --notice`, `vx serve`, `vx chat`).
+AmpereXceed separates numerical precision into five explicit runtime presets (`--mode exact|lossless|reproducible|default|fast`, or `VX_MODE`) and prints every active lossy optimization in its startup notice (`vx plan --notice`, `vx serve`, `vx chat`).
 
 ---
 
@@ -8,9 +8,11 @@ AmpereXceed separates numerical precision into three explicit runtime modes (`--
 
 | Mode | KV Cache Default | Greedy Speculative `relax` | Autotuning & Work-Stealing | Kernel Selection Gate |
 |---|---|---|---|---|
-| **`--mode default`** *(default)* | `f16` *(or auto `i8`/`q4` under VRAM squeeze via `VX_AUTO_VRAM_PLAN=1`)* | **ON** (`R=0.30, prose=0.10`) in unshaped `T=0` greedy only; pass `--no-relax` for target-exact | Enabled | `Precision::Exact` + quality-gated `Lossy` + `gpu-kcheck` compat fallback |
-| **`--mode reproducible`** | `f16` | **OFF** (rejected if requested) | Disabled (fixed R-bucket batch-invariant reduction) | Deterministic `Exact` / compat kernels (draft depth defaults to `0`) |
-| **`--mode exact`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on certified architectures (currently `sm_70`; other GPUs use `--mode reproducible` or `VX_ALLOW_CROSS_ARCH_EXACT=1` [unverified]) |
+| **`--mode fast`** | `f16` *(auto `i8`/`q4` under VRAM squeeze)* | **ON** (`R=0.30, prose=0.10`, individually overridable via `--no-relax`) | Enabled | Bundles `pf_hi` + `pf_far` + `pf_lastdead` + `relax` (all individually overridable) |
+| **`--mode default`** *(default)* | `f16` *(auto `i8`/`q4` under VRAM squeeze; set `VX_AUTO_VRAM_PLAN=lossless` to block lossy rungs)* | **OFF (strictly lossless `R=0`)**; opt in via `--mode fast`, `--relax 0.30`, or `VX_DEFAULT_RELAX=1` | Enabled | `Precision::Exact` + quality-gated `Lossy` (`pf_hi` clean HMMA/cuBLAS on `sm_80+`) + `gpu-kcheck` compat |
+| **`--mode reproducible`** | `f16` | **OFF** (rejected if requested) | Disabled (fixed R-bucket batch-invariant reduction) | Deterministic `Exact` / compat kernels (`hilo` prefill; draft depth defaults to `0`) |
+| **`--mode lossless`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | Zero lossy kernels (`hilo` prefill, `f32` KV, no `hc_q8`/`tail_skip`) + `kcheck`-verified lossless formats (`FITQ`/`NL4`) on Ampere `sm_80`/`sm_86` |
+| **`--mode exact`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on certified architectures (currently `sm_70`; on Ampere use `--mode lossless`, `--mode reproducible`, or `VX_ALLOW_CROSS_ARCH_EXACT=1` [unverified]) |
 
 ---
 
@@ -45,12 +47,13 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ## 3. Speculative Verification: Strict Lossless vs Relaxed Greedy
 
-- **Strict Lossless Verification** (always enforced under `--no-relax`, `--mode exact`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
+- **Strict Lossless Verification** (**Default ON** in `--mode default`, and always enforced under `--no-relax`, `--mode lossless`, `--mode exact`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
   - Only tokens matching the target model's exact argmax (or exact rejection-sampling distribution for `temperature > 0`) are accepted.
 - **Relaxed Greedy Acceptance (`--relax 0.30`, `prose=0.10`)**:
-  - **Default-ON** in unshaped greedy (`temperature = 0`) `--mode default` runs across `vx serve`, `vx chat`, `vx bench`, and `vx-spec` (`vx-spec bench --arms|--arm|--verify` disables `relax` unless `--relax` is explicitly passed).
+  - **OFF by default in `--mode default` (since `v0.4.0`)** to eliminate silent token substitutions in coding, tool calling, and Korean/English generation.
+  - **Auto-ON in `--mode fast`** (or opt in via `--relax 0.30` / `VX_DEFAULT_RELAX=1` in `--mode default`).
   - **Not strictly lossless**: accepts a draft token when the target model assigns it high probability within the threshold (`0.30` general / `0.10` prose).
-  - **How to opt out**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
+  - **How to disable even in `--mode fast`**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
 
 ### Concurrent Speculative Depth Rules
 - `TP+EP` full-VRAM caps `2..4` active decoders to `<= 3` draft nodes and `>= 5` to `<= 1`.
@@ -59,14 +62,16 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ---
 
-## 4. Explicit Opt-In Lossy Features (Rejected in `exact`/`reproducible`)
+## 4. Explicit Opt-In Lossy Features (Rejected in `exact`/`lossless`/`reproducible`)
 
-- `--opt-in kv_int8` (with explicit `--kv i8`): INT8 KV cache (`__dp4a` accelerated on `sm_61+`; also eligible for automatic VRAM-pressure selection under `VX_AUTO_VRAM_PLAN=1` unless disabled via `--disable kv_int8` / `--disable all`)
-- `--opt-in kv_q4` (with explicit `--kv q4`): 4-bit NVFP4 + 256-pt Hadamard KV cache (`-71.9%` KV payload; also eligible for automatic VRAM-pressure selection under `VX_AUTO_VRAM_PLAN=1` unless disabled via `--disable kv_q4` / `--disable all`)
+- `--opt-in kv_int8` (with explicit `--kv i8`): INT8 KV cache (`v0.4.0` uses exact FP32/FP16 `Q × dequant(K_i8)` by default — no Q-INT8 double-quantization drift; `VX_PF_QSA_SM86=2` re-enables opt-in INT8-Q IMMA prefill)
+- `--opt-in kv_q4` (with explicit `--kv q4`): 4-bit NVFP4 + 256-pt Hadamard KV cache (`-71.9%` KV payload)
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache
 - `--opt-in gdn-fp16`: IEEE FP16 GDN recurrent state compression (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
-- `--opt-in pf_hi`: single-pass FP16 Tensor-Core prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill)
+- `--opt-in pf_hi`: single-pass FP16 Tensor-Core prefill (default-on across `sm_80+` in `--mode default` using clean `Q8_0→FP16` HMMA / cuBLAS FP32-acc; set `VX_PF_Q8_MODE=2` for opt-in FWHT-128 per-row INT8 peak prefill speed; disable via `--disable pf_hi`)
+- `--opt-in pf_far` / `--pf-far-topk N` / `--pf-far-near N`: far-context prefill MoE top-k pruning (bundled in `--mode fast`, OFF in `--mode default`)
+- `--route-tau F` (`VX_ROUTE_TAU`): dynamic MoE routing gate threshold `w_k < tau * sum(w)` preserving top-1 expert
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds
 
 ---
