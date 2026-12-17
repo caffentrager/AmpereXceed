@@ -6140,7 +6140,7 @@ int main(int argc, char** argv) {
       // 1) S3-FIFO scan resistance: a newly landed cold probation expert (Small, freq=0) must be evicted BEFORE a
       //    protected Main core expert even if the newcomer temporarily has a slightly higher raw value.
       MovingMarket mm("m5-s3fifo", 1, 8, {0}, {4096});
-      mm.set_classes({SlotClass{4096, 0x100000ULL, 3}});
+      mm.set_classes({SlotClass{4096, 0x100000ULL, 3, 0, 0, {}}});
       mm.set_evict_policy(EvictPolicy::S3Fifo);
       (void)mm.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});  // e0, e1 in Main (tag=2, freq=2)
       // Land cold e2 into free slot 2 via window 1 -> enters Small probation (tag=1, freq=0)
@@ -6178,7 +6178,7 @@ int main(int argc, char** argv) {
 
       // 2) LRFU policy: stale expert with old access decays below recently-used expert of equal raw value
       MovingMarket ml("m5-lrfu", 1, 4, {0}, {4096});
-      ml.set_classes({SlotClass{4096, 0x200000ULL, 2}});
+      ml.set_classes({SlotClass{4096, 0x200000ULL, 2, 0, 0, {}}});
       ml.set_evict_policy(EvictPolicy::Lrfu, 0.10);  // half-life = 10 epochs
       (void)ml.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
       ml.note_access(0, 0, 1);    // old access at epoch 1

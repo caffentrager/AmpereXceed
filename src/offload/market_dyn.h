@@ -39,7 +39,7 @@ struct SlotClass {
   uint64_t base2 = 0;
   int n_base = 0;
   uint64_t addr(int s) const { return base2 && s >= n_base ? base2 + bytes * static_cast<uint64_t>(s - n_base) : base + bytes * static_cast<uint64_t>(s); }
-  std::vector<uint64_t> lent;    // Workspace lending (s3:ws_lend): device addresses of lent slots, slot index n_slots + k
+  std::vector<uint64_t> lent{};    // Workspace lending (s3:ws_lend): device addresses of lent slots, slot index n_slots + k
 };
 
 struct TablePatch {
