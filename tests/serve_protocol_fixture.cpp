@@ -1513,6 +1513,114 @@ void test_v050_m4_async_cpu_overlap() {
   check(ms_async < ms_sync * 0.78, "M4 async CPU-GPU overlap measurably accelerates end-to-end latency");
 }
 
+void test_v050_m6_lora_and_model_hotswap() {
+  // Custom mock backend with hot-scalable LoRA adapter table
+  struct LoraMockBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    float adapter_scale = 1.0f;
+    explicit LoraMockBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::string lora_json() const override {
+      return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
+             std::to_string(adapter_scale) + ",\"alpha\":16,\"tensors\":12}]}";
+    }
+    bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+      if (name_or_idx == "0" || name_or_idx == "coder_v1") {
+        adapter_scale = scale;
+        return true;
+      }
+      return false;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mcA;
+  mcA.n_vocab = tok.n_vocab();
+  mcA.eos = {tok.data().eos};
+  mcA.max_slots = 4;
+  mcA.max_context = 512;
+  mcA.max_rows = 4;
+  mcA.salt = 101;
+  auto bA = std::make_unique<LoraMockBackend>(mcA);
+  vx::serve::SchedConfig sc;
+  auto sA = std::make_unique<vx::serve::Scheduler>(*bA, sc);
+  vx::serve::ApiConfig acA;
+  acA.model_id = "model-alpha-v1";
+  auto apiA = std::make_unique<vx::serve::Api>(*sA, tok, &tmpl, trie, acA);
+
+  // Model B holder allocated on live swap
+  std::unique_ptr<LoraMockBackend> bB;
+  std::unique_ptr<vx::serve::Scheduler> sB;
+  std::unique_ptr<vx::serve::Api> apiB;
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(*apiA, hc);
+  svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+    const json j = json::parse(body);
+    const std::string next_id = j.value("model", "");
+    if (next_id.empty()) return vx::serve::HttpReply{400, "application/json", R"({"error":"missing model"})"};
+    publish(nullptr);
+    sA->stop();
+    vx::serve::MockConfig mcB = mcA;
+    mcB.salt = 202;
+    bB = std::make_unique<LoraMockBackend>(mcB);
+    sB = std::make_unique<vx::serve::Scheduler>(*bB, sc);
+    vx::serve::ApiConfig acB = acA;
+    acB.model_id = next_id;
+    apiB = std::make_unique<vx::serve::Api>(*sB, tok, &tmpl, trie, acB);
+    publish(apiB.get());
+    return vx::serve::HttpReply{200, "application/json", json{{"status", "swapped"}, {"model", next_id}}.dump()};
+  });
+  svr.start();
+
+  httplib::Client cli("127.0.0.1", svr.port());
+
+  // 1) Verify Model A active + GET /v1/lora + POST /v1/lora live hot-scale
+  auto r_m1 = cli.Get("/v1/models");
+  check(r_m1 && r_m1->status == 200 && json::parse(r_m1->body)["data"][0]["id"] == "model-alpha-v1",
+        "M6 initial model is model-alpha-v1");
+
+  auto r_l1 = cli.Get("/v1/lora");
+  check(r_l1 && r_l1->status == 200 && json::parse(r_l1->body)["adapters"][0]["name"] == "coder_v1",
+        "M6 GET /v1/lora returns loaded adapters");
+
+  auto r_l2 = cli.Post("/v1/lora", R"({"name":"coder_v1","scale":0.25})", "application/json");
+  check(r_l2 && r_l2->status == 200 && std::fabs(bA->adapter_scale - 0.25f) < 1e-5f,
+        "M6 POST /v1/lora dynamically scales adapter at runtime");
+
+  // 2) Live Model Hot-Swap on the SAME open HTTP port -> model-beta-v2!
+  auto r_sw = cli.Post("/v1/models/swap", R"({"model":"model-beta-v2"})", "application/json");
+  check(r_sw && r_sw->status == 200 && json::parse(r_sw->body)["status"] == "swapped",
+        "M6 POST /v1/models/swap succeeds with 200 OK");
+
+  auto r_m2 = cli.Get("/v1/models");
+  check(r_m2 && r_m2->status == 200 && json::parse(r_m2->body)["data"][0]["id"] == "model-beta-v2",
+        "M6 GET /v1/models reflects swapped model-beta-v2 on same port");
+
+  auto r_chat = cli.Post("/v1/chat/completions",
+                         R"({"model":"model-beta-v2","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0})",
+                         "application/json");
+  check(r_chat && r_chat->status == 200 && json::parse(r_chat->body)["model"] == "model-beta-v2",
+        "M6 POST /v1/chat/completions serves cleanly from hot-swapped model-beta-v2");
+
+  if (sB) sB->stop();
+  svr.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1526,6 +1634,7 @@ int main() {
   test_v042_jump_forward_and_anthropic_api();
   test_v050_m3_hicache_radix_l2_l3();
   test_v050_m4_async_cpu_overlap();
+  test_v050_m6_lora_and_model_hotswap();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

@@ -1,6 +1,7 @@
 // 4b CPU worker lane (S3), see cpu_lane.h. Implements worker thread pinning, spin/park backoff, and the shared-memory
 // claim / take / done completion protocol (offload/shared.h).
 #include "offload/cpu_lane.h"
+#include "offload/hobbit.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "kern/expert_lane_layout.h"  // lane::is_lane / is_nl3 (CpuLane::accepts)
@@ -449,11 +450,24 @@ bool CpuLane::accepts(uint32_t type, Role role) {
 int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const {
   if (layer < 0 || static_cast<size_t>(layer) >= L_.size() || expert < 0 || expert >= E_ || T < 0)
     fail("cpu_lane: compute_chunk out of bounds (layer={}, expert={}, T={})", layer, expert, T);
-  const LayerFmt& f = L_[static_cast<size_t>(layer)];
+  LayerFmt f = L_[static_cast<size_t>(layer)];
   if (chunk < 0 || chunk >= f.nc)
     fail("cpu_lane: compute_chunk chunk={} out of bounds [0, {})", chunk, f.nc);
   HostExpert he = ex_[static_cast<size_t>(layer) * E_ + expert];
   if (live_) he.blob = live_[static_cast<size_t>(layer) * E_ + expert].load(std::memory_order_acquire);  // S5 tier
+  if (cfg_.hobbit_q4 && he.hobbit_q4_blob && (H_ % 32) == 0 && (FF_ % 32) == 0) {
+    he.blob = he.hobbit_q4_blob;
+    he.r4_codes = nullptr;
+    he.r4_hdr = nullptr;
+    he.down_cc = nullptr;
+    f.t_gu = 2u;   // GGML Q4_0
+    f.t_down = 2u;
+    f.gu_row = hobbit::q4_0_row_bytes(H_);
+    f.down_row = hobbit::q4_0_row_bytes(FF_);
+    f.slab_gu = static_cast<int64_t>(FF_) * f.gu_row;
+    f.slab_down = static_cast<int64_t>(H_) * f.down_row;
+    f.blob = 2 * f.slab_gu + f.slab_down;
+  }
   if (!he.blob)
     fail("cpu_lane: null expert blob for layer {} expert {}", layer, expert);
   const int n0 = f.cb[chunk], nn = f.cb[chunk + 1] - n0;  // the chunk's neurons (ChunkGeom)

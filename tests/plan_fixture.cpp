@@ -7,7 +7,9 @@
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "offload/cpu_lane.h"
+#include "offload/hobbit.h"
 #include "offload/market_dyn.h"
 #include "offload/s3_registry.h"
 #include "offload/sched.h"
@@ -6186,6 +6188,79 @@ int main(int argc, char** argv) {
       check(vl.size() == 1 && vl[0].slot == 0, "PASS 50.5: LRFU evicts stale slot 0 while protecting recently-used slot 1");
 
       std::puts("PASS 50 v0.5.0 M5 S3 MovingMarket VRAM L1 S3-FIFO (scan/Ghost) & LRFU policies verified");
+    }
+
+    // PASS 51: v0.5.0 M6-A HOBBIT Mixed-Precision Expert Offload & M6-B Runtime LoRA Loader/Math
+    {
+      // 1) M6-A HOBBIT routing-weight precision tiering
+      using namespace vx::offload::hobbit;
+      const float wts[10] = {0.32f, 0.22f, 0.14f, 0.10f, 0.06f, 0.05f, 0.04f, 0.03f, 0.025f, 0.015f};
+      check(pick_tier(wts, 10, 0, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 51.1: rank 0 always Full");
+      check(pick_tier(wts, 10, 3, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 51.1: rank < min_rank always Full");
+      check(pick_tier(wts, 10, 4, 0.08f, 4, 0.03f) == PrecisionTier::Low4, "PASS 51.1: low-weight rank 4 picks Low4");
+      check(pick_tier(wts, 10, 9, 0.08f, 4, 0.03f) == PrecisionTier::Low2, "PASS 51.1: ultra-low-weight tail picks Low2");
+      // Never downgrade max-weight slot even if placed at tail index
+      const float wts_rev[6] = {0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.90f};
+      check(pick_tier(wts_rev, 6, 5, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 51.1: max-weight slot always Full");
+
+      // 2) M6-A HOBBIT Q4_0 shadow blob quantization round-trip & bandwidth savings (F16 -> Q4_0 = -71.9%)
+      const int H = 64, ff = 32;
+      check(worth_q4_shadow(1u /*F16*/, 1u /*F16*/, H, ff) && worth_q4_shadow(8u /*Q8_0*/, 8u /*Q8_0*/, H, ff),
+            "PASS 51.2: F16 and Q8_0 qualify for HOBBIT Q4_0 shadow");
+      check(!worth_q4_shadow(2u /*Q4_0*/, 2u /*Q4_0*/, H, ff), "PASS 51.2: Q4_0 already compact (no redundant shadow)");
+      std::vector<float> src_f32(static_cast<size_t>(2 * ff * H + H * ff));
+      for (size_t i = 0; i < src_f32.size(); ++i) src_f32[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.5f;
+      std::vector<uint8_t> shadow;
+      const bool built = build_q4_shadow_blob(0u /*F32*/, 0u /*F32*/, reinterpret_cast<const uint8_t*>(src_f32.data()), H, ff, shadow);
+      check(built && shadow.size() == static_cast<size_t>(q4_0_blob_bytes(H, ff)),
+            "PASS 51.2: HOBBIT Q4_0 shadow blob exact byte size (-86% vs F32)");
+      std::vector<float> deq(static_cast<size_t>(H));
+      vx::quant::dequant_row(2u /*Q4_0*/, shadow.data(), deq.data(), H);
+      double err2 = 0.0, ref2 = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const double d = static_cast<double>(deq[static_cast<size_t>(i)] - src_f32[static_cast<size_t>(i)]);
+        err2 += d * d;
+        ref2 += static_cast<double>(src_f32[static_cast<size_t>(i)]) * static_cast<double>(src_f32[static_cast<size_t>(i)]);
+      }
+      const double rel_l2 = std::sqrt(err2 / std::max(1e-12, ref2));
+      check(rel_l2 < 0.12, "PASS 51.2: HOBBIT Q4_0 shadow row bit-compatible with quant::dequant_row(Q4_0)");
+
+      // 3) M6-B Runtime LoRA parser (Windows drive letter safe), stacked multi-adapter math & hot-scale
+      using namespace vx::lora;
+      const auto sp_win = parse_lora_spec(R"(C:\models\my_lora.gguf:0.75)");
+      check(sp_win.path == R"(C:\models\my_lora.gguf)" && std::fabs(sp_win.scale - 0.75f) < 1e-6f,
+            "PASS 51.3: parse_lora_spec preserves Windows drive letter and parses scale");
+      const auto sp_def = parse_lora_spec(R"(D:\adapters\code.gguf)");
+      check(sp_def.path == R"(D:\adapters\code.gguf)" && std::fabs(sp_def.scale - 1.0f) < 1e-6f,
+            "PASS 51.3: parse_lora_spec defaults scale to 1.0");
+
+      LoraSet lset;
+      const int ad0 = lset.add_adapter_synthetic("code_lora", 0.5f, 4.0f);  // alpha=4, rank=2 -> alpha_scale=2.0, eff=1.0
+      const int ad1 = lset.add_adapter_synthetic("ko_lora", 2.0f, 1.0f);    // alpha=1, rank=1 -> alpha_scale=1.0, eff=2.0
+      LoraPair p0{"blk.0.attn_q.weight", ad0, 2, 4, 3, 2.0f,
+                  {1, 0, 0, 0,  0, 1, 0, 0},       // A [2, 4]
+                  {1, 2,  3, 4,  5, 6}};            // B [3, 2]
+      LoraPair p1{"blk.0.attn_q", ad1, 1, 4, 3, 1.0f,
+                  {0, 0, 1, 1},                     // A [1, 4]
+                  {1, 1, 1}};                       // B [3, 1]
+      lset.add_pair_synthetic(std::move(p0));
+      lset.add_pair_synthetic(std::move(p1));
+      const float x[4] = {2.f, 3.f, 1.f, 4.f};
+      float y[3] = {10.f, 20.f, 30.f};
+      lset.apply_host("blk.0.attn_q.weight", x, 4, y, 3, 1);
+      // p0: tmp=[2,3], B@tmp=[8, 18, 28], eff=1.0 -> +[8, 18, 28]
+      // p1: tmp=[5],   B@tmp=[5, 5, 5],   eff=2.0 -> +[10, 10, 10]
+      // y = [28, 48, 68]
+      check(std::fabs(y[0] - 28.f) < 1e-5f && std::fabs(y[1] - 48.f) < 1e-5f && std::fabs(y[2] - 68.f) < 1e-5f,
+            "PASS 51.4: stacked multi-adapter LoRA apply_host exact math");
+      // Hot-disable ad1 (scale=0.0) -> only p0 applies!
+      check(lset.set_scale_by_name("ko_lora", 0.0f), "PASS 51.4: set_scale_by_name updates adapter scale");
+      float y2[3] = {0.f, 0.f, 0.f};
+      lset.apply_host("blk.0.attn_q", x, 4, y2, 3, 1);
+      check(std::fabs(y2[0] - 8.f) < 1e-5f && std::fabs(y2[1] - 18.f) < 1e-5f && std::fabs(y2[2] - 28.f) < 1e-5f,
+            "PASS 51.4: scale=0 cleanly disables adapter without reloading");
+
+      std::puts("PASS 51 v0.5.0 M6 HOBBIT mixed-precision offload & Runtime LoRA adapter math verified");
     }
 
 #if defined(VX_HAVE_CUDA)

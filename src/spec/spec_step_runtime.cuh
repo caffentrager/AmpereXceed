@@ -6677,4 +6677,22 @@ void SpecEngine::acquire_prefill_workspace() {
   if (impl_->eng) impl_->eng->acquire_prefill_workspace();
 }
 
+bool SpecEngine::set_lora_scale(const std::string& name_or_idx, float scale) {
+  impl_->require_open();
+  if (pipeline_) {
+    bool any = false;
+    for (size_t k = 0; k < pipeline_->n_stages(); ++k) {
+      if (pipeline_->stage(k).set_lora_scale(name_or_idx, scale)) any = true;
+    }
+    return any;
+  }
+  return impl_->eng ? impl_->eng->set_lora_scale(name_or_idx, scale) : false;
+}
+
+std::vector<lora::AdapterInfo> SpecEngine::lora_adapters() const {
+  if (!impl_) return {};
+  if (pipeline_ && pipeline_->n_stages() > 0) return pipeline_->stage(0).lora_adapters();
+  return impl_->eng ? impl_->eng->lora_adapters() : std::vector<lora::AdapterInfo>{};
+}
+
 

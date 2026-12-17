@@ -373,6 +373,14 @@ class GpuBackend final : public Backend {
     }
     const std::string track_off = get(eff_opts, "track-off", "none");
     if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
+    if (eff_opts.count("lora")) {
+      const std::string lora_raw = get(eff_opts, "lora", "");
+      if (!lora_raw.empty()) {
+        for (const auto& item : split(lora_raw, ',')) {
+          if (!item.empty()) c.lora_specs.push_back(item);
+        }
+      }
+    }
     kern::validate_selection_options(c.sel);
     kern::validate_lossy_env_gates(
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());
@@ -3092,6 +3100,23 @@ class GpuBackend final : public Backend {
     return true;
   }
   bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+
+  std::string lora_json() const override {
+    if (!se_) return "{\"adapters\":[]}";
+    const auto ads = se_->lora_adapters();
+    std::string out = "{\"adapters\":[";
+    for (size_t i = 0; i < ads.size(); ++i) {
+      if (i > 0) out += ",";
+      out += std::format("{{\"index\":{},\"name\":\"{}\",\"scale\":{:.6g},\"alpha\":{:.6g},\"tensors\":{}}}",
+                         i, ads[i].name, ads[i].scale, ads[i].alpha, ads[i].n_pairs);
+    }
+    out += "]}";
+    return out;
+  }
+  bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+    if (!se_) return false;
+    return se_->set_lora_scale(name_or_idx, scale);
+  }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;

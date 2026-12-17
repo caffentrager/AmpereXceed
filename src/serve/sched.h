@@ -167,6 +167,8 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
+  std::string lora_json() const;
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
   const Backend& backend() const { return b_; }
 

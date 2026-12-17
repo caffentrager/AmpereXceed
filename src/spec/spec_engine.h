@@ -323,6 +323,8 @@ class SpecEngine {
   void set_kv_evict_callback(std::function<int(int)> cb);
   uint64_t release_prefill_workspace();
   void acquire_prefill_workspace();
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   // Diagnosis: the committed state of a request slot (GDN state + conv history, KV / pooled pages, rings) as bytes,
   // for bit comparisons between a speculative run and a T = 1 run.

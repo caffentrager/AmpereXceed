@@ -113,6 +113,8 @@ class Api {
   HttpReply detokenize(const std::string& body) const;
   HttpReply cancel(const std::string& body);
   HttpReply sleep_wake(bool sleep);
+  HttpReply lora_list() const;
+  HttpReply lora_update(const std::string& body);
 
   // The prompt a chat body renders to (tests, vx chat --show-prompt) and exact input token count (/v1/messages/count_tokens).
   std::string render_chat(const std::string& body) const;

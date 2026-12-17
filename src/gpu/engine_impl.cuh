@@ -1,6 +1,7 @@
 // Engine::Impl (included once, at the end of src/gpu/engine.cu: one translation unit with the kernels).
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
+#include "kern/lora_ops.cuh"
 #include "plan/vram_budget.h"
 #include "vision/vision_cuda.h"
 #include "arch_decode_hooks.cuh"
@@ -53,6 +54,7 @@ struct W {
   int64_t row_bytes = 0;
   bool hc_up_positive = false;  // all actual uploaded Q8 half scales are positive finite; false means original kernel
   bool hc_q8s = false;          // 16B-aligned split-Q8_0 layout (bit-identical to Q8_0, zero-barrier Q8S HC)
+  int lora_slot = -1;           // v0.5.0 M6-B: index into Engine::Impl::lora_slots (-1 = no LoRA attached)
 };
 enum class ShardKind : uint8_t {
   None = 0,
@@ -349,6 +351,48 @@ struct Engine::Impl {
   cudaEvent_t tp_ev_ab = nullptr;
 
   KvPagePool kv_pool;
+  // v0.5.0 M6-B: Runtime LoRA adapters (uploaded once at load; live GPU scale array allows graph-safe hot-scaling)
+  lora::LoraSet lora_set;
+  std::vector<std::vector<kern::DeviceLoraBinding>> lora_slots;
+  float* d_lora_scales = nullptr;
+  float* d_lora_tmp = nullptr;
+  size_t lora_tmp_elems = 0;
+  int lora_max_rank = 0;
+
+  void apply_lora_on_stream(int slot, const float* x, int ldx, float* y, int ldy, int R, cudaStream_t s) {
+    if (slot < 0 || static_cast<size_t>(slot) >= lora_slots.size() || R <= 0 || !d_lora_scales) return;
+    const auto& binds = lora_slots[static_cast<size_t>(slot)];
+    if (binds.empty()) return;
+    const size_t need = static_cast<size_t>(R) * static_cast<size_t>(std::max(1, lora_max_rank));
+    if (need > lora_tmp_elems) {
+      d_lora_tmp = dalloc<float>(need, &buf_bytes);
+      lora_tmp_elems = need;
+    }
+    for (const auto& b : binds) {
+      kern::launch_lora_add(b, x, ldx, y, ldy, R, d_lora_tmp, d_lora_scales, s);
+    }
+    ck();
+  }
+
+  bool set_lora_scale(const std::string& name_or_idx, float scale) {
+    if (lora_set.adapters().empty() || !d_lora_scales || !std::isfinite(scale)) return false;
+    bool ok = false;
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_set.adapters().size()) {
+      ok = lora_set.set_scale(static_cast<int>(idx), scale);
+    } else {
+      ok = lora_set.set_scale_by_name(name_or_idx, scale);
+    }
+    if (!ok) return false;
+    std::vector<float> h_sc;
+    h_sc.reserve(lora_set.adapters().size());
+    for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+    VX_CK(cudaSetDevice(cfg.device));
+    VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    return true;
+  }
   // Dynamic idle-slot VRAM lending (M3): lends unused request slots (GDN/Conv + idle KV tail) to S3 market.
   std::function<void(const std::vector<std::pair<void*, size_t>>&, bool)> slot_lend_cb;
   std::vector<uint8_t> slot_is_lent;
@@ -1167,6 +1211,47 @@ struct Engine::Impl {
       if (dense_arena) cold_dense_uploaded = true;
       dense_payload_loaded = true;
       for (const auto& sh : mf.shards()) sh.map.drop_cache(false);
+    }
+    // v0.5.0 M6-B: Load --lora adapters and bind matching unsharded dense W matrices on GPU
+    if (copy_payload && !cfg.lora_specs.empty() && lora_slots.empty()) {
+      lora_set.clear();
+      for (const auto& sp : cfg.lora_specs) {
+        if (!sp.empty()) (void)lora_set.load(lora::parse_lora_spec(sp));
+      }
+      if (!lora_set.empty()) {
+        std::vector<float> h_sc;
+        h_sc.reserve(lora_set.adapters().size());
+        for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+        d_lora_scales = dalloc<float>(h_sc.size(), &dense_bytes);
+        VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (size_t idx = 0; idx < dense_list.size(); ++idx) {
+          if (dense_shards[idx].kind != ShardKind::None) continue;
+          const auto* t = dense_list[idx].first;
+          W* w = dense_list[idx].second;
+          const auto pids = lora_set.find_pairs(t->name);
+          if (pids.empty()) continue;
+          std::vector<kern::DeviceLoraBinding> binds;
+          for (int pid : pids) {
+            const auto& pr = lora_set.pairs()[static_cast<size_t>(pid)];
+            if (pr.in_dim != w->ncols || pr.out_dim != w->nrows) continue;
+            float* da = dalloc<float>(pr.a.size(), &dense_bytes);
+            float* db = dalloc<float>(pr.b.size(), &dense_bytes);
+            VX_CK(cudaMemcpy(da, pr.a.data(), pr.a.size() * sizeof(float), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(db, pr.b.data(), pr.b.size() * sizeof(float), cudaMemcpyHostToDevice));
+            binds.push_back(kern::DeviceLoraBinding{da, db, pr.rank, pr.in_dim, pr.out_dim, pr.adapter_idx, pr.alpha_scale});
+            if (pr.rank > lora_max_rank) lora_max_rank = pr.rank;
+          }
+          if (!binds.empty()) {
+            w->lora_slot = static_cast<int>(lora_slots.size());
+            lora_slots.push_back(std::move(binds));
+          }
+        }
+        if (lora_max_rank > 0) {
+          const size_t init_elems = static_cast<size_t>(std::max(64, rows_cap)) * static_cast<size_t>(lora_max_rank);
+          d_lora_tmp = dalloc<float>(init_elems, &buf_bytes);
+          lora_tmp_elems = init_elems;
+        }
+      }
     }
   }
 
@@ -3626,8 +3711,16 @@ struct Engine::Impl {
         ck();
       });
     }
+    if (!lora_slots.empty() && fuse == Fuse::None) {
+      for (const auto& sg : segs) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi == EPI_NONE) {
+          apply_lora_on_stream(sg.w->lora_slot, x, ldx, sg.y, sg.ldy, R, st);
+        }
+      }
+    }
   }
   bool fusable(Fuse f, const W& w, int R) const {
+    if (w.lora_slot >= 0) return false;
     if (R > kGemvRows && can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, nullptr)) return false;
     if (D.HC != dense::kEpHC || !dense::gemv2_supported(static_cast<int>(w.type), w.ncols)) return false;
     if (f == Fuse::Combine && D.n_used > dense::kEpMaxUsed) return false;
@@ -3663,7 +3756,7 @@ struct Engine::Impl {
   }
   bool r5_moe_mega_eligible(int l, int R, const uint64_t* vram_ptr) const {
     using namespace vx::arch::ampere::r5;
-    if (R != 1 || tp_dense_active || tp_ep_moe_fn || !vram_ptr || !r5_moe_mega_on() ||
+    if (R != 1 || !lora_slots.empty() || tp_dense_active || tp_ep_moe_fn || !vram_ptr || !r5_moe_mega_on() ||
         cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance ||
         !device_coop_supported() || !hc3_sc[0].groups || !hc3_sc[0].xq || !hc3_sc[0].hq || !hc3_sc[0].gate ||
         !pick("hc3_expert", kAnyFormat, 1))
@@ -4070,7 +4163,7 @@ struct Engine::Impl {
   void step_gdn(const LayerW& w, int R) {
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && !tp_dense_active && P.gdn_state_f16 == nullptr && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
-        vx::arch::ampere::r5::r5_gdn_mega_on_for(n_ram == 0) &&
+        lora_slots.empty() && vx::arch::ampere::r5::r5_gdn_mega_on_for(n_ram == 0) &&
         w.qkv.type == T_Q8_0 && w.z.type == T_Q8_0 && w.out.type == T_Q8_0 &&
         w.alpha.type == w.beta.type &&
         w.qkv.ncols == D.H && w.z.ncols == D.H && w.alpha.ncols == D.H && w.beta.ncols == D.H &&
@@ -4180,7 +4273,7 @@ struct Engine::Impl {
     const int qq = D.q_heads * D.hd;
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && !tp_dense_active && P.gdn_state_f16 == nullptr && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
-        vx::arch::ampere::r5::r5_qsa_mega_on_for(n_ram == 0) &&
+        lora_slots.empty() && vx::arch::ampere::r5::r5_qsa_mega_on_for(n_ram == 0) &&
         w.q.type == T_Q8_0 && w.k.type == T_Q8_0 && w.v.type == T_Q8_0 && w.o.type == T_Q8_0 &&
         w.q.ncols == D.H && w.k.ncols == D.H && w.v.ncols == D.H &&
         w.iq.ncols == D.H && w.ik.ncols == D.H && w.o.nrows == D.H && w.o.ncols == qq &&

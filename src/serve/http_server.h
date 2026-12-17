@@ -2,12 +2,14 @@
 // HTTP server front-end (cpp-httplib, MIT, third_party/httplib): routes OpenAI and Ollama endpoints to serve::Api,
 // streams SSE responses, and enforces API-key authentication. Bound to localhost by default; binding to any non-loopback
 // address requires an API key (start() refuses otherwise). Makes no outbound network connections; logs remain local.
+#include <functional>
 #include <memory>
 #include <string>
 
 namespace vx::serve {
 
 class Api;
+struct HttpReply;
 
 struct HttpConfig {
   std::string host = "127.0.0.1";
@@ -31,6 +33,10 @@ class HttpServer {
   void stop();
   int port() const;      // the bound port
   void wait();           // until stop()
+  // v0.5.0 M6-C: Live model hot-swap (`POST /v1/models/swap`). Handler receives the JSON body and a `publish(Api*)`
+  // callback invoked under exclusive lock once the old model has drained and the new model is ready.
+  using SwapFn = std::function<HttpReply(const std::string& body, std::function<void(Api*)> publish)>;
+  void set_swap_handler(SwapFn fn);
 
  private:
   struct Impl;

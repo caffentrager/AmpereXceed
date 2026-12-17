@@ -47,6 +47,8 @@ struct HostExpert {
   // The same bytes as the row-major slab, so the kernels' arithmetic is unchanged; a chunk then reads one contiguous
   // run instead of a 36 B slice per 360 B row (avoiding cache lines shared across neighbouring chunks). nullptr = read the slab.
   const uint8_t* down_cc = nullptr;
+  // v0.5.0 M6-A HOBBIT: optional compact Q4_0 (4.5 bpw) shadow blob for high-bit experts (>5 bpw) on tail misses.
+  const uint8_t* hobbit_q4_blob = nullptr;
 };
 
 inline bool e2_q8_b32_on() {
@@ -75,6 +77,7 @@ struct CpuLaneConfig {
   bool act_q8 = false;
   bool act_q8_nl3 = false;  // allow NL3 (51..53) on int8 path only when explicitly opted in via s3:cpu_act=q8 or --opt-in cpu-act-q8
   bool act_q8_b32 = false;  // allow Q8_0 / IQ4_NL gate/up on int8 path when VX_CPU_Q8_B32 is set with --opt-in cpu-act-q8
+  bool hobbit_q4 = false;   // v0.5.0 M6-A HOBBIT: use compact Q4_0 shadow blobs when populated (--opt-in hobbit)
   // int8 path, down rows of the slab (a chunk's 18-68 B column slice per row): prefetch this many rows ahead (e2cpu
   // pf_row; timing only, bits unchanged; s3:cpu_pf8=D). The fp32 path has its own (cpu_pf=G,D). 0 = none.
   int q8_pf_down = 0;

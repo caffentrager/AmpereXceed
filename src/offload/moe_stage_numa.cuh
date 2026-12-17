@@ -327,6 +327,7 @@ struct MoeStage::Impl {
   std::vector<int> ws_last_dropped;  // the items the last reclaim took out of the lent slots, in (class, slot) order
   std::vector<uint64_t> host_ptr;  // device-mapped addresses, 0 = not in RAM
   std::vector<HostExpert> hex;
+  std::vector<std::vector<uint8_t>> hobbit_shadows;  // v0.5.0 M6-A HOBBIT Q4_0 shadow pool (owned)
   std::unique_ptr<MovingMarket> mk;
   P1WindowLease p1_lease;
   uint64_t* p1_ready_host = nullptr;

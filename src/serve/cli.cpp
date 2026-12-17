@@ -223,7 +223,7 @@ const std::set<std::string> kValueOpts = {
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
-    "draft", "draft-conf", "depth-rule", "debug-stagger",
+    "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
@@ -287,12 +287,18 @@ Args parse(int argc, char** argv, int from) {
           set_bool01("1");
         }
       } else if (kValueOpts.count(key)) {
+        std::string val;
         if (eq_val.has_value()) {
-          a.opt[key] = *eq_val;
+          val = *eq_val;
         } else if (k + 1 < argc && std::string_view(argv[k + 1]).rfind("--", 0) != 0) {
-          a.opt[key] = argv[++k];
+          val = argv[++k];
         } else {
           fail("--{} needs a value", key);
+        }
+        if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
+          a.opt[key] += "," + val;
+        } else {
+          a.opt[key] = std::move(val);
         }
       } else {
         fail("unknown option --{}", key);
@@ -1379,9 +1385,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::printf("%s", n.text.c_str());
   if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
   if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
-  Scheduler sched(*backend, sched_config(a, *backend, &m));
-  for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a, &m, backend.get()));
+  struct ServeRuntime {
+    ModelCtx m;
+    std::vector<std::unique_ptr<Backend>> backends;
+    std::unique_ptr<Scheduler> sched;
+    std::unique_ptr<Api> api;
+  };
+  auto rt = std::make_unique<ServeRuntime>();
+  rt->m = std::move(m);
+  rt->backends = std::move(backends);
+  rt->sched = std::make_unique<Scheduler>(*rt->backends[0], sched_config(a, *rt->backends[0], &rt->m));
+  for (size_t r = 1; r < rt->backends.size(); ++r) rt->sched->add_replica(*rt->backends[r]);
+  rt->api = std::make_unique<Api>(*rt->sched, *rt->m.tok, rt->m.tmpl.get(), rt->m.trie, api_config(a, &rt->m, rt->backends[0].get()));
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1391,10 +1406,80 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.threads = a.geti("threads", 32);
   if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
   hc.access_log = a.get("access-log", "");
-  HttpServer http(api, hc);
+  HttpServer http(*rt->api, hc);
+  // v0.5.0 M6-C: Live Model Hot-Swap (`POST /v1/models/swap`)
+  Args cur_args = a_serve;
+  http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+      check_json_nesting_depth(body);
+      const json j = json::parse(body);
+      if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
+        return HttpReply{400, "application/json", R"({"error":{"message":"swap requires non-empty string 'model'","type":"invalid_request_error"}})"};
+      }
+      const std::string new_model = j["model"].get<std::string>();
+      if (want_gpu && !fs::exists(utf8_path(new_model))) {
+        return HttpReply{400, "application/json",
+                         json{{"error", {{"message", std::format("model file not found: {}", new_model)}, {"type", "invalid_request_error"}}}}.dump()};
+      }
+      Args next_a = cur_args;
+      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+      else next_a.pos[0] = new_model;
+      next_a.opt.erase("model-id");
+      if (j.contains("model_id") && j["model_id"].is_string()) next_a.opt["model-id"] = j["model_id"].get<std::string>();
+      if (j.contains("kv") && j["kv"].is_string()) next_a.opt["kv"] = j["kv"].get<std::string>();
+      if (j.contains("drafter") && j["drafter"].is_string()) {
+        const std::string d = j["drafter"].get<std::string>();
+        if (d.empty() || d == "none" || d == "off") { next_a.opt.erase("drafter"); next_a.opt["no-drafter"] = "1"; }
+        else { next_a.opt.erase("no-drafter"); next_a.opt["drafter"] = d; }
+      }
+      if (j.contains("lora")) {
+        if (j["lora"].is_string()) {
+          const std::string l = j["lora"].get<std::string>();
+          if (l.empty()) next_a.opt.erase("lora");
+          else next_a.opt["lora"] = l;
+        } else if (j["lora"].is_array()) {
+          std::string joined;
+          for (const auto& it : j["lora"]) {
+            if (it.is_string() && !it.get<std::string>().empty()) {
+              if (!joined.empty()) joined += ",";
+              joined += it.get<std::string>();
+            }
+          }
+          if (joined.empty()) next_a.opt.erase("lora");
+          else next_a.opt["lora"] = joined;
+        }
+      }
+      if (j.contains("slots") && j["slots"].is_number_integer()) next_a.opt["slots"] = std::to_string(j["slots"].get<int>());
+      if (j.contains("ctx") && j["ctx"].is_number_integer()) next_a.opt["ctx"] = std::to_string(j["ctx"].get<int>());
+      // Drain and tear down old runtime to free 100% of VRAM & RAM before loading the replacement model.
+      publish(nullptr);
+      if (rt) {
+        if (rt->sched) rt->sched->stop();
+        rt.reset();
+      }
+      auto next_rt = std::make_unique<ServeRuntime>();
+      load_model(next_a, next_rt->m, want_gpu);
+      std::string swap_notes;
+      next_rt->backends = make_backends(next_a, next_rt->m, gpu, swap_notes);
+      next_rt->sched = std::make_unique<Scheduler>(*next_rt->backends[0], sched_config(next_a, *next_rt->backends[0], &next_rt->m));
+      for (size_t r = 1; r < next_rt->backends.size(); ++r) next_rt->sched->add_replica(*next_rt->backends[r]);
+      next_rt->api = std::make_unique<Api>(*next_rt->sched, *next_rt->m.tok, next_rt->m.tmpl.get(), next_rt->m.trie,
+                                           api_config(next_a, &next_rt->m, next_rt->backends[0].get()));
+      rt = std::move(next_rt);
+      cur_args = std::move(next_a);
+      publish(rt->api.get());
+      const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      json out = {{"status", "swapped"}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
+      return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
+    } catch (const std::exception& e) {
+      return HttpReply{500, "application/json",
+                       json{{"error", {{"message", std::format("model swap failed: {}", e.what())}, {"type", "server_error"}}}}.dump()};
+    }
+  });
   http.start();
   std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
-  if (want_gpu && !backend->info().drafter && !a.has("no-drafter") &&
+  if (want_gpu && !rt->backends[0]->info().drafter && !a.has("no-drafter") &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
   }
@@ -1410,7 +1495,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::signal(SIGTERM, on_signal);
   while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
   std::printf("stopping\n");
-  sched.stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
+  if (rt && rt->sched) rt->sched->stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
   http.stop();
   return 0;
 }
@@ -1919,6 +2004,24 @@ int cmd_ctl(const Args& a) {
       fail("vx ctl cancel: request id must be a non-negative integer, got '{}'", raw_id);
     const uint64_t rid = std::stoull(raw_id);
     res = cli.Post(base + "/cancel", hd, json{{"request", rid}}.dump(), "application/json");
+  } else if (what == "swap") {
+    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--lora PATH[:SCALE]] [--url ...]");
+    cli.set_read_timeout(600, 0);
+    json body = {{"model", a.pos[1]}};
+    if (a.has("kv")) body["kv"] = a.get("kv");
+    if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    if (a.has("lora")) body["lora"] = a.get("lora");
+    if (a.has("model-id")) body["model_id"] = a.get("model-id");
+    res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
+  } else if (what == "lora") {
+    if (a.pos.size() == 1) {
+      res = cli.Get(base + "/lora", hd);
+    } else if (a.pos.size() >= 3) {
+      const double sc = std::stod(a.pos[2]);
+      res = cli.Post(base + "/lora", hd, json{{"name", a.pos[1]}, {"scale", sc}}.dump(), "application/json");
+    } else {
+      fail("usage: vx ctl lora [<adapter_name_or_index> <scale>] [--url http://127.0.0.1:8080/v1]");
+    }
   }
   else fail("vx ctl: unknown action {}", what);
   if (!res) fail("vx ctl: {}", httplib::to_string(res.error()));
@@ -3279,13 +3382,13 @@ void usage() {
       "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
-      "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB]\n"
+      "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"
-      "           [--no-relax] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
+      "           [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--image <img.png>] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--image <img.png>] [--system TEXT] [--no-think] [--show-reasoning]\n"
-      "  vx ctl status|sleep|wake|cancel ID [--url ...]\n"
+      "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url ...]\n"
       "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
       "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"

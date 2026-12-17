@@ -28,6 +28,7 @@
 #include "exec/window.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "model/qwen4exp.h"
 #include "offload/fixed_loss_policy.h"
 
@@ -76,6 +77,7 @@ struct Config {
   int ple_io_threads = 16;  // legacy option name; PleTier uses this as SSD queue depth (minimum 16)
   bool allow_hdd = false;   // CLI --allow-hdd override for rotational disk guard on live direct PLE / S5 tier I/O
   bool drop_file_cache = false;  // after load also drop the model files' page cache (affects every process: run alone)
+  std::vector<std::string> lora_specs;  // v0.5.0 M6-B: --lora <path.gguf>[:scale] runtime LoRA adapters
   // S7 pipeline stage (multi-card PP, src/multi): this engine holds and runs model layers [layer_begin, layer_end) only
   // (end -1 = the last layer). Its layer tables, state pools, timing stamps and the tracks' layer indices are local
   // (local 0 = layer_begin). A stage that does not start at layer 0 has no embedding step (the S7 track receives the
@@ -462,6 +464,9 @@ class Engine {
   // Diagnosis: K then V of request slot `req`, positions [0, n), every QSA layer, as fp32 [layer][pos][kv_head][hd]
   // (the values as stored: fp16 KV builds give the rounded values).
   std::vector<float> dump_kv(int req, int n) const;
+  // v0.5.0 M6-B: Runtime LoRA adapters (live GPU scale update works even with captured CUDA Graphs).
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   struct Impl;
   Impl& impl();  // engine internals for track code (complete type only inside the engine's translation unit)

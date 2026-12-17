@@ -165,6 +165,25 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "Measured S5 Tier Gold spec 28-segment evaluation KL 0.2693 (3.55x 0.0758 tier budget; +td5 0.3060, tasks 223/244 p<0.001, +49.3% speed) -> OptIn only"});
     reg.add(std::move(e));
   }
+  // v0.5.0 M6-A: HOBBIT routing-weight-adaptive mixed-precision expert shadow offload (--opt-in hobbit).
+  {
+    Entry e;
+    e.op = "s3_hobbit";
+    e.impl = "s3";
+    e.format = kAnyFormat;
+    e.r_min = 1;
+    e.r_max = 8;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.bit_class = 0;
+    e.model = small;
+    e.origin = Origin{"HOBBIT mixed-precision expert offloading (Tang et al.) + AmpereXceed Q4_0 shadow pool", "", "", "MIT (AmpereXceed)", "algorithm"};
+    e.lossy = Lossy::OptIn;
+    e.feature = "hobbit";
+    e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0, 0.0, false,
+                                 "Opt-in HOBBIT mixed-precision Q4_0 shadow offload for low-weight tail expert misses"});
+    reg.add(std::move(e));
+  }
   // tail skip (non-resident expert x rank >= 7/8): default-on in its window form at rank 8 (tail_skip=8;tail_mode=window;tail_where=any):
   // bundle KL 0.767x budget, tasks 238/244, MC 318/400 vs 316/400. Exact mode leaves it out (Lossy), reproducible mode leaves the window form out.
   {

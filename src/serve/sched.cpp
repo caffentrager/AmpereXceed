@@ -2983,6 +2983,14 @@ bool Scheduler::all_sleeping() const {
   return true;
 }
 
+std::string Scheduler::lora_json() const { return b_.lora_json(); }
+
+bool Scheduler::set_lora_scale(const std::string& name_or_idx, float scale) {
+  bool ok = b_.set_lora_scale(name_or_idx, scale);
+  for (auto& p : peer_replicas_) ok = p->set_lora_scale(name_or_idx, scale) || ok;
+  return ok;
+}
+
 // Async-lane decision per N bucket: one window for stagger_probe_windows windows, then two lanes for as many per lane; the
 // faster by delivered tokens/s wins (two lanes need stagger_gain over one); probe again after stagger_reprobe_windows
 bool Scheduler::use_lanes(int n) {

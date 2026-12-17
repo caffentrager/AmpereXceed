@@ -1599,6 +1599,28 @@ namespace vx::offload {
         lf[l].nc = geom.n[l];
         for (int c = 0; c <= geom.n[l]; ++c) lf[l].cb[c] = geom.b[l][c];
       }
+      // v0.5.0 M6-A HOBBIT: when opted in (--opt-in hobbit), build compact Q4_0 (4.5 bpw) shadow blobs for
+      // non-resident high-bit experts (>5 bpw, >= 15% savings) to halve CPU DRAM bandwidth on tail misses.
+      if (cfg.cpu.hobbit_q4 && !cfg.reproducible && !cfg.tier) {
+        size_t hobbit_cnt = 0;
+        uint64_t hobbit_src_b = 0, hobbit_dst_b = 0;
+        hobbit_shadows.resize(hex.size());
+        for (size_t i = 0; i < hex.size(); ++i) {
+          if (!hex[i].blob) continue;
+          const int l = static_cast<int>(i / static_cast<size_t>(E));
+          if (hobbit::build_q4_shadow_blob(L[l].t_gu, L[l].t_down, hex[i].blob, H, FF, hobbit_shadows[i])) {
+            hex[i].hobbit_q4_blob = hobbit_shadows[i].data();
+            ++hobbit_cnt;
+            hobbit_src_b += static_cast<uint64_t>(L[l].blob);
+            hobbit_dst_b += static_cast<uint64_t>(hobbit_shadows[i].size());
+          }
+        }
+        if (hobbit_cnt > 0) {
+          place_note += std::format("hobbit Q4_0 shadow {} experts ({:.2f} -> {:.2f} GB, -{:.0f}% DRAM BW); ",
+                                    hobbit_cnt, hobbit_src_b / 1e9, hobbit_dst_b / 1e9,
+                                    100.0 * (1.0 - static_cast<double>(hobbit_dst_b) / std::max<double>(1.0, static_cast<double>(hobbit_src_b))));
+        }
+      }
       {
 #if defined(__linux__)
         ScopedStageNuma lane_numa_guard(stage_numa_node(), cfg.cpu.p_cpus);

@@ -268,6 +268,14 @@ class Backend {
   virtual bool wake() { return false; }
   virtual bool sleeping() const { return false; }
 
+  // v0.5.0 M6-B: Runtime LoRA adapters (live GPU scale adjustment / listing)
+  virtual std::string lora_json() const { return "{\"adapters\":[]}"; }
+  virtual bool set_lora_scale(const std::string& name_or_idx, float scale) {
+    (void)name_or_idx;
+    (void)scale;
+    return false;
+  }
+
   virtual BackendStats stats() const = 0;
   virtual std::string status_json() const { return "{}"; }
 };

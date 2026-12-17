@@ -234,4 +234,12 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   return out;
 }
 
+bool Engine::set_lora_scale(const std::string& name_or_idx, float scale) {
+  return impl_->set_lora_scale(name_or_idx, scale);
+}
+
+std::vector<lora::AdapterInfo> Engine::lora_adapters() const {
+  return impl_->lora_set.adapters();
+}
+
 }  // namespace vx::gpu

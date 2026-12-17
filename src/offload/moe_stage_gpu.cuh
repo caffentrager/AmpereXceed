@@ -24,6 +24,7 @@
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
 #include "offload/defer_queue.h"
+#include "offload/hobbit.h"
 #include "offload/moe_stage.h"
 #include "offload/loss_policy.h"
 #include "offload/p1_leased_policy.h"

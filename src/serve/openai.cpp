@@ -2305,4 +2305,45 @@ HttpReply Api::sleep_wake(bool sleep) {
   return HttpReply{200, "application/json", sleep ? R"({"sleep":"requested"})" : R"({"wake":"requested"})"};
 }
 
+HttpReply Api::lora_list() const {
+  return HttpReply{200, "application/json", impl_->s.lora_json()};
+}
+
+HttpReply Api::lora_update(const std::string& body) {
+  try {
+    const json j = body.empty() ? json::object() : parse_json_bounded(body);
+    if (!j.is_object()) return error_reply(400, "body must be a JSON object");
+    int updated = 0;
+    auto apply_one = [&](const json& item) -> std::string {
+      if (!item.is_object() || !item.contains("scale") || !item["scale"].is_number())
+        return "each LoRA update requires numeric 'scale'";
+      const double sc = item["scale"].get<double>();
+      if (!std::isfinite(sc) || sc < -16.0 || sc > 16.0) return "LoRA scale must be finite in [-16, 16]";
+      std::string key;
+      if (item.contains("name") && item["name"].is_string()) key = item["name"].get<std::string>();
+      else if (item.contains("adapter") && item["adapter"].is_string()) key = item["adapter"].get<std::string>();
+      else if (item.contains("index") && item["index"].is_number_integer()) key = std::to_string(item["index"].get<int>());
+      else return "each LoRA update requires 'name', 'adapter', or 'index'";
+      if (!impl_->s.set_lora_scale(key, static_cast<float>(sc))) return std::format("LoRA adapter '{}' not found", key);
+      ++updated;
+      return {};
+    };
+    if (j.contains("adapters")) {
+      if (!j["adapters"].is_array()) return error_reply(400, "'adapters' must be an array");
+      for (const auto& item : j["adapters"]) {
+        const std::string e = apply_one(item);
+        if (!e.empty()) return error_reply(400, e);
+      }
+    } else {
+      const std::string e = apply_one(j);
+      if (!e.empty()) return error_reply(400, e);
+    }
+    json out = json::parse(impl_->s.lora_json());
+    out["updated"] = updated;
+    return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
+  } catch (const std::exception& e) {
+    return error_reply(400, e.what());
+  }
+}
+
 }  // namespace vx::serve
