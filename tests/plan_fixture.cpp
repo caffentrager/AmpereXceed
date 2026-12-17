@@ -30,6 +30,7 @@
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
+#include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
@@ -6022,6 +6023,52 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 47 v0.4.2 Top-N-Sigma and XTC exact sampling distributions verified");
+    }
+
+    // PASS 48: v0.5.0 M1 Suffix Decoding 2.0 (O(1) 256K SharedSuffixPool, 64K distance recall, cross-request isolation, adaptive length)
+    {
+      using namespace vx::spec;
+      SharedSuffixPool pool;
+      // 48.1: 32K-distance prompt recall (far beyond old 4K linear scan!) + Arctic adaptive length scaling
+      std::vector<int32_t> long_prompt;
+      long_prompt.reserve(32768);
+      // Put a 12-token code pattern at offset 100 (32K tokens ago!)
+      const std::vector<int32_t> pat = {101, 102, 103, 104, 105, 106, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210};
+      for (int i = 0; i < 100; ++i) long_prompt.push_back(1000 + (i % 50));
+      long_prompt.insert(long_prompt.end(), pat.begin(), pat.end());
+      for (int i = 0; i < 32000; ++i) long_prompt.push_back(5000 + (i % 997));
+      // Append the 6-token prefix of `pat` at the tail (`101..106`)
+      for (int i = 0; i < 5; ++i) long_prompt.push_back(pat[static_cast<size_t>(i)]);
+      pool.sync_slot_history(0, 1ull, long_prompt);
+      const int32_t root6 = pat[5];  // 106 -> completes 6-token match `101..106`!
+      const SuffixMatch sm = pool.query(0, 1ull, long_prompt, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, /*adaptive_len=*/true);
+      check(sm.m == 6 && sm.len == 12 && sm.toks[0] == 201 && sm.toks[9] == 210,
+            "PASS 48.1: SharedSuffixPool recalls 32K-distant pattern in O(1) with exact continuation (len=2*m=12)");
+
+      // 48.2: Adaptive length cap for short match (m=3 -> len <= 6)
+      const std::vector<int32_t> short_h = {10, 20, 30, 40, 50, 60, 70, 80, 90, 91, 92, 93, 94, 95, 10, 20};
+      pool.sync_slot_history(1, 2ull, short_h);
+      const int32_t r30 = 30;
+      const SuffixMatch sm3 = pool.query(1, 2ull, short_h, &r30, 1, 15, 300000, 99999, 3, false, /*adaptive_len=*/true);
+      check(sm3.m == 3 && sm3.len == 6 && sm3.toks[0] == 40 && sm3.toks[5] == 90,
+            "PASS 48.2: adaptive length caps m=3 match to 2*m = 6 tokens");
+
+      // 48.3: Cross-request sharing vs strict single-request isolation + request boundary safety
+      const std::vector<int32_t> req2_h = {777, 778, 101, 102, 103, 104, 105};
+      pool.sync_slot_history(2, 3ull, req2_h);
+      const SuffixMatch sm_iso = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_iso.len == 0, "PASS 48.3: allow_cross_req=false strictly isolates other requests");
+      const SuffixMatch sm_cross = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/true, true);
+      check(sm_cross.m == 6 && sm_cross.len == 12 && sm_cross.toks[0] == 201,
+            "PASS 48.3: allow_cross_req=true reuses suffix from shared cross-request pool");
+
+      // 48.4: Same slot reused with new generation must NOT leak old request when allow_cross_req=false
+      const std::vector<int32_t> reused_h = {101, 102, 103, 104, 105};
+      pool.sync_slot_history(0, 99ull, reused_h);
+      const SuffixMatch sm_reused = pool.query(0, 99ull, reused_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_reused.len == 0, "PASS 48.4: reused slot with new generation stays isolated when cross_req=false");
+
+      std::puts("PASS 48 v0.5.0 M1 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req isolation) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

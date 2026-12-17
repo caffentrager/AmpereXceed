@@ -1076,6 +1076,7 @@ struct SpecEngine::Impl {
     return on;
   }
   TokenRecyclingCache token_recycle_{};
+  SharedSuffixPool shared_suffix_pool_{};
   static bool mtp_lazy_scatter_on() {
     static const bool on = [] {
       const char* s = std::getenv("VX_MTP_LAZY_SCATTER");

@@ -1546,7 +1546,7 @@
         dr.hist = sq.hist.empty() ? nullptr : sq.hist.data();
         dr.hist_len = static_cast<int>(sq.hist.size());
         dr.eos_token = E ? E->eos : -1;
-        dr.allow_suffix = suffix_draft_active() && greedy_unshaped;
+        dr.allow_suffix = suffix_draft_active() && !has_gram;
         dr.prose_now = pols[i].prose_now;
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
@@ -1664,6 +1664,27 @@
                 }
                 chain = std::move(gchain);
                 qvals = std::move(gq);
+              } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
+                // v0.5.0 M1: O(1) 256K SharedSuffixPool extension (covers 64K prompts + cross-request pool, T>=0 lossless).
+                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+                const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
+                if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
+                  std::vector<int32_t> tail_c;
+                  tail_c.reserve(1u + chain.size());
+                  tail_c.push_back(roots[i]);
+                  tail_c.insert(tail_c.end(), chain.begin(), chain.end());
+                  const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+                  const int min_m = is_greedy ? 4 : 5;
+                  const int rem = cap_max - static_cast<int>(chain.size());
+                  const SuffixMatch sm = shared_suffix_pool_.query(
+                      rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
+                      rem, D.vocab, dreqs[k].eos_token, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                  for (int j = 0; j < sm.len; ++j) {
+                    chain.push_back(sm.toks[static_cast<size_t>(j)]);
+                    qvals.push_back(0.90f);
+                  }
+                }
               }
               DraftTree t;
               t.root_pos = sq.pos;
@@ -1787,6 +1808,40 @@
               out[i].nodes.push_back(std::move(nd));
               out[i].inclusion.push_back(node_idx);
               if (E && E->eos >= 0 && ft == E->eos) break;
+            }
+          }
+        } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
+          // v0.5.0 M1: Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
+          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_sfx = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_sfx > 0) {
+            const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+            const int min_m = is_greedy ? 3 : 4;
+            const int32_t rt = roots[i];
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, D.vocab,
+                E ? E->eos : -1, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+            double pq = 1.0;
+            for (int c = 0; c < sm.len; ++c) {
+              const int32_t st = sm.toks[static_cast<size_t>(c)];
+              if (st < 0 || st >= D.vocab) break;
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              pq *= 0.90;
+              out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = st;
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              out[i].nodes.push_back(std::move(nd));
+              out[i].inclusion.push_back(node_idx);
+              if (E && E->eos >= 0 && st == E->eos) break;
             }
           }
         }
@@ -5627,6 +5682,11 @@ void SpecEngine::abort_inflight_overlap() {
   }
 }
 void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
+      impl_->reqs[static_cast<size_t>(req)].used) {
+    const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
+    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist);
+  }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req
                            : -1;

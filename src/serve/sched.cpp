@@ -1602,12 +1602,17 @@ void Scheduler::admit() {
     }
     if (r.g.draft_nodes < 0) {
       r.g.draft_nodes = c_.policy.max_nodes;
-      if (r.g.draft_nodes == 0 && r.g.sampler.grammar != nullptr && !c_.reproducible) {
+      if (r.g.draft_nodes == 0 && !c_.reproducible) {
         static const bool gj_on = [] {
           const char* s = std::getenv("VX_GRAMMAR_JUMP");
           return !s || !*s || std::atoi(s) != 0;
         }();
-        if (gj_on) r.g.draft_nodes = std::min(15, std::max(0, b_.info().max_rows - 1));
+        static const bool sfx_on = [] {
+          const char* s = std::getenv("VX_SUFFIX_DRAFT");
+          return !s || !*s || std::atoi(s) != 0;
+        }();
+        const bool allow_nodraft_spec = (r.g.sampler.grammar != nullptr) ? gj_on : sfx_on;
+        if (allow_nodraft_spec) r.g.draft_nodes = std::min(15, std::max(0, b_.info().max_rows - 1));
       }
     }
     if (r.prefill_path == PrefillPath::Auto) {
