@@ -88,9 +88,10 @@ void map_options(const json& j, json& b) {
   if (!j.contains("options") || j["options"].is_null()) return;
   if (!j["options"].is_object()) throw std::runtime_error("options must be an object");
   const json& o = j["options"];
-  for (const char* k : {"temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "stop",
+  for (const char* k : {"temperature", "top_p", "top_k", "min_p", "top_nsigma", "top_n_sigma", "xtc_probability", "xtc_threshold",
+                        "seed", "presence_penalty", "frequency_penalty", "stop",
                         "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "vx_draft",
-                        "vx_relax", "vx_relax_prose", "relax_r", "relax_r_prose"}) {
+                        "vx_relax", "vx_relax_prose", "relax_r", "relax_r_prose", "vx_ko_en_penalty"}) {
     if (o.contains(k)) b[k] = o[k];
   }
   if (o.contains("repeat_penalty")) b["repetition_penalty"] = o["repeat_penalty"];
@@ -488,7 +489,7 @@ HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
 }
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.4.1"
+#define VX_VERSION_STR "0.4.2"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

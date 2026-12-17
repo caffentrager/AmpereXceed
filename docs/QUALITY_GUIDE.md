@@ -67,7 +67,7 @@ VX_AUTO_VRAM_PLAN=lossless VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
 ## 3. Client / Frontend Checklist (Open WebUI, SillyTavern, OpenClaw, Agent Harnesses)
 
 Even with `v0.4.0`'s safe server defaults, **many GUI clients explicitly send `"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0` in every JSON payload**, which overrides server defaults! Check your client preset:
-1. **Chat / Writing / General**: `temperature = 0.7`, `top_p = 0.80–0.95`, `top_k = 20`, `min_p = 0.05`.
+1. **Chat / Writing / General**: `temperature = 0.7`, `top_p = 0.80–0.95`, `top_k = 20`, `min_p = 0.05` (for high-temperature creative writing `T=0.9–1.2`, enable **`top_nsigma = 1.0–1.5`** to suppress tail noise without hurting diversity; add **`xtc_probability = 0.5, xtc_threshold = 0.1`** to reduce clichés).
 2. **Coding / Tool Calling / Agents**: `temperature = 0.0–0.3`, `top_p = 0.90`, `top_k = 20`, `min_p = 0.05`.
 3. **Never send `top_p = 1.0` + `top_k = 0` + `min_p = 0.0` with `temperature >= 0.8`** on a 248K-vocab multilingual MoE model — tail noise will inevitably inject stray CJK/Cyrillic/garbage tokens.
 4. **Keep the GGUF's native chat template** unless you have verified a custom template does not alter `<think>` or tool-call tags.

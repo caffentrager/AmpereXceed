@@ -1256,6 +1256,11 @@ struct Api::Impl {
     sc.top_p = num_float(j, "top_p", c.top_p);
     sc.top_k = num_int(j, "top_k", c.top_k);
     sc.min_p = num_float(j, "min_p", c.min_p);
+    sc.top_nsigma = (j.contains("top_nsigma") && !j["top_nsigma"].is_null())
+                        ? num_float(j, "top_nsigma", c.top_nsigma)
+                        : num_float(j, "top_n_sigma", c.top_nsigma);
+    sc.xtc_probability = num_float(j, "xtc_probability", c.xtc_probability);
+    sc.xtc_threshold = num_float(j, "xtc_threshold", c.xtc_threshold);
     sc.presence_penalty = num_float(j, "presence_penalty", 0.f);
     sc.frequency_penalty = num_float(j, "frequency_penalty", 0.f);
     sc.repeat_penalty = (j.contains("repetition_penalty") && !j["repetition_penalty"].is_null())
@@ -1275,6 +1280,12 @@ struct Api::Impl {
     if (sc.temperature > 0.f && sc.temperature < 1e-5f) sc.temperature = 0.f;
     if (sc.top_p < 0.f || sc.top_p > 1.f)
       throw ApiError(400, "top_p must be in [0, 1]", "invalid_request_error", "top_p");
+    if (sc.top_nsigma < 0.f)
+      throw ApiError(400, "top_nsigma must be >= 0", "invalid_request_error", "top_nsigma");
+    if (sc.xtc_probability < 0.f || sc.xtc_probability > 1.f)
+      throw ApiError(400, "xtc_probability must be in [0, 1]", "invalid_request_error", "xtc_probability");
+    if (sc.xtc_probability > 0.f && (sc.xtc_threshold <= 0.f || sc.xtc_threshold > 0.5f))
+      throw ApiError(400, "xtc_threshold must be in (0, 0.5]", "invalid_request_error", "xtc_threshold");
     if (sc.top_p == 0.f) {
       sc.temperature = 0.f;
       sc.top_p = 1.f;
@@ -2086,6 +2097,13 @@ HttpReply Api::health() const {
 std::string Api::render_chat(const std::string& body) const {
   bool reasoning = false;
   return impl_->render(parse_json_bounded(body), reasoning, nullptr, nullptr);
+}
+
+int64_t Api::count_chat_tokens(const std::string& body) const {
+  bool reasoning = false;
+  std::vector<int32_t> toks;
+  (void)impl_->render(parse_json_bounded(body), reasoning, nullptr, &toks, nullptr);
+  return static_cast<int64_t>(toks.size());
 }
 
 std::string Api::render_tool_gbnf(const std::string& tools_json, const std::string& only, bool parallel) const {

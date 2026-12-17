@@ -15,6 +15,7 @@
 #include <httplib/httplib.h>
 
 #include "core/error.h"
+#include "serve/anthropic.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sha256.h"
@@ -228,15 +229,70 @@ struct HttpServer::Impl {
         });
   }
 
+  // Anthropic Messages API streaming SSE: typed `event: <type>\ndata: <json>\n\n` frames converted from OpenAI events.
+  static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar) {
+    auto q = ar.stream;
+    auto conv = ar.sse_chunk;
+    res.status = 200;
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-VX-Request", std::to_string(ar.request));
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [q, conv](size_t, httplib::DataSink& sink) {
+          std::string ev;
+          bool timed_out = false;
+          if (q->pop(ev, 1000, timed_out)) {
+            std::string batch;
+            bool done = false;
+            for (;;) {
+              batch.append(conv(ev));
+              if (ev == "[DONE]") {
+                done = true;
+                break;
+              }
+              if (batch.size() >= 65536u) break;
+              bool nb_to = false;
+              if (!q->pop(ev, 0, nb_to)) {
+                if (!nb_to) done = true;
+                break;
+              }
+            }
+            if (!batch.empty() && !sink.write(batch.data(), batch.size())) {
+              q->client_gone();
+              return false;
+            }
+            if (done) sink.done();
+            return true;
+          }
+          if (!timed_out) {
+            sink.done();
+            return true;
+          }
+          if (sink.is_writable && !sink.is_writable()) {
+            q->client_gone();
+            return false;
+          }
+          static const std::string ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+          if (!sink.write(ping.data(), ping.size())) {
+            q->client_gone();
+            return false;
+          }
+          return true;
+        },
+        [q](bool success) {
+          if (!success) q->client_gone();
+        });
+  }
+
   void routes() {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       if (!c.cors_allow_origin.empty()) {
         res.set_header("Access-Control-Allow-Origin", c.cors_allow_origin);
         res.set_header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, x-api-key, openai-beta, x-stainless-lang, x-stainless-package-version, "
-            "x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, "
-            "x-stainless-retry-count, x-stainless-timeout");
+            "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, openai-beta, "
+            "x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, "
+            "x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       }
       if (req.path == "/health") {
@@ -328,6 +384,15 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
+    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+      auto is_closed = [&req]() { return req.is_connection_closed(); };
+      AnthropicResult ar = anthropic_messages(api, req.body, api.model_id(), is_closed);
+      if (ar.stream) stream_anthropic(res, ar);
+      else reply(res, ar.reply);
+    });
+    svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
+      reply(res, anthropic_count_tokens(api, req.body, api.model_id()));
+    });
     svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.models()); });
     svr.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
       reply(res, api.model_by_id(req.matches[1]));

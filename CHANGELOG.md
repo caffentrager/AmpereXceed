@@ -4,6 +4,23 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.4.2] - 2026-12-17
+
+### Lossless Grammar/Tool Jump-Forward, Native Anthropic Messages API (`/v1/messages`), & `Top-N-Sigma` / `XTC` Samplers
+- **100% Lossless Grammar & Tool-Call Jump-Forward (`src/serve/grammar.cpp`, `src/serve/sched.cpp`, `src/spec/spec_step_runtime.cuh`, `src/spec/sampler.h`)**:
+  - Added `Grammar::forced_tokens(state, max_tokens)` with `O(1)` per-state memoized GBNF byte-DFA literal-span walking + optional JSON whitespace bridging (`single_forced_cp` + `optional_ws_bridge_cp`) and greedy longest-match tokenization via `VocabTrie::by_text` — eliminating full 248K-token trie scans during speculative recovery.
+  - Integrated into **DFlash2**, **DMTP**, and **target-only (`--no-drafter`)** decode paths (`VX_GRAMMAR_JUMP=1` default, `0` disables; automatically bypassed in `Exact`/`Reproducible` modes). Because every forced token proposal is verified by the exact target model in `verify()`, output remains 100% lossless.
+  - Live RTX 3060 12GB (`Qwen4-35B-A3B 4.2bpw` offload) A/B verification on `sparkDash` Guided JSON: **`--no-drafter` EN `50.9 → 63.0 tok/s (+23.7%)`**, **KO `49.5 → 60.4 tok/s (+22.0%)`** with zero drafter model loaded; DFlash2 EN `111.2 → 112.3 tok/s`.
+- **Native Anthropic Messages API (`POST /v1/messages` & `POST /v1/messages/count_tokens`) (`src/serve/anthropic.{h,cpp}`, `src/serve/http_server.cpp`, `src/serve/openai.{h,cpp}`)**:
+  - Direct proxy-free compatibility with **Claude Code, OpenCode, Anthropic Python/TS SDKs, Cline, and Roo Code** (`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `x-api-key` auth, `anthropic-version`/`anthropic-beta` CORS headers).
+  - Full support for `system` string/block arrays (`cache_control` accepted & `cache_read_input_tokens` mapped from Radix cache hits), multi-turn `thinking` + `text` + `image` (base64/URL) + `tool_use` + `tool_result` blocks, `tools` (`input_schema`), `tool_choice` (`auto`/`none`/`any`/`tool` + `disable_parallel_tool_use`), `thinking` (`enabled`+`budget_tokens`/`disabled`/`adaptive`), non-streaming JSON, canonical typed SSE streaming (`message_start`, `content_block_start/delta/stop`, `thinking_delta`, `text_delta`, `input_json_delta`, `message_delta`, `message_stop`, `ping`), Anthropic error envelopes, and exact `/v1/messages/count_tokens`.
+- **`Top-N-Sigma` (`--top-nsigma`) & Exact-Marginal `XTC` (`--xtc-probability`, `--xtc-threshold`) Samplers (`src/spec/sampler.{h,cpp}`, `src/serve/{cli,openai,ollama,anthropic}.cpp`)**:
+  - **`Top-N-Sigma`** (`top_nsigma` / `top_n_sigma`): pre-temperature statistical logit tail cutoff (`max_z - n·σ`) suppressing high-temperature noise tails without curbing creativity. Verified live on RTX 3060 Korean prose stress test at extreme `T=1.2` (`top_p=1, top_k=0, min_p=0`): foreign-script/garbage collapse dropped **`232 → 6 chars (-97.4%)`** while restoring fluent Korean prose.
+  - **`XTC` (Exclude Top Choices)**: implemented via exact closed-form marginal distribution $P_{\text{final}} = (1 - p_{\text{xtc}}) P + p_{\text{xtc}} P_{\text{excluded}}$, guaranteeing 100% lossless speculative rejection sampling, exact `logprobs`, and `--mode reproducible` invariance.
+- **Verification**: Windows CUDA `sm_86` (`-DVX_WERROR=ON`) **`13/13` CTest PASS** (including new **`PASS 47`** and `serve_protocol_fixture` Jump-Forward + Anthropic `/v1/messages` + `top_nsigma`/`xtc` suites).
+
+---
+
 ## [0.4.1] - 2026-12-17
 
 ### Opt-In Korean-Conversation-Only Soft English Prose Penalty (`--ko-en-penalty on|off|<val>`)

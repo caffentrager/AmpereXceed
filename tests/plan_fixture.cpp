@@ -5942,6 +5942,88 @@ int main(int argc, char** argv) {
       std::puts("PASS 46 v0.4.1 Korean-conversation-only soft English prose penalty (--ko-en-penalty) verified");
     }
 
+    // PASS 47: v0.4.2 Top-N-Sigma and XTC (Exclude Top Choices) exact sampling distributions
+    {
+      using namespace vx::spec;
+      // 47.1: Top-N-Sigma pre-temperature statistical cutoff removes low-logit noise tail even at high T
+      {
+        // Construct logits: 2 strong tokens (+10.0, +9.2) and 18 noise-floor tokens (~0.0)
+        std::vector<float> z(20, 0.0f);
+        z[0] = 10.0f;
+        z[1] = 9.2f;
+        for (size_t i = 2; i < 20; ++i) z[i] = -0.2f + 0.02f * static_cast<float>(i);
+        SamplerConfig cfg;
+        cfg.temperature = 1.5f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.top_nsigma = 1.0f;  // mean ~0.95, sigma ~2.9 -> cut ~7.1 -> keeps only tokens 0 & 1!
+        check(!device_sampler_supports(cfg), "PASS 47.1: top_nsigma must route to exact host sampler");
+        const Dist d = truncate_softmax(z, cfg);
+        check(d.tok.size() == 2 && d.tok[0] == 0 && d.tok[1] == 1,
+              "PASS 47.1: top_nsigma must drop noise-floor tail while preserving top logits even at T=1.5");
+        check(std::fabs((d.p[0] + d.p[1]) - 1.0) < 1e-12, "PASS 47.1: top_nsigma probabilities normalize to 1");
+        // Extreme top_nsigma=0.01 must still preserve argmax (never empty)
+        cfg.top_nsigma = 0.01f;
+        const Dist d1 = truncate_softmax(z, cfg);
+        check(d1.tok.size() == 1 && d1.tok[0] == 0 && std::fabs(d1.p[0] - 1.0) < 1e-12,
+              "PASS 47.1: extreme top_nsigma must always preserve argmax");
+      }
+
+      // 47.2: XTC exact closed-form marginal distribution P_final = (1 - p_xtc) * P + p_xtc * P_excluded
+      {
+        // Logits producing exact softmax P = {0.60, 0.25, 0.15} at T=1.0 (all comfortably >= 0.10)
+        const std::vector<float> z = {
+            static_cast<float>(std::log(0.60)),
+            static_cast<float>(std::log(0.25)),
+            static_cast<float>(std::log(0.15)),
+        };
+        SamplerConfig cfg;
+        cfg.temperature = 1.0f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.xtc_threshold = 0.1f;
+
+        // Full exclusion (p_xtc = 1.0): A(0.60) & B(0.25) excluded, lowest above-threshold C(0.15) kept at 1.0
+        cfg.xtc_probability = 1.0f;
+        check(!device_sampler_supports(cfg), "PASS 47.2: xtc must route to exact host sampler");
+        const Dist d_full = truncate_softmax(z, cfg);
+        check(d_full.tok.size() == 1 && d_full.tok[0] == 2 && std::fabs(d_full.p[0] - 1.0) < 1e-6,
+              "PASS 47.2: XTC p=1.0 keeps only lowest above-threshold token");
+
+        // Half probability (p_xtc = 0.5): exact mixture {0.30, 0.125, 0.575}
+        cfg.xtc_probability = 0.5f;
+        const Dist d_half = truncate_softmax(z, cfg);
+        check(d_half.tok.size() == 3 &&
+                  std::fabs(d_half.prob(0) - 0.30) < 1e-5 &&
+                  std::fabs(d_half.prob(1) - 0.125) < 1e-5 &&
+                  std::fabs(d_half.prob(2) - 0.575) < 1e-5,
+              "PASS 47.2: XTC p=0.5 matches exact closed-form marginal {0.30, 0.125, 0.575}");
+
+        // Partial exclusion (threshold 0.20 -> A & B above, C below -> only A excluded; B & C survive!)
+        cfg.xtc_threshold = 0.20f;
+        cfg.xtc_probability = 1.0f;
+        const Dist d_part = truncate_softmax(z, cfg);
+        check(d_part.tok.size() == 2 && d_part.tok[0] == 1 && d_part.tok[1] == 2 &&
+                  std::fabs(d_part.prob(1) - (0.25 / 0.40)) < 1e-5 &&
+                  std::fabs(d_part.prob(2) - (0.15 / 0.40)) < 1e-5,
+              "PASS 47.2: XTC partial threshold excludes only top choices above lowest-above-threshold");
+
+        // Threshold 0.4 -> only 1 token >= 0.4 -> XTC must be a no-op ({0.60, 0.25, 0.15})
+        cfg.xtc_threshold = 0.4f;
+        cfg.xtc_probability = 0.5f;
+        const Dist d_noop = truncate_softmax(z, cfg);
+        check(d_noop.tok.size() == 3 &&
+                  std::fabs(d_noop.prob(0) - 0.60) < 1e-5 &&
+                  std::fabs(d_noop.prob(1) - 0.25) < 1e-5 &&
+                  std::fabs(d_noop.prob(2) - 0.15) < 1e-5,
+              "PASS 47.2: XTC with <2 tokens above threshold must preserve distribution unchanged");
+      }
+
+      std::puts("PASS 47 v0.4.2 Top-N-Sigma and XTC exact sampling distributions verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

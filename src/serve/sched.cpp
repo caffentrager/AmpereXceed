@@ -1600,7 +1600,16 @@ void Scheduler::admit() {
         }
       }
     }
-    if (r.g.draft_nodes < 0) r.g.draft_nodes = c_.policy.max_nodes;
+    if (r.g.draft_nodes < 0) {
+      r.g.draft_nodes = c_.policy.max_nodes;
+      if (r.g.draft_nodes == 0 && r.g.sampler.grammar != nullptr && !c_.reproducible) {
+        static const bool gj_on = [] {
+          const char* s = std::getenv("VX_GRAMMAR_JUMP");
+          return !s || !*s || std::atoi(s) != 0;
+        }();
+        if (gj_on) r.g.draft_nodes = std::min(15, std::max(0, b_.info().max_rows - 1));
+      }
+    }
     if (r.prefill_path == PrefillPath::Auto) {
       // Fix the producer once at admission, after wake and before cache lookup.
       // A measured cap is one validated configuration, not a crossover for adaptive calls or bulk inputs.

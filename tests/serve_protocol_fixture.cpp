@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -1042,6 +1043,219 @@ void test_mode_presets_and_selection_opts() {
   }
 }
 
+void test_v042_jump_forward_and_anthropic_api() {
+  // 1) Grammar Jump-Forward (forced_tokens) over multi-token JSON Schema literal keys where unique_allowed_token() == -1
+  {
+    const std::vector<std::string> vocab = {
+        "<|im_end|>",    // 0: special EOS
+        "{",             // 1
+        "\"",            // 2
+        "g",             // 3: prefix of gpuIndex (forces unique_allowed_token == -1!)
+        "gpu",           // 4: longest-match part 1
+        "Index",         // 5: longest-match part 2
+        "\":",           // 6
+        " ",             // 7
+        "0",             // 8
+        "1",             // 9
+        "}",             // 10
+        ",",             // 11
+    };
+    auto trie = vx::serve::build_vocab_trie(vocab, {0});
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = vx::serve::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"gpuIndex":{"type":"integer"}},"required":["gpuIndex"],"additionalProperties":false})");
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+
+    uint64_t st = g->start();
+    // Advance '{' and '"' -> now grammar forces literal bytes `gpuIndex"`!
+    st = g->advance(st, 1);  // '{'
+    st = g->advance(st, 2);  // '"'
+    // Because both "g" (3) and "gpu" (4) are valid prefixes, unique_allowed_token() returns -1,
+    // yet forced_tokens() jumps the entire mandatory key + colon (`gpu` + `Index` + `":`) in O(1)!
+    check(g->unique_allowed_token(st) == -1, "BPE prefix split causes unique_allowed_token == -1");
+    const auto jf = g->forced_tokens(st, 8);
+    check(jf.size() == 3 && jf[0] == 4 && jf[1] == 5 && jf[2] == 6,
+          "forced_tokens jumps entire mandatory JSON key + colon ('gpu' + 'Index' + '\":')");
+    for (int32_t ft : jf) {
+      check(g->is_allowed(st, ft), "every jump-forward token is strictly allowed");
+      st = g->advance(st, ft);
+    }
+    // After `":`, integer digits `[0-9]` / optional whitespace branch -> forced_tokens returns empty cleanly
+    check(g->forced_tokens(st, 8).empty(), "forced_tokens returns empty at branching integer value state");
+  }
+
+  // 2) Anthropic /v1/messages (non-stream, SSE streaming with thinking+text+tool_use, count_tokens, error envelope, HTTP CORS)
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "qwen4-35b-a3b";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  hc.cors_allow_origin = "https://ui.example";
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+  httplib::Client cli("127.0.0.1", svr.port());
+
+  // 2a. CORS allows anthropic-version & anthropic-beta
+  {
+    httplib::Headers h = {{"Origin", "https://ui.example"}};
+    auto r = cli.Options("/v1/messages", h);
+    check(r && r->status == 204, "OPTIONS /v1/messages CORS 204");
+    const std::string ah = r->get_header_value("Access-Control-Allow-Headers");
+    check(ah.find("anthropic-version") != std::string::npos && ah.find("anthropic-beta") != std::string::npos,
+          "CORS exposes anthropic-version & anthropic-beta");
+  }
+
+  // 2b. Missing max_tokens returns Anthropic error envelope
+  {
+    const std::string bad = json{{"model", "qwen4-35b-a3b"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}}.dump();
+    auto r = cli.Post("/v1/messages", bad, "application/json");
+    check(r && r->status == 400, "POST /v1/messages missing max_tokens -> 400");
+    const json ej = json::parse(r->body);
+    check(ej["type"] == "error" && ej["error"]["type"] == "invalid_request_error",
+          "Anthropic error envelope format");
+  }
+
+  // 2c. POST /v1/messages/count_tokens
+  {
+    const std::string ct_body = json{
+        {"model", "qwen4-35b-a3b"},
+        {"system", json::array({json{{"type", "text"}, {"text", "You are helpful."}, {"cache_control", {{"type", "ephemeral"}}}}})},
+        {"messages", json::array({json{{"role", "user"}, {"content", "hello world"}}})},
+    }.dump();
+    auto r = cli.Post("/v1/messages/count_tokens", ct_body, "application/json");
+    check(r && r->status == 200, "POST /v1/messages/count_tokens -> 200");
+    const json cj = json::parse(r->body);
+    check(cj.contains("input_tokens") && cj["input_tokens"].get<int64_t>() > 0,
+          "count_tokens returns positive input_tokens");
+  }
+
+  // 2d. Non-streaming /v1/messages with thinking + text + tool_use + multi-turn tool_result
+  const json anth_tools = json::array({
+      json{{"name", "write_file"},
+           {"description", "Write file"},
+           {"input_schema",
+            {{"type", "object"},
+             {"properties", {{"path", {{"type", "string"}}}, {"line_count", {{"type", "integer"}}}}},
+             {"required", {"path"}}}}},
+  });
+  const std::string scripted =
+      "<think>plan</think>Done!\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=line_count>\n3\n</parameter>\n</function>\n</tool_call>";
+  auto script_toks = tok.encode(scripted, true);
+  script_toks.push_back(tok.data().eos);
+  backend.set_script(script_toks);
+
+  const json msg_req = {
+      {"model", "qwen4-35b-a3b"},
+      {"max_tokens", 256},
+      {"system", json::array({json{{"type", "text"}, {"text", "Be concise."}, {"cache_control", {{"type", "ephemeral"}}}}})},
+      {"messages",
+       json::array({
+           json{{"role", "user"}, {"content", "init"}},
+           json{{"role", "assistant"},
+                {"content",
+                 json::array({json{{"type", "thinking"}, {"thinking", "ok"}},
+                              json{{"type", "tool_use"}, {"id", "toolu_1"}, {"name", "write_file"}, {"input", {{"path", "x.py"}}}}})}},
+           json{{"role", "user"},
+                {"content",
+                 json::array({json{{"type", "tool_result"}, {"tool_use_id", "toolu_1"}, {"content", "ok"}},
+                              json{{"type", "text"}, {"text", "next"}}})}},
+       })},
+      {"tools", anth_tools},
+      {"tool_choice", {{"type", "auto"}}},
+      {"thinking", {{"type", "enabled"}, {"budget_tokens", 128}}},
+      {"temperature", 0},
+      {"stream", false},
+  };
+  {
+    auto r = cli.Post("/v1/messages", msg_req.dump(), "application/json");
+    check(r && r->status == 200, "POST /v1/messages non-stream -> 200");
+    const json aj = json::parse(r->body);
+    check(aj["type"] == "message" && aj["role"] == "assistant" && aj["stop_reason"] == "tool_use",
+          "Anthropic non-stream type/role/stop_reason");
+    check(aj["content"].size() == 3 &&
+              aj["content"][0]["type"] == "thinking" && aj["content"][0]["thinking"] == "plan" &&
+              aj["content"][1]["type"] == "text" && aj["content"][1]["text"] == "Done!" &&
+              aj["content"][2]["type"] == "tool_use" && aj["content"][2]["name"] == "write_file" &&
+              aj["content"][2]["input"]["path"] == "a.py" && aj["content"][2]["input"]["line_count"] == 3,
+          "Anthropic non-stream thinking + text + tool_use blocks exact");
+    check(aj["usage"]["input_tokens"].get<int64_t>() > 0 && aj["usage"]["output_tokens"].get<int64_t>() > 0,
+          "Anthropic usage populated");
+  }
+
+  // 2e. Streaming SSE /v1/messages emits canonical Anthropic SSE lifecycle
+  {
+    backend.set_script(script_toks);
+    json sreq = msg_req;
+    sreq["stream"] = true;
+    auto ar = vx::serve::anthropic_messages(api, sreq.dump(), "qwen4-35b-a3b");
+    check(ar.stream != nullptr, "Anthropic streaming returns queue");
+    std::string full_sse;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!ar.stream->pop(ev, 5000, to)) {
+        check(!to, "Anthropic stream timed out");
+        break;
+      }
+      full_sse += ar.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    check(full_sse.find("event: message_start\n") != std::string::npos, "SSE has message_start");
+    check(full_sse.find("\"type\":\"thinking_delta\"") != std::string::npos, "SSE has thinking_delta");
+    check(full_sse.find("\"type\":\"text_delta\"") != std::string::npos, "SSE has text_delta");
+    check(full_sse.find("\"type\":\"tool_use\"") != std::string::npos, "SSE has tool_use block");
+    check(full_sse.find("\"type\":\"input_json_delta\"") != std::string::npos, "SSE has input_json_delta");
+    check(full_sse.find("event: content_block_stop\n") != std::string::npos, "SSE has content_block_stop");
+    check(full_sse.find("event: message_delta\n") != std::string::npos && full_sse.find("\"stop_reason\":\"tool_use\"") != std::string::npos,
+          "SSE has message_delta with stop_reason=tool_use");
+    check(full_sse.find("event: message_stop\n") != std::string::npos, "SSE has message_stop");
+  }
+
+  // 2f. OpenAI API top_nsigma & xtc validation (valid 200 vs invalid 400)
+  {
+    auto ok_toks = tok.encode("hi", true);
+    ok_toks.push_back(tok.data().eos);
+    backend.set_script(ok_toks);
+    const std::string ok_req = json{
+        {"model", "qwen4-35b-a3b"},
+        {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        {"temperature", 0.9},
+        {"top_nsigma", 1.2},
+        {"xtc_probability", 0.5},
+        {"xtc_threshold", 0.1},
+        {"stream", false},
+    }.dump();
+    auto r_ok = api.chat(ok_req);
+    check(r_ok.reply.status == 200, "OpenAI chat accepts valid top_nsigma + xtc");
+    const std::string bad_xtc = json{
+        {"model", "qwen4-35b-a3b"},
+        {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        {"temperature", 0.9},
+        {"xtc_probability", 0.5},
+        {"xtc_threshold", 0.9},
+        {"stream", false},
+    }.dump();
+    auto r_bad = api.chat(bad_xtc);
+    check(r_bad.reply.status == 400, "OpenAI chat rejects xtc_threshold > 0.5");
+  }
+
+  sched.stop();
+  svr.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1266,7 @@ int main() {
   test_parse_util_and_env_registry();
   test_grammar_fast_helpers_exact_parity();
   test_mode_presets_and_selection_opts();
+  test_v042_jump_forward_and_anthropic_api();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

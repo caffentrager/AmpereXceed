@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.4.1 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.4.2 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -87,6 +87,7 @@ set_source_files_properties(
   src/serve/cli.cpp
   src/serve/openai.cpp
   src/serve/ollama.cpp
+  src/serve/anthropic.cpp
   src/serve/gpu_backend.cpp
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp

@@ -223,7 +223,7 @@ const std::set<std::string> kValueOpts = {
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "draft", "draft-conf", "depth-rule", "debug-stagger",
-    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "kv", "mode", "disable",
+    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
@@ -1178,14 +1178,23 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   const double top_p_d = a.getd("top-p", 0.95);
   const int top_k_i = a.geti("top-k", 20);
   const double min_p_d = a.getd("min-p", 0.05);
+  const double top_nsigma_d = a.getd("top-nsigma", 0.0);
+  const double xtc_prob_d = a.getd("xtc-probability", 0.0);
+  const double xtc_thr_d = a.getd("xtc-threshold", 0.1);
   if (temp_d < 0.0 || temp_d > 1e6) fail("--temperature {}: expected in [0, 1e6]", temp_d);
   if (top_p_d < 0.0 || top_p_d > 1.0) fail("--top-p {}: expected in [0, 1]", top_p_d);
   if (top_k_i < -1) fail("--top-k {}: expected >= -1", top_k_i);
   if (min_p_d < 0.0 || min_p_d > 1.0) fail("--min-p {}: expected in [0, 1]", min_p_d);
+  if (top_nsigma_d < 0.0 || top_nsigma_d > 100.0) fail("--top-nsigma {}: expected in [0, 100]", top_nsigma_d);
+  if (xtc_prob_d < 0.0 || xtc_prob_d > 1.0) fail("--xtc-probability {}: expected in [0, 1]", xtc_prob_d);
+  if (xtc_thr_d <= 0.0 || xtc_thr_d > 0.5) fail("--xtc-threshold {}: expected in (0, 0.5]", xtc_thr_d);
   c.temperature = static_cast<float>(temp_d);
   c.top_p = static_cast<float>(top_p_d);
   c.top_k = top_k_i;
   c.min_p = static_cast<float>(min_p_d);
+  c.top_nsigma = static_cast<float>(top_nsigma_d);
+  c.xtc_probability = static_cast<float>(xtc_prob_d);
+  c.xtc_threshold = static_cast<float>(xtc_thr_d);
   resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose);
   const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
   const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;

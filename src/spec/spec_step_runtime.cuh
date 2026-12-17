@@ -1579,18 +1579,24 @@
               std::vector<int32_t> chain = btoks[k];
               std::vector<float> qvals = bq[k];
               if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
+                static const bool gram_jump_on = [] {
+                  const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                  return !s || !*s || std::atoi(s) != 0;
+                }();
                 const Grammar& gram = *cfgs[i]->grammar;
                 uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
                 const auto& topi = (k < btopi.size()) ? btopi[k] : std::vector<int32_t>{};
-                const int m_pos = static_cast<int>(std::min<size_t>(
-                    static_cast<size_t>(std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft)),
+                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+                const int d2_pos = static_cast<int>(std::min<size_t>(
+                    static_cast<size_t>(cap_max),
                     std::max(chain.size(), topi.size() / 16)));
+                const int m_pos = gram_jump_on ? cap_max : d2_pos;
                 std::vector<int32_t> gchain;
                 std::vector<float> gq;
                 gchain.reserve(static_cast<size_t>(m_pos));
                 gq.reserve(static_cast<size_t>(m_pos));
                 double running_pq = 1.0;
-                for (int c = 0; c < m_pos; ++c) {
+                for (int c = 0; c < m_pos; ) {
                   if (c >= 7 && running_pq < 0.01) break;
                   int32_t pick = -1;
                   float pick_q = 0.99f;
@@ -1614,20 +1620,40 @@
                       }
                     }
                   }
-                  if (pick < 0) {
-                    // Check if grammar uniquely forces a single valid token (common in JSON keys/delimiters).
-                    const int32_t single = gram.unique_allowed_token(gs);
-                    if (single >= 0 && single < D.vocab) {
-                      pick = single;
-                      pick_q = 0.99f;
-                    }
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                    ++c;
+                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
                   }
-                  if (pick < 0) break;
-                  gchain.push_back(pick);
-                  gq.push_back(pick_q);
-                  running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                  if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
-                  gs = gram.advance(gs, pick);
+                  if (gram_jump_on) {
+                    // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= D.vocab) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
+                  }
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= D.vocab) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
+                  gs = gram.advance(gs, single);
                 }
                 if (N == 1 && !gchain.empty()) {
                   const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
@@ -1715,11 +1741,55 @@
       }
     }
     if (!mtp) {
+      static const bool gram_jump_on = [] {
+        const char* s = std::getenv("VX_GRAMMAR_JUMP");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const bool allow_no_draft_jf =
+          gram_jump_on && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
+      const int max_win_total = std::max(0, std::min(Rm, Rw));
+      const int per_req_win = (N > 0) ? std::max(0, (max_win_total / static_cast<int>(N)) - 1) : 0;
       for (size_t i = 0; i < N; ++i) {
-        out[i].root_pos = rq(rs[i]).pos;
+        auto& sq = rq(rs[i]);
+        out[i].root_pos = sq.pos;
         DraftNode root;
         root.token = roots[i];
+        root.parent = -1;
+        root.depth = 0;
+        root.id = 0;
+        root.path_q = 1.0;
+        root.kind = ProposalMode::Deterministic;
         out[i].nodes.push_back(root);
+        if (allow_no_draft_jf && cfgs[i] && cfgs[i]->grammar && sts[i] && pols[i].max_nodes > 0 && per_req_win > 0) {
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_jf = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_jf > 0) {
+            const Grammar& gram = *cfgs[i]->grammar;
+            const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+            const auto jf = gram.forced_tokens(gs, max_jf);
+            double pq = 1.0;
+            for (size_t c = 0; c < jf.size(); ++c) {
+              const int32_t ft = jf[c];
+              if (ft < 0 || ft >= D.vocab) break;
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              pq *= 0.995;
+              out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = ft;
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              out[i].nodes.push_back(std::move(nd));
+              out[i].inclusion.push_back(node_idx);
+              if (E && E->eos >= 0 && ft == E->eos) break;
+            }
+          }
+        }
       }
       return out;
     }
@@ -2387,17 +2457,23 @@
                                           dmtp_gram_ok ? &dmtp_topi : nullptr)) {
             draft_ms_sum += dms;
             if (dmtp_gram_ok) {
+              static const bool gram_jump_on = [] {
+                const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                return !s || !*s || std::atoi(s) != 0;
+              }();
               const Grammar& gram = *cfgs[0]->grammar;
               uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
-              const int m_pos = static_cast<int>(std::min<size_t>(
-                  static_cast<size_t>(std::max(0, cap_dmtp - 1)),
+              const int cap_ext = std::max(0, cap_dmtp - 1);
+              const int d2_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(cap_ext),
                   std::max(ext_toks.size(), dmtp_topi.size() / 16)));
+              const int m_pos = gram_jump_on ? cap_ext : d2_pos;
               std::vector<int32_t> gchain;
               std::vector<float> gq;
               gchain.reserve(static_cast<size_t>(m_pos));
               gq.reserve(static_cast<size_t>(m_pos));
               double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
-              for (int c = 0; c < m_pos; ++c) {
+              for (int c = 0; c < m_pos; ) {
                 if (c >= 6 && running_pq < 0.01) break;
                 int32_t pick = -1;
                 float pick_q = 0.99f;
@@ -2421,19 +2497,39 @@
                     }
                   }
                 }
-                if (pick < 0) {
-                  const int32_t single = gram.unique_allowed_token(gs);
-                  if (single >= 0 && single < D.vocab) {
-                    pick = single;
-                    pick_q = 0.99f;
-                  }
+                if (pick >= 0) {
+                  gchain.push_back(pick);
+                  gq.push_back(pick_q);
+                  running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                  ++c;
+                  if (eos_tok >= 0 && pick == eos_tok) break;
+                  gs = gram.advance(gs, pick);
+                  continue;
                 }
-                if (pick < 0) break;
-                gchain.push_back(pick);
-                gq.push_back(pick_q);
-                running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                if (eos_tok >= 0 && pick == eos_tok) break;
-                gs = gram.advance(gs, pick);
+                if (gram_jump_on) {
+                  const auto jf = gram.forced_tokens(gs, m_pos - c);
+                  if (jf.empty()) break;
+                  bool hit_eos = false;
+                  for (int32_t ft : jf) {
+                    if (ft < 0 || ft >= D.vocab) { hit_eos = true; break; }
+                    gchain.push_back(ft);
+                    gq.push_back(0.995f);
+                    running_pq *= 0.995;
+                    ++c;
+                    if (eos_tok >= 0 && ft == eos_tok) { hit_eos = true; break; }
+                    gs = gram.advance(gs, ft);
+                  }
+                  if (hit_eos) break;
+                  continue;
+                }
+                const int32_t single = gram.unique_allowed_token(gs);
+                if (single < 0 || single >= D.vocab) break;
+                gchain.push_back(single);
+                gq.push_back(0.99f);
+                running_pq *= 0.99;
+                ++c;
+                if (eos_tok >= 0 && single == eos_tok) break;
+                gs = gram.advance(gs, single);
               }
               if (!gchain.empty()) {
                 const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, true, t1_p, m_pos);

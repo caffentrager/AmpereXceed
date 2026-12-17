@@ -55,6 +55,21 @@ class Grammar {
     }
     return cnt == 1 ? single : -1;
   }
+  // Returns up to `max_tokens` deterministic jump-forward tokens for a mandatory literal byte span
+  // starting at `state` (empty when the grammar branches immediately). Used purely as lossless
+  // speculative draft proposals verified by the exact target model.
+  virtual std::vector<int32_t> forced_tokens(uint64_t state, int max_tokens) const {
+    if (max_tokens <= 0) return {};
+    std::vector<int32_t> out;
+    uint64_t cur = state;
+    for (int i = 0; i < max_tokens; ++i) {
+      const int32_t t = unique_allowed_token(cur);
+      if (t < 0) break;
+      out.push_back(t);
+      cur = advance(cur, t);
+    }
+    return out;
+  }
 };
 
 struct SamplerConfig {
@@ -63,6 +78,9 @@ struct SamplerConfig {
   int32_t top_k = 0;        // 0 = off
   float top_p = 1.f;        // >= 1 = off
   float min_p = 0.f;        // 0 = off
+  float top_nsigma = 0.f;       // <= 0 = off; pre-temperature logit cutoff: max_z - top_nsigma * sigma
+  float xtc_probability = 0.f;  // 0 = off, (0, 1] = exact mixture probability of excluding top choices >= xtc_threshold
+  float xtc_threshold = 0.1f;   // (0, 0.5], minimum probability to count as a top choice for XTC
   // penalties over the last `penalty_last_n` tokens of the history (llama.cpp semantics)
   float repeat_penalty = 1.f;  // logit > 0: / r, else * r
   float presence_penalty = 0.f;
@@ -96,7 +114,7 @@ struct SamplerConfig {
 // DRY, and logit_bias run on the host sampler (`make_dist`) instead.
 inline constexpr int32_t kDeviceSamplerPenaltyWindowMax = 64;
 inline bool device_sampler_supports(const SamplerConfig& c) {
-  if (c.dry_multiplier > 0.f || !c.logit_bias.empty()) return false;
+  if (c.dry_multiplier > 0.f || !c.logit_bias.empty() || c.top_nsigma > 0.f || c.xtc_probability > 0.f) return false;
   const bool pen = c.penalty_last_n != 0 &&
                    (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
   return !pen || (c.penalty_last_n > 0 && c.penalty_last_n <= kDeviceSamplerPenaltyWindowMax);
