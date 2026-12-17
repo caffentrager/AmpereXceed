@@ -4,6 +4,35 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.5.0] - 2026-12-17
+
+### Consolidated M1–M6 Milestone Release: Suffix Decoding 2.0, Asymmetric KV (`K16V8`/`K8V4`) + TurboQuant QJL, Radix `HiCache` L2 RAM / L3 NVMe, Single-GPU Async Overlap, S3 `S3-FIFO`/`LRFU` + Prefill Reuse, & HOBBIT / Runtime LoRA / Live Model Hot-Swap
+- **M1 — Suffix Decoding 2.0 (`SharedSuffixPool`) (`src/spec/suffix_drafter.h`, `src/spec/spec_step_runtime.cuh`, `src/serve/sched.cpp`)**:
+  - Added a 256K-token hashed rolling `SharedSuffixPool` (`VX_SUFFIX_POOL=1` default) capturing cross-request and long-context (32K+) n-gram continuations with zero drafter VRAM, wired into `--no-drafter` and DFlash2 across both greedy (`T=0.0`) and lossless speculative sampling (`T>0`).
+  - Live RTX 3060 12GB (`Qwen4-35B-A3B 4.2bpw`, `--no-drafter`) Python Code-Edit A/B verification: **`T=0.0` `49.3 → 70.7 tok/s (+43.5%)`**, **`T=0.7` `49.0 → 69.2 tok/s (+41.2%)`** (0 MB drafter VRAM, 100% lossless).
+- **M2 — Asymmetric KV (`KvMode::K16V8` / `KvMode::K8V4`) + TurboQuant 1-bit QJL on `KvMode::Q4` (`src/core/kv_mode.h`, `src/kern/{kv_q4,ops,dense_ops,pf_ops}.cuh`, `src/spec/{tree_ops,spec_env_config,spec_step_runtime}.cuh`, `src/arch/ampere/{r5_mega_ampere.cuh,arch_pf_ops_hook.cuh,pf_attn_gdn_sm86.cu}`, `src/prefill/tpep_pf_ops.cu`, `src/gpu/{engine,engine_impl,engine_api,engine_kcheck}`)**:
+  - Decoupled K and V KV traits across S1 decode, S2 speculative tree, R5 mega-kernel, S4 prefill (FA2 / Sparse / TP+EP TC), CoW paging, snapshots, and `gpu-kcheck`:
+    - **`--kv k16v8 --opt-in kv_k16v8`**: K FP16 (zero attention-score error) + V Int8 (`-22.8%` KV bytes/token: `21,760 → 16,800 B/tok`), `gpu-kcheck` relL2 `6.33e-03` (beats symmetric `Int8` `7.65e-03`).
+    - **`--kv k8v4 --opt-in kv_k8v4`**: K Int8 (`8.1×` lower K RMSE than Q4) + V NVFP4 (`-56.6%` KV bytes/token: `21,760 → 9,440 B/tok`), `gpu-kcheck` relL2 `1.09e-01` (beats symmetric `Q4` `1.20e-01`).
+    - **TurboQuant 1-bit QJL K-cache residual sketch (`VX_KV_QJL=1` default on `KvMode::Q4`)**: compact `36 B/head` Rademacher-Hadamard 1-bit inner-product residual correction improving Q4 K-dot RMSE (`gpu-kcheck` `1.20e-01 → 1.18e-01`).
+  - Live RTX 3060 3,426-token needle-in-a-haystack verification: `k16v8` (`3.21s` vs `3.73s` F16), `k8v4` (`3.46s`), and `q4+qjl` all achieved **100.0% exact character-for-character match with `F16`**.
+- **M3 — Radix `HiCache` L2 Host RAM Demotion + L3 NVMe Persistent Prefix Cache (`src/serve/prefix_disk_cache.h`, `src/serve/{backend.h,gpu_backend.cpp,mock_backend.cpp,sched.h,sched.cpp,cli.cpp}`, `src/gpu/engine_impl.cuh`, `src/spec/{spec_engine.h,spec_step_runtime.cuh}`)**:
+  - Under VRAM page pressure, LRU L1 VRAM Radix checkpoints demote seamlessly to **L2 Host RAM** (`--prefix-cache-ram MB` / `VX_PREFIX_CACHE_RAM_MB`, auto default) freeing VRAM pages immediately while keeping prefixes hot for fast PCIe H2D restore.
+  - Added **L3 NVMe Persistent Prefix Cache** (`--prefix-cache-dir DIR` / `VX_PREFIX_CACHE_DIR`, `--prefix-cache-max-gb GB` default `16`): atomic temp-file + rename `.vxp` format with model/KV `compat_hash` guard + FNV1a-64 integrity checksum, LRU disk cap eviction, and zero-VRAM/zero-RAM startup index warming.
+  - Live RTX 3060 **Cold Server Restart** verification (3,426-token prompt across complete `vx serve` termination & restart): **`3,426 / 3,426` tokens (`100%`) restored from NVMe (`142.4 MB` `.vxp`)**, TTFT **`1,919.5 ms → 357.8 ms (5.4× faster)`**, **100% bit-exact output parity**.
+- **M4 — Single-GPU Async CPU Overlap Delivery Scheduler (`src/serve/{sched.h,sched.cpp,openai.cpp,cli.cpp}`)**:
+  - Dedicated FIFO async delivery worker thread (`VX_ASYNC_OVERLAP=1` default in non-reproducible mode; `--no-async-overlap` to disable) with per-window batched enqueue offloading BPE detokenization, `<think>`/`<tool_call>` routing, `logprobs` JSON construction, SSE formatting, and HTTP queue push off the GPU-dispatch Scheduler thread (requests with custom stop strings stay synchronous for exact 0-overgen stop precision).
+- **M5 — S3 VRAM L1 `S3-FIFO` / `LRFU` Cache Policies & S4 Prefill Expert Cache Reuse (`src/offload/{market_dyn.h,market_dyn.cpp,moe_stage.h,moe_stage_host.cuh,moe_stage_window.cuh}`, `src/prefill/pf_engine.cuh`)**:
+  - Integrated scan-resistant **S3-FIFO** (Small probation / Main core / Ghost direct-to-Main promotion, default in non-repro S3) and **LRFU** Combined Recency-Frequency (`VX_S3_EVICT=s3fifo|lrfu|val`, `VX_S3_LRFU_LAMBDA`) into `MovingMarket` VRAM L1 dynamic eviction.
+  - Added **S4 Prefill → S3 Expert Cache Reuse** (`MoeStage::warm_from_prefill`, `VX_S3_PF_REUSE=1` default): feeds S4 prefill's per-layer expert routing histogram directly into S3 `p_use`/`p_short` and `MovingMarket` warmth so decode token 0 starts domain-warm.
+- **M6 — HOBBIT Mixed-Precision Offload, Runtime GGUF LoRA (`--lora`, `/v1/lora`), & Live Model Hot-Swap (`/v1/models/swap`) (`src/offload/hobbit.h`, `src/lora/lora.h`, `src/kern/lora_ops.cuh`, `src/gpu/{engine.h,engine_impl.cuh,engine_api.cuh}`, `src/serve/{http_server.h,http_server.cpp,openai.h,openai.cpp,cli.cpp}`)**:
+  - **HOBBIT Mixed-Precision Expert Offload (`--opt-in hobbit`)**: routing-weight-adaptive precision tiering + on-the-fly GGML `Q4_0` shadow blob builder (`-47.1%` vs `Q8_0`, `-71.9%` vs `F16`/`BF16` DRAM bandwidth on low-weight tail misses).
+  - **Runtime GGUF LoRA (`--lora <adapter.gguf>[:scale]`, repeatable, `GET/POST /v1/lora`, `vx ctl lora`)**: loads standard llama.cpp GGUF LoRAs across all 30 base quantization formats in both decode (`gemv`) and prefill (`pf_gemm`), with GPU-resident scale array enabling live hot-scaling even inside captured CUDA Graphs.
+  - **Live Model Hot-Swap (`POST /v1/models/swap`, `vx ctl swap <model.gguf>`)**: `std::shared_mutex`-guarded zero-downtime runtime swap draining active requests, freeing 100% of old VRAM/RAM pools, and loading the replacement model + optional LoRA on the same live HTTP port. Verified live on RTX 3060 12GB swapping `Qwen4-35B-A3B 4.2bpw → 2.2bpw` (`HTTP 200`, `0` OOM, seamless `/v1/chat/completions` immediately after swap).
+- **Verification**: Windows CUDA `sm_86` (`-DVX_WERROR=ON`) **`13/13` CTest PASS** (including new **`PASS 48–51`** + `serve_protocol_fixture` M3 HiCache L1/L2/L3 + M4 Async Overlap + M6 LoRA & Hot-Swap suites) and **`vx gpu-kcheck --synthetic` `0 failure(s)`** across all 7 KV modes.
+
+---
+
 ## [0.4.2] - 2026-12-17
 
 ### Lossless Grammar/Tool Jump-Forward, Native Anthropic Messages API (`/v1/messages`), & `Top-N-Sigma` / `XTC` Samplers
