@@ -4714,10 +4714,11 @@ static constexpr int kTopParts = 32;
 
 // Fast warp-shuffle GPU Top-16 over [M, V] FP16 logits:
 // Winning-thread-only rescan + 32 parts (2x fewer waves, 100% bit-exact for V <= 262,144!).
-// Optional 1-bit language-guard mask (`ban_bits` + `guard_flags`): 0 overhead when inactive.
+// Optional 1-bit language-guard masks (`ban_bits` hard -inf + `soft_bits` soft penalty via bit-packed `guard_flags`): 0 overhead when inactive.
 __global__ void d2_topk_stage1_f16_kernel(const __half* __restrict__ logits, int V,
                                           const int32_t* __restrict__ vocab_map,
                                           const uint32_t* __restrict__ ban_bits,
+                                          const uint32_t* __restrict__ soft_bits,
                                           const int32_t* __restrict__ guard_flags,
                                           int m_per_req,
                                           float* __restrict__ part_v, int32_t* __restrict__ part_i) {
@@ -4733,13 +4734,20 @@ __global__ void d2_topk_stage1_f16_kernel(const __half* __restrict__ logits, int
   const int chunk = ((V + kTopParts - 1) / kTopParts + 1) & ~1;
   const int lo = p * chunk;
   const int hi = min(V, lo + chunk);
-  const bool guard = (ban_bits != nullptr && guard_flags != nullptr &&
-                      guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] != 0);
+  const int32_t gcode = (guard_flags != nullptr) ? guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] : 0;
+  const bool guard = (ban_bits != nullptr && (gcode & 1) != 0);
+  const float spen = (soft_bits != nullptr && gcode >= 2) ? (static_cast<float>(gcode >> 1) * 0.01f) : 0.0f;
+  const bool any_guard = guard || (spen > 0.0f);
   auto mask_val = [&](int idx, float val) -> float {
     if (!isfinite(val)) return -INFINITY;
-    if (!guard) return val;
+    if (!any_guard) return val;
     const int32_t gid = vocab_map ? vocab_map[idx] : idx;
-    if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) return -INFINITY;
+    if (gid >= 0) {
+      const int w = gid >> 5;
+      const uint32_t bit = 1u << (gid & 31);
+      if (guard && (ban_bits[w] & bit)) return -INFINITY;
+      if (spen > 0.0f && (soft_bits[w] & bit)) return val - spen;
+    }
     return val;
   };
 
@@ -4955,6 +4963,7 @@ template <int PARTS, int V_FIXED = 65536>
 __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits, int V,
                                                const int32_t* __restrict__ vocab_map,
                                                const uint32_t* __restrict__ ban_bits,
+                                               const uint32_t* __restrict__ soft_bits,
                                                const int32_t* __restrict__ guard_flags,
                                                int m_per_req,
                                                float* __restrict__ part_v, int32_t* __restrict__ part_i,
@@ -4971,8 +4980,10 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
   const __half* row = logits + static_cast<int64_t>(m) * V;
   constexpr int N_PER = V_FIXED / (PARTS * 256); // 16 for (16, 65536) and (32, 131072)
   const int base = (p * 256 + tid) * N_PER;
-  const bool guard = (ban_bits != nullptr && guard_flags != nullptr &&
-                      guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] != 0);
+  const int32_t gcode = (guard_flags != nullptr) ? guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] : 0;
+  const bool guard = (ban_bits != nullptr && (gcode & 1) != 0);
+  const float spen = (soft_bits != nullptr && gcode >= 2) ? (static_cast<float>(gcode >> 1) * 0.01f) : 0.0f;
+  const bool any_guard = guard || (spen > 0.0f);
 
   float rv[N_PER];
   uint32_t alive = (1u << N_PER) - 1u;
@@ -4992,9 +5003,14 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
       const int idx = q * 8 + j;
       const int32_t gi = base + idx;
       float val = isfinite(vals[j]) ? vals[j] : -INFINITY;
-      if (guard && isfinite(val)) {
+      if (any_guard && isfinite(val)) {
         const int32_t gid = vocab_map ? vocab_map[gi] : gi;
-        if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) val = -INFINITY;
+        if (gid >= 0) {
+          const int w = gid >> 5;
+          const uint32_t bit = 1u << (gid & 31);
+          if (guard && (ban_bits[w] & bit)) val = -INFINITY;
+          else if (spen > 0.0f && (soft_bits[w] & bit)) val -= spen;
+        }
       }
       rv[idx] = val;
       if (isfinite(val) && (bi < 0 || val > bv || (val == bv && gi < bi))) { bv = val; bi = gi; bj = idx; }
@@ -5481,6 +5497,8 @@ class DFlash2Engine {
   int quant_q4_mode = 0; // 0=Q8 all, 1=head, 2=all, 3=head+mlp, 4=Q8 head + Q4 mlp, 5=Q8 head + Q4 all body
   uint32_t* d_ban_bits = nullptr;
   size_t ban_words = 0;
+  uint32_t* d_soft_bits = nullptr;
+  size_t soft_words = 0;
   int32_t slot_guard_on[kMaxBatchReqs] = {};
 
   CublasApi cublas;
@@ -5660,8 +5678,9 @@ class DFlash2Engine {
       fdev(d_emb_raw);
       h_emb_raw = nullptr;
     }
-    fdev(d_vocab_map); fdev(d_ban_bits);
+    fdev(d_vocab_map); fdev(d_ban_bits); fdev(d_soft_bits);
     ban_words = 0;
+    soft_words = 0;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_guard_on[sl] = 0;
     fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp);
     fdev(d_ctrl); fdev(d_bctrl);
@@ -5848,7 +5867,8 @@ class DFlash2Engine {
     }
   }
 
-  void set_lang_guard_mask(const uint32_t* bits, size_t n_words) {
+  void set_lang_guard_mask(const uint32_t* bits, size_t n_words,
+                           const uint32_t* sbits = nullptr, size_t n_swords = 0) {
     if (dev < 0) return;
     int prev = -1;
     cudaGetDevice(&prev);
@@ -5858,7 +5878,12 @@ class DFlash2Engine {
       d_ban_bits = nullptr;
       ban_words = 0;
     }
-    // Re-capture CUDA graphs on next draft so the newly bound d_ban_bits pointer is reflected in graph nodes.
+    if (d_soft_bits) {
+      cudaFree(d_soft_bits);
+      d_soft_bits = nullptr;
+      soft_words = 0;
+    }
+    // Re-capture CUDA graphs on next draft so the newly bound d_ban_bits/d_soft_bits pointers are reflected in graph nodes.
     for (int b = 0; b <= 16; ++b) {
       if (graph_exec[b]) { cudaGraphExecDestroy(graph_exec[b]); graph_exec[b] = nullptr; }
     }
@@ -5866,8 +5891,8 @@ class DFlash2Engine {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    const size_t need = static_cast<size_t>((kVocab + 31) / 32);
     if (bits && n_words > 0) {
-      const size_t need = static_cast<size_t>((kVocab + 31) / 32);
       const size_t words = std::max(n_words, need);
       std::vector<uint32_t> padded(words, 0u);
       std::memcpy(padded.data(), bits, std::min(n_words, words) * sizeof(uint32_t));
@@ -5875,11 +5900,22 @@ class DFlash2Engine {
       D2_CK(cudaMemcpy(d_ban_bits, padded.data(), words * sizeof(uint32_t), cudaMemcpyHostToDevice));
       ban_words = words;
     }
+    if (sbits && n_swords > 0) {
+      const size_t words = std::max(n_swords, need);
+      std::vector<uint32_t> padded(words, 0u);
+      std::memcpy(padded.data(), sbits, std::min(n_swords, words) * sizeof(uint32_t));
+      D2_CK(cudaMalloc(&d_soft_bits, words * sizeof(uint32_t)));
+      D2_CK(cudaMemcpy(d_soft_bits, padded.data(), words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      soft_words = words;
+    }
     if (prev >= 0) cudaSetDevice(prev);
   }
 
+  void set_slot_lang_guard_code(int slot, int32_t code) {
+    if (slot >= 0 && slot < kMaxBatchReqs) slot_guard_on[slot] = code;
+  }
   void set_slot_lang_guard(int slot, bool on) {
-    if (slot >= 0 && slot < kMaxBatchReqs) slot_guard_on[slot] = on ? 1 : 0;
+    set_slot_lang_guard_code(slot, on ? 1 : 0);
   }
 
   static void quantize_f32_row_to_q8_0(const float* src, int n, uint8_t* dst) {
@@ -7086,35 +7122,35 @@ class DFlash2Engine {
                            d_part_lse != nullptr && d_row_mass != nullptr);
     if (vocab_head == 16384) {
       d2_topk_stage1_f16_v64k_kernel<4, 16384><<<dim3(4, M), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<4><<<M, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 32768) {
       d2_topk_stage1_f16_v64k_kernel<8, 32768><<<dim3(8, M), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<8><<<M, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 65536) {
       d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<16><<<M, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 131072) {
       d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<32><<<M, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else {
       d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i);
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i);
       d2_topk_stage2_kernel<<<M, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
     }
 
@@ -7142,7 +7178,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (!graph_exec[B]) {
@@ -7184,7 +7220,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (use_selector && B >= 2 && B <= 16) {
@@ -7276,7 +7312,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     auto copy_outputs = [&]() {
@@ -7357,7 +7393,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
     enqueue_draft_body(B, false);
     std::vector<int32_t> tmp_top(static_cast<size_t>(M) * kTopK);
@@ -7508,35 +7544,35 @@ class DFlash2Engine {
                            d_part_lse != nullptr && d_row_mass != nullptr);
     if (vocab_head == 16384) {
       d2_topk_stage1_f16_v64k_kernel<4, 16384><<<dim3(4, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<4><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 32768) {
       d2_topk_stage1_f16_v64k_kernel<8, 32768><<<dim3(8, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<8><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 65536) {
       d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<16><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 131072) {
       d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<32><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else {
       d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i);
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i);
       d2_topk_stage2_kernel<<<M_tot, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
     }
 
@@ -7596,7 +7632,7 @@ class DFlash2Engine {
       h_bctrl->ctx_len[b] = ctx_lens[b];
       h_bctrl->t1_token[b] = t1_tokens[b];
       h_bctrl->guard_on[b] = guard_on_arr
-          ? (guard_on_arr[b] ? 1 : 0)
+          ? guard_on_arr[b]
           : ((slots[b] >= 0 && slots[b] < kMaxBatchReqs) ? slot_guard_on[slots[b]] : 0);
     }
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
@@ -7778,35 +7814,35 @@ class DFlash2Engine {
                            d_part_lse != nullptr && d_row_mass != nullptr);
     if (vocab_head == 16384) {
       d2_topk_stage1_f16_v64k_kernel<4, 16384><<<dim3(4, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<4><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 32768) {
       d2_topk_stage1_f16_v64k_kernel<8, 32768><<<dim3(8, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<8><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 65536) {
       d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<16><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else if (vocab_head == 131072) {
       d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<32><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else {
       d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M_tot), 256, 0, st>>>(
-          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i);
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i);
       d2_topk_stage2_kernel<<<M_tot, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
     }
 
@@ -7843,7 +7879,7 @@ class DFlash2Engine {
       h_bctrl->ctx_len[b] = ctx_lens[b];
       h_bctrl->t1_token[b] = -1;
       h_bctrl->guard_on[b] = guard_on_arr
-          ? (guard_on_arr[b] ? 1 : 0)
+          ? guard_on_arr[b]
           : ((slots[b] >= 0 && slots[b] < kMaxBatchReqs) ? slot_guard_on[slots[b]] : 0);
     }
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
@@ -7932,7 +7968,7 @@ class DFlash2Engine {
       h_bctrl->start_pos[b] = positions[b];
       h_bctrl->ctx_len[b] = positions[b];
       h_bctrl->t1_token[b] = -1;
-      h_bctrl->guard_on[b] = guard_on ? 1 : 0;
+      h_bctrl->guard_on[b] = (guard_on >= 0) ? guard_on : slot_guard_on[0];
     }
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
 

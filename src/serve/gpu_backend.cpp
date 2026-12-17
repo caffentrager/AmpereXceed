@@ -1656,7 +1656,8 @@ class GpuBackend final : public Backend {
       const int v = (std::strcmp(s, "all") == 0) ? 15 : std::max(0, std::atoi(s));
       sc.fuse_chain = v | 0x100;
     }
-    // Language guard (--lang-guard off|auto|force, optional --ban-mask <file>)
+    // Language guard (--lang-guard off|auto|force, optional --ban-mask <file>) and Korean-conversation-only
+    // soft English prose penalty (--ko-en-penalty auto|off|<float>, VX_KO_EN_PENALTY).
     {
       std::string lg_str = o.count("lang-guard") ? o.at("lang-guard") : "";
       if (lg_str.empty()) {
@@ -1664,18 +1665,48 @@ class GpuBackend final : public Backend {
         else lg_str = "off";
       }
       lg_mode_ = spec::parse_lang_guard_mode(lg_str);
-      if (lg_mode_ != spec::LangGuardMode::Off) {
+
+      // Default OFF (opt-in via `--ko-en-penalty on|<float>` or `VX_KO_EN_PENALTY=on|<float>`).
+      std::string ko_en_str = o.count("ko-en-penalty") ? o.at("ko-en-penalty") : "";
+      if (ko_en_str.empty()) {
+        if (const char* eke = std::getenv("VX_KO_EN_PENALTY"); eke && *eke) ko_en_str = eke;
+      }
+      ko_en_cfg_ = spec::parse_ko_en_penalty_opt(ko_en_str, /*auto_default_on=*/false);
+
+      if (lg_mode_ != spec::LangGuardMode::Off || ko_en_cfg_.enabled) {
         std::string bm_path = o.count("ban-mask") ? o.at("ban-mask") : "";
         if (bm_path.empty()) {
           if (const char* ebm = std::getenv("VX_BAN_MASK"); ebm && *ebm) bm_path = ebm;
         }
-        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(bm_path, mb.hp.n_vocab)
-                                    : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
-        sc.lang_guard_ban_bits = lg_mask_.ban_bits;
-        std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",
-                     spec::lang_guard_mode_name(lg_mode_), lg_mask_.n_banned, lg_mask_.vocab,
-                     bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+        if (lg_mode_ != spec::LangGuardMode::Off) {
+          lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(bm_path, mb.hp.n_vocab)
+                                      : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
+          if (!bm_path.empty() && ko_en_cfg_.enabled) {
+            spec::populate_en_soft_from_gguf(lg_mask_, mf, mb.hp.n_vocab);
+          }
+          sc.lang_guard_ban_bits = lg_mask_.ban_bits;
+          std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",
+                       spec::lang_guard_mode_name(lg_mode_), lg_mask_.n_banned, lg_mask_.vocab,
+                       bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+        } else {
+          // Hard ban is off; build en_soft mask + UTF-8 table if GGUF provides tokenizer.ggml.tokens.
+          if (const auto* tv = mf.kv("tokenizer.ggml.tokens");
+              tv && tv->type == gguf::ValueType::ARRAY && tv->elem == gguf::ValueType::STRING && !tv->strings.empty()) {
+            lg_mask_ = spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
+          } else {
+            ko_en_cfg_ = spec::KoEnPenaltyConfig{};
+          }
+        }
+        if (ko_en_cfg_.enabled && lg_mask_.has_en_soft()) {
+          sc.lang_guard_en_soft_bits = lg_mask_.en_soft_bits;
+          std::fprintf(stderr,
+                       "[vx serve] ko-en-penalty=%s (%.2f on %d/%d Latin prose tokens, %s)\n",
+                       ko_en_cfg_.force ? "force" : "auto",
+                       ko_en_cfg_.penalty, lg_mask_.n_en_soft, lg_mask_.vocab,
+                       ko_en_cfg_.force ? "all requests" : "Korean conversations only");
+        }
       }
+      has_lang_guard_engine_ = !sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty();
     }
     // the scheduler drafts chains only (sched.cpp: an item's policy is the configured c_.policy, branch 1)
     sc.draft_topk = spec::draft_topk_for({spec::TreePolicy{}}, sc.draft_topk);
@@ -2103,19 +2134,14 @@ class GpuBackend final : public Backend {
   std::shared_ptr<vision::VisionEncoder> vision_encoder() const override { return vision_enc_; }
 
   bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
-                                    bool has_grammar, std::vector<float>& logits) override {
+                                    bool has_grammar, std::vector<float>& logits,
+                                    bool has_tools = false,
+                                    float ko_en_penalty_override = -1.f) override {
     require_awake();
-    if (lg_mode_ == spec::LangGuardMode::Off || !se_) return false;
-    bool on = true;
-    if (lg_mode_ == spec::LangGuardMode::Auto) {
-      if (has_grammar) {
-        on = false;
-      } else {
-        on = spec::should_enable_lang_guard(lg_mode_, lg_mask_, prompt);
-      }
-    }
-    se_->set_slot_lang_guard(slot, on);
-    if (on && !logits.empty()) spec::apply_lang_guard_logits(logits, lg_mask_);
+    if (!has_lang_guard_engine_ || !se_) return false;
+    const int32_t code = compute_slot_lang_guard_code(prompt, has_grammar, has_tools, ko_en_penalty_override);
+    se_->set_slot_lang_guard_code(slot, code);
+    if (code != 0 && !logits.empty()) spec::apply_lang_guard_logits(logits, lg_mask_, code);
     return lg_mode_ == spec::LangGuardMode::Force;
   }
 
@@ -2151,9 +2177,9 @@ class GpuBackend final : public Backend {
         eng::continue_with(*se_, it.slot, it.tokens.front());  // a parked slot continues after its last window
         // Produce raw (unmasked) prompt logits during prefill so radix/snapshot caches stay policy-neutral;
         // apply_first_token_lang_guard() masks per-request logits in sample_first().
-        if (lg_mode_ != spec::LangGuardMode::Off) se_->set_slot_lang_guard(it.slot, false);
+        if (has_lang_guard_engine_) se_->set_slot_lang_guard_code(it.slot, 0);
         auto z = se_->prefill(it.slot, it.tokens, route, it.vision_spans);
-        update_slot_lang_guard(it.slot, {}, it.has_grammar);
+        update_slot_lang_guard(it.slot, {}, it.has_grammar, it.has_tools, it.ko_en_penalty_override);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
         {
@@ -2244,7 +2270,7 @@ class GpuBackend final : public Backend {
       decs.emplace_back(it.seed);
       dps[k] = &decs.back();
       const auto& c = *it.cfg;
-      if (lg_mode_ == spec::LangGuardMode::Auto && c.grammar) {
+      if ((lg_mode_ == spec::LangGuardMode::Auto || ko_en_cfg_.enabled) && c.grammar) {
         update_slot_lang_guard(it.slot, {}, /*has_grammar=*/true);
       }
       const bool shaped = c.grammar || c.repeat_penalty != 1.f || c.presence_penalty != 0.f ||
@@ -2476,7 +2502,7 @@ class GpuBackend final : public Backend {
       lc.decs.emplace_back(it.seed);
       lc.dps[k] = &lc.decs.back();
       const auto& c = *it.cfg;
-      if (lg_mode_ == spec::LangGuardMode::Auto && c.grammar) {
+      if ((lg_mode_ == spec::LangGuardMode::Auto || ko_en_cfg_.enabled) && c.grammar) {
         update_slot_lang_guard(it.slot, {}, /*has_grammar=*/true);
       }
       const bool shaped = c.grammar || c.repeat_penalty != 1.f || c.presence_penalty != 0.f ||
@@ -3130,20 +3156,44 @@ class GpuBackend final : public Backend {
     for (const auto& [id, cp] : pp_snaps_) se_->release_prefix_checkpoint(cp);
     pp_snaps_.clear();
   }
-  void update_slot_lang_guard(int slot, const std::vector<int32_t>& extra_tokens, bool has_grammar = false) {
-    if (lg_mode_ == spec::LangGuardMode::Off || !se_) return;
-    bool on = true;
-    if (lg_mode_ == spec::LangGuardMode::Auto) {
-      if (has_grammar) {
-        // Structured output (JSON Schema / GBNF) takes precedence over --lang-guard auto.
-        on = false;
-      } else {
-        const auto& hist = se_->history(slot);
-        if (!hist.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, hist)) on = false;
-        if (on && !extra_tokens.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, extra_tokens)) on = false;
+  int32_t compute_slot_lang_guard_code(const std::vector<int32_t>& prompt,
+                                       bool has_grammar = false,
+                                       bool has_tools = false,
+                                       float ko_en_penalty_override = -1.f) const {
+    bool hard_on = false;
+    if (lg_mode_ == spec::LangGuardMode::Force) {
+      hard_on = true;
+    } else if (lg_mode_ == spec::LangGuardMode::Auto) {
+      hard_on = !has_grammar && spec::should_enable_lang_guard(lg_mode_, lg_mask_, prompt);
+    }
+    float soft_pen = 0.0f;
+    if (!has_grammar && !has_tools && lg_mask_.has_en_soft()) {
+      const bool req_disabled = (ko_en_penalty_override == 0.0f);
+      const float eff_pen = (ko_en_penalty_override > 0.0f) ? ko_en_penalty_override
+                                                            : (ko_en_cfg_.enabled ? ko_en_cfg_.penalty : 0.0f);
+      if (!req_disabled && eff_pen > 0.0f) {
+        if (ko_en_cfg_.force || spec::should_enable_ko_en_soft_penalty(lg_mask_, prompt, has_grammar, has_tools)) {
+          soft_pen = eff_pen;
+        }
       }
     }
-    se_->set_slot_lang_guard(slot, on);
+    return spec::encode_lang_guard_slot(hard_on, soft_pen);
+  }
+
+  void update_slot_lang_guard(int slot, const std::vector<int32_t>& extra_tokens,
+                              bool has_grammar = false, bool has_tools = false,
+                              float ko_en_penalty_override = -1.f) {
+    if (!has_lang_guard_engine_ || !se_) return;
+    const auto& hist = se_->history(slot);
+    int32_t code = 0;
+    if (extra_tokens.empty()) {
+      code = compute_slot_lang_guard_code(hist, has_grammar, has_tools, ko_en_penalty_override);
+    } else {
+      std::vector<int32_t> merged = hist;
+      merged.insert(merged.end(), extra_tokens.begin(), extra_tokens.end());
+      code = compute_slot_lang_guard_code(merged, has_grammar, has_tools, ko_en_penalty_override);
+    }
+    se_->set_slot_lang_guard_code(slot, code);
   }
 
   struct PinnedDFlash2Lease {
@@ -3158,6 +3208,8 @@ class GpuBackend final : public Backend {
   std::unique_ptr<spec::SpecEngine> se_;
   std::shared_ptr<vision::VisionEncoder> vision_enc_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
+  spec::KoEnPenaltyConfig ko_en_cfg_;
+  bool has_lang_guard_engine_ = false;
   spec::LangGuardMask lg_mask_;
   const gguf::ModelFiles* mf_ = nullptr;
   const model::ModelBinding* mb_ = nullptr;

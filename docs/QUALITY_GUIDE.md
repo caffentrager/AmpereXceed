@@ -30,6 +30,18 @@ VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
 - **When to enable `--lang-guard auto`**: Strongly recommended for **Korean/English-only chat, coding, and writing** (especially on `2.2bpw`–`3.4bpw` quantizations). It applies a GPU 1-bit ban mask on CJK Hanzi/Kana, Cyrillic, Arabic, Thai, Indic, and broken CJK UTF-8 lead bytes (`0xE4..0xE9`) across both target and speculative drafter heads — reducing foreign-script leaks to **strictly 0**.
 - **When to keep `--lang-guard off` (default)**: If you write prompts in Korean/English that ask the model to **translate into or output Chinese, Japanese, Russian, or other scripts**, keep `--lang-guard off` (because `auto` only disables itself when the prompt itself contains a foreign script character).
 
+### A-2. Optional Korean-Conversation-Only Soft English Penalty (`v0.4.1`, `--ko-en-penalty on`)
+```bash
+# Combine foreign-script guard (--lang-guard auto) with soft English prose penalty strictly on Korean chat turns:
+VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
+./vx serve ./VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  --lang-guard auto --ko-en-penalty on --kv f16 --ctx 32768 --slots 2
+```
+- **Strictly `off` by default**: Zero extra VRAM, zero extra kernel launches, and 0% impact on English, coding, translation, or benchmarks unless opted in.
+- **Opt-in toggle (`--ko-en-penalty on|<0..10>`, `VX_KO_EN_PENALTY`, or per-request `"vx_ko_en_penalty": 0|false|<float>`)**:
+  - **Automatically scoped to Korean conversation turns only**: Steps aside (`0.0`) on English/non-Korean prompts, coding/SQL/JSON/markup prompts, explicit English/translation requests, grammar-guided requests, tool-calling requests, and `"Respond in English"` system directives.
+  - **Preserves technical acronyms, brands, and SI units**: Subtracts `-1.5` (default) only from generic lowercase/Title-case Latin prose words (`counter`, `dryer`, `shelf`, etc.) identically across target, MTP, and DFlash2/DMTP heads, while leaving ALL-CAPS acronyms (`AI`, `GPU`, `API`, `VRAM`, `TV`, `KTX`), camelCase brands (`iPhone`, `OpenAI`, `mL`, `kWh`), and SI units (`cm`, `kg`, `ml`, `ms`, `GB`) completely untouched.
+
 ### B. Zero-Drift Long Context & Tool Calling (24K–256K)
 ```bash
 # Keep target model, KV, and dense/head weights 100% lossless while retaining Rung 1-2 drafter VRAM savings:

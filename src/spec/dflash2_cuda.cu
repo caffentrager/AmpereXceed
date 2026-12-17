@@ -5729,21 +5729,26 @@ std::string stats_report(Session* s) {
   return os.str();
 }
 
-void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words) {
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words,
+                         const uint32_t* soft_bits, size_t n_soft_words) {
   if (!s) return;
   std::lock_guard<std::mutex> lk(s->mu);
   s->flush_staged_commit_unlocked();
   s->wait_worker_idle();
-  if (s->engine) s->engine->set_lang_guard_mask(ban_bits, n_words);
+  if (s->engine) s->engine->set_lang_guard_mask(ban_bits, n_words, soft_bits, n_soft_words);
   if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
-    s->engine2->set_lang_guard_mask(ban_bits, n_words);
+    s->engine2->set_lang_guard_mask(ban_bits, n_words, soft_bits, n_soft_words);
   }
 }
 
 void set_slot_lang_guard(Session* s, int req, bool on) {
+  set_slot_lang_guard_code(s, req, on ? 1 : 0);
+}
+
+void set_slot_lang_guard_code(Session* s, int req, int32_t code) {
   if (!s || !s->req_guard_on) return;
   if (req >= 0 && req < s->req_guard_cap) {
-    s->req_guard_on[static_cast<size_t>(req)].store(on ? 1 : 0, std::memory_order_release);
+    s->req_guard_on[static_cast<size_t>(req)].store(code, std::memory_order_release);
   }
 }
 

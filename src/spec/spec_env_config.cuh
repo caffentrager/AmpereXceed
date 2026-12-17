@@ -216,20 +216,32 @@ __global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
     const int32_t* __restrict__ vocab_ids,
     const uint32_t* __restrict__ ban_bits,
     int ban_words,
-    const uint8_t* __restrict__ slot_on,
+    const uint32_t* __restrict__ soft_bits,
+    int soft_words,
+    const int32_t* __restrict__ slot_code,
     int max_req) {
   const int r = static_cast<int>(blockIdx.y);
   if (r >= hdr->n_rows) return;
   const int req = rows[r].req;
-  if (req < 0 || req >= max_req || slot_on[req] == 0u) return;
+  if (req < 0 || req >= max_req) return;
+  const int32_t code = slot_code[req];
+  if (code == 0) return;
+  const bool do_ban = ((code & 1) != 0) && (ban_bits != nullptr) && (ban_words > 0);
+  const float spen = (code >= 2) ? (static_cast<float>(code >> 1) * 0.01f) : 0.0f;
+  const bool do_soft = (spen > 0.0f) && (soft_bits != nullptr) && (soft_words > 0);
+  if (!do_ban && !do_soft) return;
   float* row = logits + static_cast<int64_t>(r) * ncols;
   const int stride = static_cast<int>(gridDim.x) * blockDim.x;
   for (int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; c < ncols; c += stride) {
     const int32_t gid = vocab_ids ? vocab_ids[vocab_off + c] : (vocab_off + c);
     if (gid >= 0) {
       const int w = gid >> 5;
-      if (w < ban_words && ((ban_bits[w] >> (gid & 31)) & 1u) != 0u) {
+      const uint32_t bit = 1u << (gid & 31);
+      if (do_ban && w < ban_words && (ban_bits[w] & bit) != 0u) {
         row[c] = -INFINITY;
+      } else if (do_soft && w < soft_words && (soft_bits[w] & bit) != 0u) {
+        const float v = row[c];
+        if (isfinite(v)) row[c] = v - spen;
       }
     }
   }
@@ -600,22 +612,27 @@ struct SpecEngine::Impl {
            E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
   }
   uint32_t* d_lang_ban_bits = nullptr;
-  uint8_t* d_lang_slot_on = nullptr;
+  uint32_t* d_lang_soft_bits = nullptr;
+  int32_t* d_lang_slot_on = nullptr;
   int lang_ban_words = 0;
+  int lang_soft_words = 0;
   std::vector<uint32_t> h_lang_ban_bits;
-  std::vector<uint8_t> h_lang_slot_on;
-  void set_slot_lang_guard_local(int req, bool on) {
-    if (!d_lang_ban_bits || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
-    if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0u);
-    const uint8_t v = on ? 1u : 0u;
-    if (h_lang_slot_on[static_cast<size_t>(req)] == v) return;
-    h_lang_slot_on[static_cast<size_t>(req)] = v;
+  std::vector<uint32_t> h_lang_soft_bits;
+  std::vector<int32_t> h_lang_slot_on;
+  bool has_lang_guard_dev() const { return d_lang_ban_bits != nullptr || d_lang_soft_bits != nullptr; }
+  bool has_lang_guard_host() const { return !h_lang_ban_bits.empty() || !h_lang_soft_bits.empty(); }
+  void set_slot_lang_guard_code_local(int req, int32_t code) {
+    if (!has_lang_guard_dev() || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
+    if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0);
+    if (h_lang_slot_on[static_cast<size_t>(req)] == code) return;
+    h_lang_slot_on[static_cast<size_t>(req)] = code;
     const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
     VX_CK(cudaSetDevice(dev));
-    const uint8_t* src_ptr = &h_lang_slot_on[static_cast<size_t>(req)];
-    if (st) VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice, st));
-    else VX_CK(cudaMemcpy(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice));
+    const int32_t* src_ptr = &h_lang_slot_on[static_cast<size_t>(req)];
+    if (st) VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, src_ptr, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    else VX_CK(cudaMemcpy(d_lang_slot_on + req, src_ptr, sizeof(int32_t), cudaMemcpyHostToDevice));
   }
+  void set_slot_lang_guard_local(int req, bool on) { set_slot_lang_guard_code_local(req, on ? 1 : 0); }
   bool dflash2_in_prefill = false;
   bool d2_dmtp_bypass_next = false;
   int d2_mtp_next_req = -1;
@@ -2197,16 +2214,30 @@ struct SpecEngine::Impl {
       VX_CK_ALLOC(cudaMalloc(reinterpret_cast<void**>(&d_p0_cent), sizeof(sd::CommitEntry) * n_mr));
       allocs.push_back(d_p0_cent);
     }
-    if (!sc.lang_guard_ban_bits.empty()) {
-      lang_ban_words = static_cast<int>(sc.lang_guard_ban_bits.size());
-      d_lang_ban_bits = dalloc<uint32_t>(static_cast<size_t>(lang_ban_words));
-      d_lang_slot_on = dalloc<uint8_t>(static_cast<size_t>(std::max(1, max_req_slots)));
+    if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
+      const size_t nslots = static_cast<size_t>(std::max(1, max_req_slots));
+      d_lang_slot_on = dalloc<int32_t>(nslots);
+      if (!sc.lang_guard_ban_bits.empty()) {
+        lang_ban_words = static_cast<int>(sc.lang_guard_ban_bits.size());
+        d_lang_ban_bits = dalloc<uint32_t>(static_cast<size_t>(lang_ban_words));
+      }
+      if (!sc.lang_guard_en_soft_bits.empty()) {
+        lang_soft_words = static_cast<int>(sc.lang_guard_en_soft_bits.size());
+        d_lang_soft_bits = dalloc<uint32_t>(static_cast<size_t>(lang_soft_words));
+      }
       if (!sizing_only) {
-        h_lang_ban_bits = sc.lang_guard_ban_bits;
-        h_lang_slot_on.assign(static_cast<size_t>(std::max(1, max_req_slots)), 0u);
-        VX_CK(cudaMemcpy(d_lang_ban_bits, sc.lang_guard_ban_bits.data(),
-                         sizeof(uint32_t) * static_cast<size_t>(lang_ban_words), cudaMemcpyHostToDevice));
-        VX_CK(cudaMemset(d_lang_slot_on, 0, static_cast<size_t>(std::max(1, max_req_slots))));
+        h_lang_slot_on.assign(nslots, 0);
+        VX_CK(cudaMemset(d_lang_slot_on, 0, sizeof(int32_t) * nslots));
+        if (d_lang_ban_bits) {
+          h_lang_ban_bits = sc.lang_guard_ban_bits;
+          VX_CK(cudaMemcpy(d_lang_ban_bits, sc.lang_guard_ban_bits.data(),
+                           sizeof(uint32_t) * static_cast<size_t>(lang_ban_words), cudaMemcpyHostToDevice));
+        }
+        if (d_lang_soft_bits) {
+          h_lang_soft_bits = sc.lang_guard_en_soft_bits;
+          VX_CK(cudaMemcpy(d_lang_soft_bits, sc.lang_guard_en_soft_bits.data(),
+                           sizeof(uint32_t) * static_cast<size_t>(lang_soft_words), cudaMemcpyHostToDevice));
+        }
       }
     }
   }
@@ -2508,7 +2539,7 @@ struct SpecEngine::Impl {
     m_head.d = device_head; m_head.type = dst_type; m_head.ncols = D.H;
     m_head.nrows = loc_rows; m_head.row_bytes = static_cast<int64_t>(dst_row_bytes);
     const uint64_t before_map = bytes;
-    if (!shard_head || !non_terminal_stage || !sc.lang_guard_ban_bits.empty())
+    if (!shard_head || !non_terminal_stage || !sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty())
       m_vocab_ids = walloc<int32_t>(wkey("ids:" + m_vocab_sha256), selection.ids.size(), &ids_fresh);
     m_vocab_map_alloc_bytes = bytes - before_map;
     const uint64_t before_logits = bytes;

@@ -1652,7 +1652,8 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   try {
     std::vector<float> eff_logits = logits;
     const bool has_grammar = r.g.sampler.grammar != nullptr;
-    const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits);
+    const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits,
+                                                          r.g.has_tools, r.g.ko_en_penalty_override);
     spec::SamplerConfig scfg = r.g.sampler;
     if (lg_force) scfg.strict_grammar_on_premasked = true;
     if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
@@ -2093,6 +2094,8 @@ bool Scheduler::tick() {
       items[0].want_logits = last;
       items[0].path = r.prefill_path;
       items[0].has_grammar = (r.g.sampler.grammar != nullptr);
+      items[0].has_tools = r.g.has_tools;
+      items[0].ko_en_penalty_override = r.g.ko_en_penalty_override;
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;

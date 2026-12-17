@@ -1070,10 +1070,11 @@
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
       l2s(1);
       gemv({{&E->head, logits_local, E->head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (d_lang_ban_bits) {
+      if (has_lang_guard_dev()) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, E->head.nrows, E->tp_head_off, nullptr,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
         ck();
       }
       const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
@@ -1106,10 +1107,11 @@
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
     gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-    if (d_lang_ban_bits) {
+    if (has_lang_guard_dev()) {
       apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
           d_hdr, d_rows, logits, D.vocab, 0, nullptr,
-          d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+          d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+          d_lang_slot_on, max_req_slots);
       ck();
     }
     l2s(2);
@@ -1697,10 +1699,11 @@
       const int Kp = std::max(1, sc.draft_topk);
       gemv({{&m_pph_P, pph_g, pph_r, EPI_NONE}}, mixed, D.H, R, d_sub);
       gemv({{&m_pph_A, pph_z, pph_V, EPI_NONE}}, pph_g, pph_r, R, d_sub);
-      if (d_lang_ban_bits && m_vocab_ids) {
+      if (has_lang_guard_dev() && m_vocab_ids) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, pph_z, pph_V, 0, m_vocab_ids,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
         ck();
       }
       sd::pph_slice_kernel<<<dim3(sd::kPphSlices, R), 256, 0, st>>>(d_hdr, pph_z, pph_V, pph_smax, pph_ssum, pph_cval, pph_cidx);
@@ -1719,11 +1722,12 @@
     }
     if (m_tp_active && m_head_tp) {
       gemv({{&m_head, m_vocab_logits_local, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (d_lang_ban_bits && (!m_use_compact_vocab || m_vocab_ids)) {
+      if (has_lang_guard_dev() && (!m_use_compact_vocab || m_vocab_ids)) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, m_vocab_logits_local, m_head.nrows, m_head_off,
             m_use_compact_vocab ? m_vocab_ids : nullptr,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
         ck();
       }
       const int K_tp = std::max(1, sc.draft_topk);
@@ -1766,10 +1770,11 @@
       return;
     } else if (m_vocab_logits) {
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (d_lang_ban_bits && m_vocab_ids) {
+      if (has_lang_guard_dev() && m_vocab_ids) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, m_vocab_logits, m_head.nrows, 0, m_vocab_ids,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
         ck();
       }
       if (!m_tf.idx || !mtp_lazy_scatter_on()) {
@@ -1779,10 +1784,11 @@
       }
     } else {
       gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (d_lang_ban_bits) {
+      if (has_lang_guard_dev()) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits, D.vocab, 0, nullptr,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
         ck();
       }
     }

@@ -206,8 +206,10 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
 void reset_stats(Session* s);
 std::string stats_report(Session* s);
 
-// Optional zero-overhead 1-bit language-guard vocabulary mask on the draft GPU (applied in top-k stage 1).
-void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words);
+// Optional zero-overhead 1-bit language-guard vocabulary masks on the draft GPU (applied in top-k stage 1).
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words,
+                         const uint32_t* soft_bits = nullptr, size_t n_soft_words = 0);
 void set_slot_lang_guard(Session* s, int req, bool on);
+void set_slot_lang_guard_code(Session* s, int req, int32_t code);
 
 } // namespace vx::spec::dflash2

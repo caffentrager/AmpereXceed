@@ -104,7 +104,8 @@ struct SpecConfig {
   std::string pp_fallback_drafter;   // auto-resolved MTP drafter to restore if final multi-GPU plan cannot attach standalone DFlash2
   std::string pp_fallback_draft_vocab;
   bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
-  std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
+  std::vector<uint32_t> lang_guard_ban_bits;      // optional packed 1-bit hard foreign-script ban mask (empty = off)
+  std::vector<uint32_t> lang_guard_en_soft_bits;  // optional packed 1-bit Korean-only soft English prose penalty mask (empty = off)
   // Resolved DFlash2/DMTP policy & per-rank footprint propagated from planner/pipeline -> create_session() -> DFlash2Engine::init().
   dflash2::DraftPlanOverride dflash2_plan;
   dflash2::ModelFootprintHint dflash2_model_hint;
@@ -227,8 +228,10 @@ class SpecEngine {
   // Runtime short-prefill certain-chain cap (< 0 = use recommended_short_prefill_cap())
   void set_pf_short_max(int cap);
   int recommended_short_prefill_cap() const;
-  // Toggle per-request language-guard logit masking (no-op when SpecConfig::lang_guard_ban_bits is empty).
+  // Toggle per-request language-guard logit masking (no-op when both ban and en_soft masks are empty).
   void set_slot_lang_guard(int req, bool on);
+  // Set bit-packed per-slot guard code (`encode_lang_guard_slot(hard_ban, en_soft_penalty)`).
+  void set_slot_lang_guard_code(int req, int32_t code);
 
   // The drafter over a caller-given tree (no builder, no sampling): the full drafter logits row at each listed node
   // (the distribution of that node's children before the transforms). The request must wait for t.nodes[0].token as

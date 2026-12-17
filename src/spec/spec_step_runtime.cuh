@@ -832,11 +832,12 @@
       if (input.logits.empty()) fail("spec: prefill did not produce final logits");
       std::vector<float> last = input.logits.back();
       if (all) *all = std::move(input.logits);
-      if (!h_lang_ban_bits.empty() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
-          h_lang_slot_on[static_cast<size_t>(req)] != 0u) {
-        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits);
+      if (has_lang_guard_host() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
+          h_lang_slot_on[static_cast<size_t>(req)] != 0) {
+        const int32_t gcode = h_lang_slot_on[static_cast<size_t>(req)];
+        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
         if (all) {
-          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits);
+          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
         }
       }
       static const bool logit_hash = [] { const char* s = std::getenv("VX_PF_LOGIT_HASH"); return s && std::atoi(s) > 0; }();
@@ -4885,8 +4886,12 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
                                          model_hint, ep_world, sc.dflash2_plan, sc.dflash2_tp_devices);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
-    if (!sc.lang_guard_ban_bits.empty()) {
-      dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+    if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
+      dflash2::set_lang_guard_mask(dflash2_sess,
+                                   sc.lang_guard_ban_bits.empty() ? nullptr : sc.lang_guard_ban_bits.data(),
+                                   sc.lang_guard_ban_bits.size(),
+                                   sc.lang_guard_en_soft_bits.empty() ? nullptr : sc.lang_guard_en_soft_bits.data(),
+                                   sc.lang_guard_en_soft_bits.size());
     }
     if (E) {
       const uint64_t exp_tot = model_hint.routed_expert_bytes;
@@ -5486,11 +5491,14 @@ int SpecEngine::open_request() {
   impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   const int s = impl_->open_request();
-  if (s >= 0 && !impl_->h_lang_ban_bits.empty()) set_slot_lang_guard(s, false);
+  if (s >= 0 && impl_->has_lang_guard_host()) set_slot_lang_guard_code(s, 0);
   return s;
 }
 void SpecEngine::set_slot_lang_guard(int req, bool on) {
-  if (!impl_ || impl_->h_lang_ban_bits.empty()) return;
+  set_slot_lang_guard_code(req, on ? 1 : 0);
+}
+void SpecEngine::set_slot_lang_guard_code(int req, int32_t code) {
+  if (!impl_ || !impl_->has_lang_guard_host()) return;
   impl_->require_open();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
@@ -5500,10 +5508,10 @@ void SpecEngine::set_slot_lang_guard(int req, bool on) {
   } dev_restore{orig_dev};
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (Impl* stg : stgs) {
-    if (stg) stg->set_slot_lang_guard_local(req, on);
+    if (stg) stg->set_slot_lang_guard_code_local(req, code);
   }
-  if (I.dflash2_sess) dflash2::set_slot_lang_guard(I.dflash2_sess, req, on);
-  if (I.side_pool) I.side_pool->set_slot_lang_guard(req, on);
+  if (I.dflash2_sess) dflash2::set_slot_lang_guard_code(I.dflash2_sess, req, code);
+  if (I.side_pool) I.side_pool->set_slot_lang_guard_code(req, code);
 }
 bool SpecEngine::has_inflight_overlap() const { return impl_ && (impl_->pw_has_inflight() || impl_->pp_has_inflight()); }
 void SpecEngine::suppress_next_overlap() {

@@ -29,6 +29,18 @@ VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
 - **`--lang-guard auto` 권장 시점**: **한국어·영문 전용** 대화/작문/코딩 환경(특히 `2.2bpw~3.4bpw` 저비트 양자화)에서는 `--lang-guard auto`를 켜면 타깃과 드래프터 헤드 양쪽에서 한자·가나·키릴·아랍·태국어 및 깨진 한자 UTF-8 선행 바이트(`0xE4..0xE9`)를 GPU 1-bit 마스크로 차단해 **외국어 혼입 0건**을 보장합니다.
 - **`--lang-guard off`(기본값) 유지 시점**: 한국어로 *"이 문장을 일본어/중국어로 번역해줘"*처럼 **프롬프트에 외국어가 없지만 외국어 출력을 원하는 경우**에는 `off`를 유지하세요.
 
+### A-2. 한국어 대화 영문 단어 혼입 억제 (`v0.4.1`, `--ko-en-penalty on`)
+```bash
+# 한자·키릴 차단(--lang-guard auto) + 한국어 대화 중 불필요한 영문 산문 단어 혼입 억제(--ko-en-penalty on)
+VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
+./vx serve ./VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  --lang-guard auto --ko-en-penalty on --kv f16 --ctx 32768 --slots 2
+```
+- **기본값은 `off`**이므로 옵션을 켜지 않으면 영문·코딩·번역·벤치마크에 추가 VRAM/커널 런치/로짓 변경이 전혀 없습니다.
+- **`--ko-en-penalty on`** (또는 강도 지정 `--ko-en-penalty 1.5`, 환경변수 `VX_KO_EN_PENALTY=on`, 요청 JSON `"vx_ko_en_penalty": 0|false|<값>`):
+  - **한국어 대화 턴에만 자동 동작**: 영문 대화, 코딩/코드블록/파이썬/C++/SQL/JSON 요청, 영어 번역·영작 요청, Grammar/JSON Schema, Tool Calling, `"Respond in English"` 시스템 지시 턴에서는 자동으로 **0.0(완전 비활성)**으로 전환됩니다.
+  - **약어·단위·브랜드 자동 보존**: 일반 소문자/첫글자 대문자 영문 산문 단어(`counter`, `dryer`, `shelf` 등)에만 소프트 로짓 감산(`-1.5`, 기본값)을 타깃·MTP·DFlash2 헤드 전 경로에 동일 적용하므로, `AI/GPU/API/VRAM/TV/KTX` 대문자 약어, `iPhone/OpenAI/mL/kWh` 카멜케이스, `cm/kg/ml/ms/GB` 단위는 그대로 자연스럽게 출력됩니다.
+
 ### B. 24K~256K 장문 · 에이전트 · 툴콜 (최고 정밀도)
 ```bash
 VX_AUTO_VRAM_PLAN=lossless VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \

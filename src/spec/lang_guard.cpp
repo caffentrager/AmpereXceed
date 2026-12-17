@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/error.h"
 #include "gguf/gguf.h"
@@ -137,9 +140,287 @@ bool is_hangul_cp(uint32_t cp) {
          (cp >= 0x3130u && cp <= 0x318Fu);
 }
 
+bool is_latin_ext_letter_cp(uint32_t cp) {
+  return cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u;
+}
+
 bool looks_like_special_token(const std::string& s) {
   return s.size() >= 4 && s.front() == '<' && s.back() == '>' &&
          (s[1] == '|' || s.rfind("<|", 0) == 0);
+}
+
+bool is_exempt_unit_lower(std::string_view lower) {
+  static const std::unordered_set<std::string_view> kUnits = {
+      "cm", "mm", "km", "um", "nm", "pm", "kg", "mg", "ug", "ml", "dl", "ms", "us", "ns", "ps",
+      "px", "pt", "em", "rem", "bps", "kbps", "fps", "rpm", "ppm", "ppb", "kcal", "cal", "mol",
+      "atm", "bar", "deg", "rad", "vs", "etc", "am", "hz", "kw", "mw", "gw", "wh", "ah",
+      "gb", "mb", "kb", "tb", "pb", "ok"};
+  return kUnits.find(lower) != kUnits.end();
+}
+
+// Returns true iff raw UTF-8 token bytes represent a generic Latin prose word token eligible for soft penalty
+// during pure Korean conversations.
+// Preserves: single letters (a/x/y/A/B), ALL-CAPS acronyms (AI/GPU/API/TV/KTX/JSON), camelCase brands/units
+// (iPhone/OpenAI/GitHub/mL/kWh/pH/dB), SI units (cm/kg/ml/ms/fps), digits, code symbols, punctuation, Hangul.
+bool is_en_soft_prose_token(const uint8_t* bytes, size_t blen) {
+  if (!bytes || blen < 2) return false;
+  size_t off = 0;
+  if (bytes[0] == ' ') off = 1;  // GPT-2 BPE word-initial space
+  if (blen - off < 2) return false;
+
+  bool pure_ascii = true;
+  for (size_t i = off; i < blen; ++i) {
+    if (bytes[i] >= 0x80u) { pure_ascii = false; break; }
+  }
+  if (pure_ascii) {
+    int n_alpha = 0;
+    int n_lower = 0;
+    bool first_alpha = true;
+    std::string lower;
+    lower.reserve(blen - off);
+    for (size_t i = off; i < blen; ++i) {
+      const char ch = static_cast<char>(bytes[i]);
+      if (ch >= 'a' && ch <= 'z') {
+        ++n_alpha;
+        ++n_lower;
+        first_alpha = false;
+        lower.push_back(ch);
+      } else if (ch >= 'A' && ch <= 'Z') {
+        if (!first_alpha) return false;  // ALL-CAPS acronym or camelCase brand/unit (AI, GPU, iPhone, mL, kWh)
+        ++n_alpha;
+        first_alpha = false;
+        lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+      } else if (ch == '\'' && i > off && i + 1 < blen) {
+        lower.push_back(ch);
+      } else {
+        return false;  // digits, underscores, slashes, punctuation, code symbols
+      }
+    }
+    if (n_alpha < 2 || n_lower < 1) return false;
+    if (is_exempt_unit_lower(lower)) return false;
+    return true;
+  }
+
+  // Non-ASCII European Latin prose words (e.g. café, über, señor): penalize softly if pure Latin letters.
+  int n_alpha = 0;
+  bool has_latin_ext = false;
+  size_t pos = off;
+  while (pos < blen) {
+    uint32_t cp = 0;
+    if (!next_utf8_cp(bytes, blen, pos, cp)) return false;
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
+      ++n_alpha;
+    } else if (is_latin_ext_letter_cp(cp)) {
+      ++n_alpha;
+      has_latin_ext = true;
+    } else {
+      return false;
+    }
+  }
+  return has_latin_ext && n_alpha >= 2;
+}
+
+bool is_ascii_word_char(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+std::string to_ascii_lower(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+  }
+  return out;
+}
+
+bool contains_ascii_word_ci(std::string_view lower_haystack, std::string_view lower_word) {
+  if (lower_word.empty() || lower_haystack.size() < lower_word.size()) return false;
+  size_t pos = 0;
+  while ((pos = lower_haystack.find(lower_word, pos)) != std::string_view::npos) {
+    const bool left_ok = (pos == 0) || !is_ascii_word_char(static_cast<unsigned char>(lower_haystack[pos - 1]));
+    const size_t end = pos + lower_word.size();
+    const bool right_ok = (end == lower_haystack.size()) || !is_ascii_word_char(static_cast<unsigned char>(lower_haystack[end]));
+    if (left_ok && right_ok) return true;
+    pos += 1;
+  }
+  return false;
+}
+
+std::string decode_tokens_slice(const LangGuardMask& mask, const std::vector<int32_t>& toks,
+                                size_t beg, size_t end) {
+  std::string out;
+  if (beg >= end || end > toks.size() || mask.tok_utf8_off.empty()) return out;
+  out.reserve((end - beg) * 4u);
+  for (size_t i = beg; i < end; ++i) {
+    const std::string_view sv = mask.token_utf8(toks[i]);
+    if (!sv.empty()) out.append(sv.data(), sv.size());
+  }
+  return out;
+}
+
+struct ScriptStats {
+  int n_hangul = 0;
+  int n_latin = 0;
+  int n_latin_words = 0;
+  int n_foreign = 0;
+};
+
+ScriptStats analyze_script_stats(std::string_view text) {
+  ScriptStats st;
+  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
+  const size_t n = text.size();
+  size_t pos = 0;
+  std::string cur_word;
+  auto flush_word = [&]() {
+    if (cur_word.size() >= 2) {
+      bool all_upper = true;
+      std::string lw;
+      lw.reserve(cur_word.size());
+      for (char ch : cur_word) {
+        if (ch >= 'a' && ch <= 'z') { all_upper = false; lw.push_back(ch); }
+        else lw.push_back(static_cast<char>(ch - 'A' + 'a'));
+      }
+      const bool short_acronym = all_upper && cur_word.size() <= 5;
+      if (!short_acronym && !is_exempt_unit_lower(lw)) {
+        ++st.n_latin_words;
+      }
+    }
+    cur_word.clear();
+  };
+  while (pos < n) {
+    uint32_t cp = 0;
+    if (!next_utf8_cp(p, n, pos, cp)) {
+      flush_word();
+      continue;
+    }
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
+      ++st.n_latin;
+      cur_word.push_back(static_cast<char>(cp));
+    } else {
+      flush_word();
+      if (is_hangul_cp(cp)) ++st.n_hangul;
+      else if (is_banned_script_cp(cp)) ++st.n_foreign;
+    }
+  }
+  flush_word();
+  return st;
+}
+
+bool system_requests_english(std::string_view sys_text) {
+  if (sys_text.empty()) return false;
+  const std::string low = to_ascii_lower(sys_text);
+  static constexpr std::string_view kSysEnPhrases[] = {
+      "respond in english", "reply in english", "answer in english", "write in english",
+      "speak in english", "only in english", "only english", "english only",
+      "translate to english", "translate into english",
+      "영어로 답", "영어로만", "영문으로"};
+  for (std::string_view pat : kSysEnPhrases) {
+    if (low.find(pat) != std::string::npos) return true;
+  }
+  return false;
+}
+
+bool text_has_non_ko_chat_intent(std::string_view focus_text) {
+  const std::string low = to_ascii_lower(focus_text);
+
+  // 1) Explicit English / foreign-language / translation requests in Korean
+  static constexpr std::string_view kKoLangIntent[] = {
+      "영어", "영문", "영작", "번역", "통역", "알파벳", "로마자", "스펠링",
+      "일본어", "중국어", "한자", "한문", "러시아어", "프랑스어", "독일어",
+      "스페인어", "이탈리아어", "베트남어", "태국어", "아랍어"};
+  for (std::string_view pat : kKoLangIntent) {
+    if (focus_text.find(pat) != std::string_view::npos) return true;
+  }
+
+  // 2) Explicit Korean coding / structured-format / CLI requests
+  static constexpr std::string_view kKoCodeIntent[] = {
+      "소스 코드", "소스코드", "코드만", "코드 작성", "코드 짜", "코드를 짜",
+      "코드를 작성", "코드로", "코딩", "프로그래밍", "파이썬", "자바스크립트",
+      "타입스크립트", "씨언어", "씨뿔뿔", "러스트", "스크립트", "함수 작성",
+      "함수를 작성", "함수 짜", "쿼리", "정규식", "정규표현식", "명령어",
+      "터미널", "배시", "도커", "쿠버네티스"};
+  for (std::string_view pat : kKoCodeIntent) {
+    if (focus_text.find(pat) != std::string_view::npos) return true;
+  }
+
+  // 3) Code syntax markers / C++ / C#
+  static constexpr std::string_view kCodeSyntax[] = {
+      "```", "def ", "class ", "function ", "import ", "#include", "select ",
+      "create table", "->", "::", "==", "!=", "<div", "<html", "<script",
+      "#!/bin/", "c++", "c#"};
+  for (std::string_view pat : kCodeSyntax) {
+    if (low.find(pat) != std::string::npos) return true;
+  }
+
+  // 4) ASCII word-bounded English/translation/coding/structured-format terms
+  static constexpr std::string_view kAsciiIntentWords[] = {
+      "english", "translate", "translation", "translator",
+      "json", "yaml", "xml", "html", "css", "sql", "python", "javascript",
+      "typescript", "java", "rust", "golang", "react", "fastapi", "regex",
+      "dockerfile", "makefile", "bash", "shell"};
+  for (std::string_view w : kAsciiIntentWords) {
+    if (contains_ascii_word_ci(low, w)) return true;
+  }
+  return false;
+}
+
+// Extract all user turns from chat-formatted text (`<|im_start|>user\n...` or `<|start_header_id|>user<|end_header_id|>`).
+std::vector<std::string_view> extract_user_turns(std::string_view text) {
+  std::vector<std::string_view> turns;
+  auto scan_marker = [&](std::string_view start_mk, std::string_view end_mk) {
+    size_t pos = 0;
+    while ((pos = text.find(start_mk, pos)) != std::string_view::npos) {
+      size_t body = pos + start_mk.size();
+      while (body < text.size() && (text[body] == '\r' || text[body] == '\n')) ++body;
+      size_t stop = text.find(end_mk, body);
+      if (stop == std::string_view::npos) stop = text.size();
+      turns.push_back(text.substr(body, stop - body));
+      pos = stop;
+    }
+  };
+  scan_marker("<|im_start|>user\n", "<|im_end|>");
+  if (turns.empty()) scan_marker("<|im_start|>user\r\n", "<|im_end|>");
+  if (turns.empty()) scan_marker("<|start_header_id|>user<|end_header_id|>", "<|eot_id|>");
+  return turns;
+}
+
+std::string_view extract_system_turn(std::string_view text) {
+  auto find_one = [&](std::string_view start_mk, std::string_view end_mk) -> std::string_view {
+    const size_t pos = text.find(start_mk);
+    if (pos == std::string_view::npos) return {};
+    size_t body = pos + start_mk.size();
+    while (body < text.size() && (text[body] == '\r' || text[body] == '\n')) ++body;
+    size_t stop = text.find(end_mk, body);
+    if (stop == std::string_view::npos) stop = text.size();
+    return text.substr(body, stop - body);
+  };
+  std::string_view s = find_one("<|im_start|>system\n", "<|im_end|>");
+  if (s.empty()) s = find_one("<|im_start|>system\r\n", "<|im_end|>");
+  if (s.empty()) s = find_one("<|start_header_id|>system<|end_header_id|>", "<|eot_id|>");
+  return s;
+}
+
+std::string_view strip_trailing_assistant_prompt(std::string_view text) {
+  if (const size_t p = text.rfind("<|im_start|>assistant"); p != std::string_view::npos) {
+    text = text.substr(0, p);
+  } else if (const size_t p2 = text.rfind("<|start_header_id|>assistant"); p2 != std::string_view::npos) {
+    text = text.substr(0, p2);
+  }
+  while (text.size() >= 10 && text.substr(text.size() - 10) == "<|im_end|>") {
+    text.remove_suffix(10);
+  }
+  return text;
+}
+
+float parse_strict_penalty_float(std::string_view num_sv, std::string_view full_opt) {
+  if (num_sv.empty()) fail("--ko-en-penalty: invalid value '{}' (expected off|auto|force|<0..10>)", full_opt);
+  std::string buf(num_sv);
+  char* endp = nullptr;
+  const float v = std::strtof(buf.c_str(), &endp);
+  if (!endp || *endp != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+    fail("--ko-en-penalty: invalid value '{}' (expected off|auto|force|<0..10>)", full_opt);
+  }
+  return v;
 }
 
 }  // namespace
@@ -163,26 +444,55 @@ const char* lang_guard_mode_name(LangGuardMode m) {
   return "off";
 }
 
+KoEnPenaltyConfig parse_ko_en_penalty_opt(std::string_view s, bool auto_default_on) {
+  std::string lv = to_ascii_lower(s);
+  if (lv.empty()) {
+    return auto_default_on ? KoEnPenaltyConfig{true, false, kDefaultKoEnPenalty}
+                           : KoEnPenaltyConfig{false, false, 0.0f};
+  }
+  if (lv == "off" || lv == "false" || lv == "none") return KoEnPenaltyConfig{false, false, 0.0f};
+  if (lv == "auto" || lv == "on" || lv == "true") return KoEnPenaltyConfig{true, false, kDefaultKoEnPenalty};
+  if (lv == "force" || lv == "always") return KoEnPenaltyConfig{true, true, kDefaultKoEnPenalty};
+  if (lv.rfind("force:", 0) == 0) {
+    const float v = parse_strict_penalty_float(std::string_view(lv).substr(6), s);
+    return KoEnPenaltyConfig{v > 0.0f, v > 0.0f, v};
+  }
+  const float v = parse_strict_penalty_float(lv, s);
+  return KoEnPenaltyConfig{v > 0.0f, false, v};
+}
+
 LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& tokens,
                                                 const std::vector<int32_t>& token_types,
                                                 int32_t special_floor) {
   LangGuardMask out;
   out.vocab = static_cast<int32_t>(tokens.size());
   if (out.vocab <= 0) return out;
-  out.ban_bits.assign(static_cast<size_t>((out.vocab + 31) / 32), 0u);
+  const size_t n_words = static_cast<size_t>((out.vocab + 31) / 32);
+  out.ban_bits.assign(n_words, 0u);
+  out.en_soft_bits.assign(n_words, 0u);
+  out.tok_utf8_off.resize(static_cast<size_t>(out.vocab) + 1u, 0u);
+  out.tok_utf8_pool.reserve(static_cast<size_t>(out.vocab) * 8u);
   if (special_floor < 0 && out.vocab >= 248320) special_floor = 248000;
 
   std::vector<uint8_t> raw;
   raw.reserve(64);
   for (int32_t tid = 0; tid < out.vocab; ++tid) {
-    if (special_floor >= 0 && tid >= special_floor) continue;
-    if (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) continue;
+    out.tok_utf8_off[static_cast<size_t>(tid)] = static_cast<uint32_t>(out.tok_utf8_pool.size());
     const std::string& tok_s = tokens[static_cast<size_t>(tid)];
-    if (tok_s.empty() || looks_like_special_token(tok_s)) continue;
+    const bool is_special = (special_floor >= 0 && tid >= special_floor) ||
+                            (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) ||
+                            looks_like_special_token(tok_s);
+    if (tok_s.empty()) continue;
+
+    if (is_special) {
+      out.tok_utf8_pool.append(tok_s);
+      continue;
+    }
 
     const bool is_gpt2_raw = recover_gpt2_raw_bytes(tok_s, raw);
     const uint8_t* bytes = is_gpt2_raw ? raw.data() : reinterpret_cast<const uint8_t*>(tok_s.data());
     const size_t blen = is_gpt2_raw ? raw.size() : tok_s.size();
+    out.tok_utf8_pool.append(reinterpret_cast<const char*>(bytes), blen);
 
     bool ban_script = false;
     bool has_invalid_utf8 = false;
@@ -222,8 +532,16 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
         continue;
       }
     }
-    if (has_hangul) ++out.n_hangul;
+    if (has_hangul) {
+      ++out.n_hangul;
+      continue;
+    }
+    if (!has_invalid_utf8 && is_en_soft_prose_token(bytes, blen)) {
+      out.en_soft_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      ++out.n_en_soft;
+    }
   }
+  out.tok_utf8_off[static_cast<size_t>(out.vocab)] = static_cast<uint32_t>(out.tok_utf8_pool.size());
   if (out.vocab > 0 && out.n_banned >= out.vocab) {
     fail("lang-guard: ban mask bans every token in vocabulary ({}/{})", out.n_banned, out.vocab);
   }
@@ -244,18 +562,41 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
   }
   LangGuardMask m = build_lang_guard_mask_from_tokens(toks, ttypes);
   if (vocab_size > 0 && m.vocab != vocab_size) {
+    const size_t n_words = static_cast<size_t>((vocab_size + 31) / 32);
     m.vocab = vocab_size;
-    m.ban_bits.resize(static_cast<size_t>((vocab_size + 31) / 32), 0u);
-    int32_t cnt = 0;
+    m.ban_bits.resize(n_words, 0u);
+    m.en_soft_bits.resize(n_words, 0u);
+    const int rem = vocab_size & 31;
+    if (rem != 0) {
+      const uint32_t tail_mask = (1u << rem) - 1u;
+      m.ban_bits.back() &= tail_mask;
+      m.en_soft_bits.back() &= tail_mask;
+    }
+    int32_t cnt = 0, soft_cnt = 0;
     for (int32_t t = 0; t < vocab_size; ++t) {
       if (m.is_banned(t)) ++cnt;
+      if (m.is_en_soft(t)) ++soft_cnt;
     }
     m.n_banned = cnt;
+    m.n_en_soft = soft_cnt;
     if (m.n_banned >= vocab_size) {
       fail("lang-guard: ban mask bans every token in vocabulary ({}/{})", m.n_banned, vocab_size);
     }
   }
   return m;
+}
+
+void populate_en_soft_from_gguf(LangGuardMask& mask, const gguf::ModelFiles& mf, int32_t vocab_size) {
+  const auto* tv = mf.kv("tokenizer.ggml.tokens");
+  if (!tv || tv->type != gguf::ValueType::ARRAY || tv->elem != gguf::ValueType::STRING || tv->strings.empty()) {
+    return;
+  }
+  LangGuardMask tmp = build_lang_guard_mask_from_gguf(mf, vocab_size > 0 ? vocab_size : mask.vocab);
+  mask.en_soft_bits = std::move(tmp.en_soft_bits);
+  mask.n_en_soft = tmp.n_en_soft;
+  mask.tok_utf8_pool = std::move(tmp.tok_utf8_pool);
+  mask.tok_utf8_off = std::move(tmp.tok_utf8_off);
+  if (mask.vocab <= 0) mask.vocab = tmp.vocab;
 }
 
 LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size) {
@@ -302,19 +643,80 @@ bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
   return true;
 }
 
-void apply_lang_guard_logits(float* logits, size_t n, const std::vector<uint32_t>& ban_bits) {
-  if (!logits || n == 0 || ban_bits.empty()) return;
-  const size_t lim = std::min(n, ban_bits.size() * 32u);
+bool should_enable_ko_en_soft_penalty(const LangGuardMask& mask,
+                                      const std::vector<int32_t>& prompt_tokens,
+                                      bool has_grammar,
+                                      bool has_tools) {
+  if (has_grammar || has_tools || prompt_tokens.empty() || !mask.has_en_soft() || mask.tok_utf8_off.empty()) {
+    return false;
+  }
+  const size_t total = prompt_tokens.size();
+  // Check leading system prompt (first <= 512 tokens) for explicit English-only output directives.
+  const size_t head_n = std::min<size_t>(total, 512u);
+  const std::string head_str = decode_tokens_slice(mask, prompt_tokens, 0u, head_n);
+  if (system_requests_english(extract_system_turn(head_str))) return false;
+
+  // Inspect the tail of the prompt (last <= 2048 tokens) to isolate the latest user turn cleanly.
+  const size_t tail_beg = (total > 2048u) ? (total - 2048u) : 0u;
+  const std::string tail_str = (tail_beg == 0u && head_n == total)
+                                   ? head_str
+                                   : decode_tokens_slice(mask, prompt_tokens, tail_beg, total);
+
+  std::string_view focus;
+  const auto user_turns = extract_user_turns(tail_str);
+  if (!user_turns.empty()) {
+    focus = user_turns.back();
+    // For ultra-short numeric/symbol follow-ups (e.g. "1", "2", "?") in multi-turn chat, inherit prior user turn.
+    const ScriptStats last_st = analyze_script_stats(focus);
+    if (last_st.n_hangul == 0 && last_st.n_latin == 0 && last_st.n_foreign == 0 && user_turns.size() >= 2) {
+      focus = user_turns[user_turns.size() - 2];
+    }
+  } else {
+    focus = strip_trailing_assistant_prompt(tail_str);
+  }
+
+  const ScriptStats st = analyze_script_stats(focus);
+  // 1) Must be Korean (never activates on English, Chinese, Japanese, Russian, or symbol-only prompts).
+  const bool has_korean = (st.n_hangul >= 2) || (st.n_hangul == 1 && st.n_latin == 0 && st.n_foreign == 0);
+  if (!has_korean) return false;
+  // 2) Disable if user turn contains any foreign script (CJK Hanzi/Kana/Cyrillic/Arabic/etc.).
+  if (st.n_foreign > 0) return false;
+  // 3) Disable if user turn contains heavy English prose/identifiers/quotes.
+  if (st.n_latin_words >= 4) return false;
+  if (st.n_latin >= 8 && st.n_latin > st.n_hangul * 2) return false;
+  // 4) Disable if user turn explicitly asks for English/translation/foreign language, coding, or JSON/markup.
+  if (text_has_non_ko_chat_intent(focus)) return false;
+  return true;
+}
+
+void apply_lang_guard_logits(float* logits, size_t n,
+                             const std::vector<uint32_t>& ban_bits,
+                             const std::vector<uint32_t>& en_soft_bits,
+                             int32_t slot_code) {
+  if (!logits || n == 0 || slot_code == 0) return;
+  const bool do_ban = decode_lang_guard_hard(slot_code) && !ban_bits.empty();
+  const float spen = decode_lang_guard_en_soft(slot_code);
+  const bool do_soft = (spen > 0.0f) && !en_soft_bits.empty();
+  if (!do_ban && !do_soft) return;
+  const size_t ban_lim = do_ban ? std::min(n, ban_bits.size() * 32u) : 0u;
+  const size_t soft_lim = do_soft ? std::min(n, en_soft_bits.size() * 32u) : 0u;
+  const size_t lim = std::max(ban_lim, soft_lim);
   const float neg_inf = -std::numeric_limits<float>::infinity();
   for (size_t t = 0; t < lim; ++t) {
-    if (((ban_bits[t >> 5] >> (t & 31)) & 1u) != 0u) logits[t] = neg_inf;
+    const size_t w = t >> 5;
+    const uint32_t bit = 1u << (t & 31);
+    if (do_ban && t < ban_lim && (ban_bits[w] & bit) != 0u) {
+      logits[t] = neg_inf;
+    } else if (do_soft && t < soft_lim && (en_soft_bits[w] & bit) != 0u) {
+      if (std::isfinite(logits[t])) logits[t] -= spen;
+    }
   }
 }
 
-void apply_lang_guard_logits(std::vector<float>& logits, const LangGuardMask& mask) {
-  if (mask.empty()) return;
+void apply_lang_guard_logits(std::vector<float>& logits, const LangGuardMask& mask, int32_t slot_code) {
+  if (slot_code == 0) return;
   const size_t n = std::min<size_t>(logits.size(), static_cast<size_t>(std::max<int32_t>(0, mask.vocab)));
-  apply_lang_guard_logits(logits.data(), n, mask.ban_bits);
+  apply_lang_guard_logits(logits.data(), n, mask.ban_bits, mask.en_soft_bits, slot_code);
 }
 
 }  // namespace vx::spec

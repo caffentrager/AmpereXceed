@@ -70,6 +70,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 - **`--mode exact|lossless|reproducible|default|fast`** (`VX_MODE`), **`--no-relax`**, **`--relax R`**, **`--route-tau F`**, **`--pf-far-topk N`**, **`--pf-far-near N`**, **`--pf-lastdead 0|1`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision presets and individual lossy levers (see [PRECISION_MODES.md](PRECISION_MODES.md)).
 - **`--temperature T`** (`0.7`), **`--top-p P`** (`0.95`), **`--top-k K`** (`20`), **`--min-p M`** (`0.05`): server-level default sampling parameters for `vx serve` / `vx chat` when HTTP requests omit them (prevents unfiltered tail noise / foreign-script leaks; 100% overridable per request or via CLI).
 - **`--lang-guard off|auto|force`** & **`--ban-mask <file>`**: prompt-aware script guard for Korean/English generation applied consistently across target and speculative drafter heads (`auto` passes CJK prompts and JSON/GBNF structured requests through untouched).
+- **`--ko-en-penalty off|on|<0..10>|force[:<val>]`** (default `off`, `VX_KO_EN_PENALTY`, per-request `"vx_ko_en_penalty"`): opt-in soft logit penalty (`1.5` default) on generic lowercase/Title-case Latin prose words applied **strictly to Korean conversation turns** across target, Native MTP, and DFlash2/DMTP heads (automatically disabled on English/non-Korean turns, coding/JSON/translation prompts, tool calls, and grammar requests; preserves ALL-CAPS acronyms, camelCase brands, and SI units).
 - **`--track-opt s3:...`**: offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
 ---
@@ -83,6 +84,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_ROUTE_TAU`** | `0` | Dynamic MoE routing gate weight threshold `w_k < tau * sum(w)` (`0` disables; top-1 always preserved; rejected in `exact`/`lossless`/`reproducible`). |
 | **`VX_PF_FAR_TOPK`** / **`VX_PF_FAR_KEEP`** / **`VX_PF_LASTDEAD`** | *(auto)* / *(auto)* / `0` | Far-context prefill MoE top-k (`0` disables far pruning), protected near-tail token count (`4096`), and terminal-layer unused-row skip (`1` enables; auto-enabled in `--mode fast` unless overridden). |
 | **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>`. |
+| **`VX_KO_EN_PENALTY`** | `off` | Environment equivalent of `--ko-en-penalty off\|on\|<0..10>\|force[:<val>]` (Korean-conversation-only soft English prose penalty, default `1.5` when `on`). |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `q4`, `auto`). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
 | **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery beside the model). |

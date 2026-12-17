@@ -141,6 +141,8 @@ struct PrefillItem {
   std::vector<float> logits;       // out
   PrefillPath path = PrefillPath::Existing;
   bool has_grammar = false;        // true when request uses structured output (grammar / JSON schema)
+  bool has_tools = false;          // true when request enables tool calling
+  float ko_en_penalty_override = -1.f;  // < 0: server auto/default; >= 0: per-request override
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
 };
@@ -199,11 +201,15 @@ class Backend {
   // prompt logits remain raw (policy-neutral) across requests. Returns true if forced language
   // guard is active (grammar exhaustion must fail strictly rather than falling back).
   virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
-                                            bool has_grammar, std::vector<float>& logits) {
+                                            bool has_grammar, std::vector<float>& logits,
+                                            bool has_tools = false,
+                                            float ko_en_penalty_override = -1.f) {
     (void)slot;
     (void)prompt;
     (void)has_grammar;
     (void)logits;
+    (void)has_tools;
+    (void)ko_en_penalty_override;
     return false;
   }
   // One decode window over the items (one per slot).

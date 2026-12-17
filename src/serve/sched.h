@@ -72,6 +72,8 @@ struct GenRequest {
   int32_t think_end_id = -1;           // token id of </think>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
+  bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
+  float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   int want_top_logprobs = -1;          // < 0: disabled; 0..20: collect chosen + top-K logprobs
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS

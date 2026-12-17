@@ -5780,6 +5780,168 @@ int main(int argc, char** argv) {
       std::puts("PASS 45 v0.4.0 quality guards (--mode lossless on sm_80/sm_86, 24GB F16 KV preservation) verified");
     }
 
+    // PASS 46: v0.4.1 Korean-conversation-only soft English prose penalty (`--ko-en-penalty`)
+    {
+      using namespace vx::spec;
+      // 46.1: Option parsing & bit-packed slot guard code round-trips
+      {
+        const auto d_on = parse_ko_en_penalty_opt("on", false);
+        check(d_on.enabled && !d_on.force && std::fabs(d_on.penalty - kDefaultKoEnPenalty) < 1e-5f,
+              "PASS 46.1: 'on' must enable default Korean-only penalty (1.5)");
+        const auto d_auto = parse_ko_en_penalty_opt("auto", false);
+        check(d_auto.enabled && !d_auto.force && std::fabs(d_auto.penalty - kDefaultKoEnPenalty) < 1e-5f,
+              "PASS 46.1: 'auto' must enable default Korean-only penalty (1.5)");
+        const auto d_off = parse_ko_en_penalty_opt("", false);
+        check(!d_off.enabled && d_off.penalty == 0.0f,
+              "PASS 46.1: empty opt with auto_default_on=false must stay off by default");
+        check(!parse_ko_en_penalty_opt("off", true).enabled, "PASS 46.1: off disables");
+        check(!parse_ko_en_penalty_opt("0", true).enabled, "PASS 46.1: 0 disables");
+        const auto c2 = parse_ko_en_penalty_opt("2.25", false);
+        check(c2.enabled && !c2.force && std::fabs(c2.penalty - 2.25f) < 1e-5f,
+              "PASS 46.1: numeric penalty enables Korean-only auto detection");
+        const auto cf = parse_ko_en_penalty_opt("force:1.5", false);
+        check(cf.enabled && cf.force && std::fabs(cf.penalty - 1.5f) < 1e-5f,
+              "PASS 46.1: force:<val> parses forced penalty");
+        const int32_t c_both = encode_lang_guard_slot(true, 1.8f);
+        check(decode_lang_guard_hard(c_both) && std::fabs(decode_lang_guard_en_soft(c_both) - 1.8f) < 1e-4f,
+              "PASS 46.1: slot code encodes/decodes hard_ban + soft_pen");
+        const int32_t c_soft = encode_lang_guard_slot(false, 2.15f);
+        check(!decode_lang_guard_hard(c_soft) && std::fabs(decode_lang_guard_en_soft(c_soft) - 2.15f) < 1e-4f,
+              "PASS 46.1: slot code encodes/decodes soft_pen without hard_ban");
+        check(encode_lang_guard_slot(false, 0.0f) == 0, "PASS 46.1: disabled slot code is 0");
+      }
+
+      // 46.2: Vocabulary classification (en_soft_bits) & host logit masking
+      auto bpe_encode_bytes = [](const std::string& raw) -> std::string {
+        std::array<uint32_t, 256> b2u{};
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          b2u[b] = printable ? b : (256u + extra++);
+        }
+        std::string out;
+        for (unsigned char c : raw) {
+          const uint32_t cp = b2u[c];
+          if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+          else {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          }
+        }
+        return out;
+      };
+
+      std::vector<std::string> toks = {
+          bpe_encode_bytes(" counter"),           // 0: en_soft (generic lowercase EN word)
+          bpe_encode_bytes(" Superposition"),     // 1: en_soft (Title-case EN word)
+          bpe_encode_bytes(" an"),                // 2: en_soft (2-letter EN word)
+          bpe_encode_bytes(" GPU"),               // 3: EXEMPT (ALL-CAPS acronym)
+          bpe_encode_bytes(" AI"),                // 4: EXEMPT (ALL-CAPS acronym)
+          bpe_encode_bytes(" cm"),                // 5: EXEMPT (SI unit)
+          bpe_encode_bytes(" mL"),                // 6: EXEMPT (mixed-case SI unit)
+          bpe_encode_bytes(" iPhone"),            // 7: EXEMPT (camelCase brand)
+          bpe_encode_bytes(" binary_search"),     // 8: EXEMPT (code identifier)
+          bpe_encode_bytes(" a"),                 // 9: EXEMPT (single ASCII letter)
+          bpe_encode_bytes("한글"),                // 10: EXEMPT (Hangul)
+          bpe_encode_bytes("中文"),                // 11: hard-banned CJK (not en_soft)
+          "<|im_start|>",                         // 12: special token
+          "<|im_end|>",                           // 13: special token
+          bpe_encode_bytes("system\n"),           // 14
+          bpe_encode_bytes("user\n"),             // 15
+          bpe_encode_bytes("assistant\n"),        // 16
+          bpe_encode_bytes("You are a helpful assistant."),  // 17
+          bpe_encode_bytes("Always respond in English."),    // 18
+          bpe_encode_bytes("서울의 비 오는 밤 헌책방 이야기를 써줘."),  // 19: pure Korean
+          bpe_encode_bytes("해시 맵(Hash Map)이 어떻게 동작하는지 한국어로 설명해줘."),  // 20: Korean + 2 EN words
+          bpe_encode_bytes("GPU와 AI 메모리 차이를 알기 쉽게 설명해줘."),  // 21: Korean + acronyms
+          bpe_encode_bytes("Explain how hash maps work in detail."),  // 22: pure English
+          bpe_encode_bytes("파이썬으로 이진 탐색 코드 작성해줘."),  // 23: Korean coding
+          bpe_encode_bytes("def binary_search(nums, target) -> int: 정렬된 리스트"),  // 24: Korean + Python code
+          bpe_encode_bytes("가짜 GPU 메트릭 JSON 배열만 출력하세요."),  // 25: Korean JSON
+          bpe_encode_bytes("이 문장을 영어로 번역해줘: 안녕하세요."),  // 26: Korean->English translation
+          bpe_encode_bytes("이 한자 漢字 뜻을 알려줘."),  // 27: Korean + Hanzi
+          bpe_encode_bytes("2"),  // 28: numeric follow-up
+          bpe_encode_bytes("저녁 메뉴 추천해줘."),  // 29: pure Korean
+      };
+      std::vector<int32_t> types(toks.size(), 1);
+      types[12] = 3;
+      types[13] = 3;
+      const auto m = build_lang_guard_mask_from_tokens(toks, types, static_cast<int32_t>(toks.size()));
+      check(m.is_en_soft(0) && m.is_en_soft(1) && m.is_en_soft(2),
+            "PASS 46.2: generic lowercase/Title-case English prose tokens must be in en_soft_bits");
+      check(!m.is_en_soft(3) && !m.is_en_soft(4) && !m.is_en_soft(5) && !m.is_en_soft(6) &&
+                !m.is_en_soft(7) && !m.is_en_soft(8) && !m.is_en_soft(9) && !m.is_en_soft(10) &&
+                !m.is_en_soft(11) && !m.is_en_soft(12) && !m.is_en_soft(13),
+            "PASS 46.2: acronyms, SI units, camelCase brands, code identifiers, single letters, Hangul, CJK, and specials must be exempt from en_soft_bits");
+
+      // Host logit apply with combined hard_ban + soft_pen
+      std::vector<float> z(14, 10.0f);
+      apply_lang_guard_logits(z, m, encode_lang_guard_slot(true, 1.8f));
+      check(std::fabs(z[0] - 8.2f) < 1e-4f && std::fabs(z[1] - 8.2f) < 1e-4f && std::fabs(z[2] - 8.2f) < 1e-4f,
+            "PASS 46.2: en_soft tokens must receive exact -1.80 logit subtraction");
+      check(z[3] == 10.f && z[4] == 10.f && z[5] == 10.f && z[7] == 10.f && z[10] == 10.f && z[12] == 10.f,
+            "PASS 46.2: exempt acronyms/units/brands/Hangul/specials must remain bit-exact");
+      check(std::isinf(z[11]) && z[11] < 0.f,
+            "PASS 46.2: hard-banned CJK token must still be set to -inf");
+
+      // 46.3: Korean-conversation-only prompt gating (NEVER triggers on English, code, JSON, translation, tools, grammar)
+      auto make_chat = [&](int32_t sys_tok, const std::vector<int32_t>& user_toks) {
+        std::vector<int32_t> p;
+        if (sys_tok >= 0) {
+          p.insert(p.end(), {12, 14, sys_tok, 13});
+        }
+        for (int32_t ut : user_toks) {
+          p.insert(p.end(), {12, 15, ut, 13});
+        }
+        p.insert(p.end(), {12, 16});
+        return p;
+      };
+
+      // Positive: Pure Korean conversations (including with default English system prompt, acronyms, or 2 parenthetical EN words)
+      check(should_enable_ko_en_soft_penalty(m, make_chat(-1, {19})),
+            "PASS 46.3: pure Korean chat must activate soft EN penalty");
+      check(should_enable_ko_en_soft_penalty(m, make_chat(17, {19})),
+            "PASS 46.3: pure Korean chat with default English system prompt must activate soft EN penalty");
+      check(should_enable_ko_en_soft_penalty(m, make_chat(-1, {20})),
+            "PASS 46.3: Korean explanation with 2 parenthetical EN terms must activate soft EN penalty");
+      check(should_enable_ko_en_soft_penalty(m, make_chat(-1, {21})),
+            "PASS 46.3: Korean chat with ALL-CAPS acronyms (GPU, AI) must activate soft EN penalty");
+      check(should_enable_ko_en_soft_penalty(m, make_chat(-1, {22, 29})),
+            "PASS 46.3: multi-turn EN -> KO must activate on the Korean turn");
+      check(should_enable_ko_en_soft_penalty(m, make_chat(-1, {29, 28})),
+            "PASS 46.3: multi-turn KO -> numeric follow-up ('2') must inherit Korean context");
+      check(should_enable_ko_en_soft_penalty(m, {19}),
+            "PASS 46.3: raw Korean completion prompt must activate");
+
+      // Negative: MUST NEVER activate on English, code, JSON, translation, foreign scripts, English system directive, grammar, or tools!
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {22})),
+            "PASS 46.3: pure English conversation MUST NOT activate soft EN penalty");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(17, {22})),
+            "PASS 46.3: English conversation with English system prompt MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {19, 22})),
+            "PASS 46.3: multi-turn KO -> EN MUST NOT activate on English turn");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(18, {19})),
+            "PASS 46.3: Korean prompt with 'Always respond in English' system directive MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {23})),
+            "PASS 46.3: Korean Python coding prompt MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {24})),
+            "PASS 46.3: Korean prompt with Python def signature MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {25})),
+            "PASS 46.3: Korean JSON prompt MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {26})),
+            "PASS 46.3: Korean-to-English translation prompt MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {27})),
+            "PASS 46.3: Korean prompt containing Hanzi MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {19}), /*has_grammar=*/true, /*has_tools=*/false),
+            "PASS 46.3: grammar-constrained request MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, make_chat(-1, {19}), /*has_grammar=*/false, /*has_tools=*/true),
+            "PASS 46.3: tool-calling request MUST NOT activate");
+      check(!should_enable_ko_en_soft_penalty(m, {22}),
+            "PASS 46.3: raw English completion prompt MUST NOT activate");
+
+      std::puts("PASS 46 v0.4.1 Korean-conversation-only soft English prose penalty (--ko-en-penalty) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

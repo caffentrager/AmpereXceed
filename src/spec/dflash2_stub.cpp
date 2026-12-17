@@ -73,8 +73,9 @@ bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
                         std::vector<uint8_t>&, double*, int) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
-void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
+void set_lang_guard_mask(Session*, const uint32_t*, size_t, const uint32_t*, size_t) {}
 void set_slot_lang_guard(Session*, int, bool) {}
+void set_slot_lang_guard_code(Session*, int, int32_t) {}
 
 int acquire_replica_draft_device() { return -1; }
 void release_replica_draft_device(int) {}

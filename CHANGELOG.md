@@ -4,6 +4,20 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.4.1] - 2026-12-17
+
+### Opt-In Korean-Conversation-Only Soft English Prose Penalty (`--ko-en-penalty on|off|<val>`)
+- **Simple Opt-In Toggle (`--ko-en-penalty off|on|<0..10>|force[:<val>]`, `VX_KO_EN_PENALTY`, per-request JSON `"vx_ko_en_penalty"`) (`src/spec/lang_guard.{h,cpp}`, `src/serve/{cli,gpu_backend,openai,sched}.cpp`, `src/spec/{spec_env_config,spec_drafter_kernels,spec_step_runtime,dflash2_engine,side_drafter}.cuh`, `src/spec/dflash2_cuda.cu`)**:
+  - **Strictly `off` by default**: Zero extra VRAM, zero extra kernel launches, and 0% impact on English, coding, JSON, translation, or benchmarks unless enabled.
+  - **Automatically Scoped to Korean Conversation Turns Only**: When enabled (`--ko-en-penalty on`, default strength `1.5`), inspects the active user turn and automatically steps aside (`0.0`, bit-exact) on English/non-Korean prompts, coding/Python/C++/SQL/JSON/markup requests, explicit English/translation requests, `"Respond in English"` system directives, Grammar/JSON Schema requests, and Tool Calling.
+  - **Acronyms, Brands & SI Units Preserved**: Builds a compact `30 KB` 1-bit mask (`en_soft_bits`) targeting generic lowercase/Title-case Latin prose words (`counter`, `dryer`, `shelf`, etc.) while keeping ALL-CAPS acronyms (`AI`, `GPU`, `API`, `VRAM`, `TV`, `KTX`), camelCase brands/units (`iPhone`, `OpenAI`, `mL`, `kWh`), SI units (`cm`, `kg`, `ml`, `ms`, `GB`), single letters, digits, code symbols, and Hangul 100% exempt.
+  - **Bit-Exact Target + Drafter Alignment**: Bit-packs hard foreign-script ban (`bit 0`) and soft English penalty (`bits 1..15`, 0.01-logit steps) into a single 32-bit per-slot guard code shared across Host first-token sampling, `SpecEngine` target head, `Native MTP`, `SideDrafter`, and `DFlash2`/`DMTP` (`d2_topk_stage1_*`) with zero CUDA graph re-capture overhead.
+  - **Live Verification (`RTX 3060 12GB`, `Qwen4-35B-A3B 4.2bpw` + `DFlash2`, `--lang-guard auto --ko-en-penalty on`)**:
+    - 3 pure Korean prompts × 3 seeds (9 runs, `T=0.7`): **`foreign = 0`**, stray English prose leaks in `KO_story` & `KO_advice` reduced to **`0`** (`16 → 6` total EN words including intentional parenthetical `Superposition`), throughput unchanged (`61.1 vs 60.7 tok/s`), `RTX`/`GPU`/`VRAM`/`GB`/`AI` acronyms 100% preserved (`stray_en = []`).
+    - Added `PASS 46` unit test suite (`13/13` CTest PASS under `-DVX_WERROR=ON`) and updated `docs/QUALITY_GUIDE.{md,ko.md}` & `docs/CLI_AND_ENV.md`.
+
+---
+
 ## [0.4.0] - 2026-12-17
 
 ### Quality-First Precision Hardening (0 Foreign Leaks OOB), Unified `sm_80+` Prefill & Decode Kernels, OOB Lightweight `DMTP`, Dynamic `slot_lend`, 5.5× Faster Builds & Unified `--mode lossless|fast` (#20–#27)

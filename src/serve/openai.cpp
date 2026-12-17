@@ -19,6 +19,7 @@
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
 #include "serve/tokenizer.h"
+#include "spec/lang_guard.h"
 #include "vision/image.h"
 #include "vision/vision_model.h"
 
@@ -1396,6 +1397,19 @@ struct Api::Impl {
       sc.relax_r_prose = (req_relax_prose >= 0.f) ? req_relax_prose : req_relax;
     }
     g.reuse = bool_field(j, "vx_reuse", c.reuse);
+    if (j.contains("vx_ko_en_penalty") && !j["vx_ko_en_penalty"].is_null()) {
+      const json& kp = j["vx_ko_en_penalty"];
+      if (kp.is_boolean()) {
+        g.ko_en_penalty_override = kp.get<bool>() ? spec::kDefaultKoEnPenalty : 0.f;
+      } else if (kp.is_number()) {
+        const double v = kp.get<double>();
+        if (!std::isfinite(v) || v < 0.0 || v > 10.0)
+          throw ApiError(400, "vx_ko_en_penalty must be in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+        g.ko_en_penalty_override = static_cast<float>(v);
+      } else {
+        throw ApiError(400, "vx_ko_en_penalty must be a boolean or number in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+      }
+    }
     g.repeat_stop = num_int(j, "repeat_stop", -1);
     if (g.repeat_stop < -1) throw ApiError(400, "repeat_stop must be >= -1", "invalid_request_error", "repeat_stop");
     int think_budget = num_int(j, "reasoning_budget_tokens", num_int(j, "max_thinking_tokens", c.max_think_tokens));
@@ -1918,7 +1932,9 @@ struct Api::Impl {
     // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
     const bool allow_think_open = !reasoning && thinking_enabled && gbnf.empty();
     g.detect_think_start = allow_think_open;
-    Router router(reasoning, allow_think_open, !tools.is_null() && choice != "none", parse_stops(j), tools);
+    const bool tools_active = !tools.is_null() && choice != "none";
+    g.has_tools = tools_active;
+    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools);
     const bool want_lp = g.want_top_logprobs >= 0;
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           "chatcmpl-" + random_hex(8), c.model_id, want_lp, std::max(0, g.want_top_logprobs));
