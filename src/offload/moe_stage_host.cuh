@@ -2739,11 +2739,14 @@ namespace vx::offload {
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
     }
   }
+  bool can_route_plan() const {
+    return (cfg.a6 & 1) && !cfg.tier && cfg.p1_rank < 0 && !cfg.tail_defer && (!cfg.pf_slots || pf_route_plan);
+  }
   // Fuse bit 1: the engine's route and this plan in one launch (k_route_plan); false = the caller keeps both launches
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const MoeStage::RouteArgs& ra) {
     // tail_defer: its cell decisions live in k_plan only (not ported to k_route_plan): the two launches
     // Dedicated PF lists are closed, joined and promoted by k_plan; VX_PF_ROUTE_PLAN=1 enables k_route_plan's port.
-    if (!(cfg.a6 & 1) || cfg.tier || cfg.p1_rank >= 0 || cfg.tail_defer || (cfg.pf_slots && !pf_route_plan)) return false;
+    if (!can_route_plan()) return false;
     if (!ra.logits || !ra.sh_logit || !ra.sg || !ra.dims || !ra.chosen || !ra.wts || ra.chosen != v.chosen || ra.wts != v.wts)
       fail("s3: route_plan needs the router logits, the shared gate and the view's chosen / wts buffers");
     if (((cfg.tail_rank >= 0 && cfg.tail_mode != 0) || cfg.tail_depth >= 0) && !v.rows)
@@ -2762,7 +2765,8 @@ namespace vx::offload {
     const auto& dims = *static_cast<const vx::kern::Dims*>(ra.dims);
     // Fuse bit 8: the two-barrier top-k (same bits) where its shape holds: 16 warps, <= 512 experts, <= 16 used
     const int rv2 = (cfg.a6 & 8) && dims.n_expert <= 512 && dims.n_used <= 16 ? 1 : 0;
-    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2};
+    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2,
+                         ra.sh_logit_mut, ra.shg_w, ra.shg_type, ra.fitq_xq};
     // Select the lean kernel instance (omitting Tree pruning, dynamic pruning rules, drain records, tier gates, and tail_where)
     // whenever none of them is on for this launch
     const bool lean_rest = cfg.union_cap < 0 && !(cfg.mass_k > 0.f) && cfg.tail_where == 0 &&

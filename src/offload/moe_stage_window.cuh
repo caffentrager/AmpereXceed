@@ -1729,6 +1729,7 @@ void MoeStage::window_begin(cudaStream_t st) { impl_->window_begin(st); }
 void MoeStage::attn_begin(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->attn_begin(l, R, st, v); }
 void MoeStage::ffn_mixed(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->ffn_mixed(l, R, st, v); }
 void MoeStage::plan(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->plan(l, R, st, v); }
+bool MoeStage::can_route_plan() const { return impl_->can_route_plan(); }
 bool MoeStage::route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra) {
   return impl_->route_plan(l, R, st, v, ra);
 }

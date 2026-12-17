@@ -1505,6 +1505,103 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
   }
 }
 
+// M5.1c: Fused Groups prep (block 0) + FITQ FitqAct128 x-quantization (blocks 1..qblks) in ONE single launch.
+// Eliminates the sequential stream drain between prep_kernel<<<1,256>>> and fitq_hc3_quant_x_kernel<<<qblks,256>>>.
+[[maybe_unused]] static __global__ void __launch_bounds__(256) prep_fitq_kernel(
+    const WindowHeader* hdr, const uint64_t* cell_ptr, int cells, int n_used, Groups* G,
+    const float* __restrict__ x, int n_embd, int max_rows, fitq_k::FitqAct128* __restrict__ dst) {
+  if (blockIdx.x > 0) {
+    const int n_rows = hdr ? min(hdr->n_rows, max_rows) : max_rows;
+    const int nb = n_embd >> 7;
+    const int total = n_rows * nb;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x - 1) * 8 + warp;
+    if (idx < total) {
+      const int r = idx / nb;
+      const int b = idx - r * nb;
+      const float* xr = x + static_cast<int64_t>(r) * n_embd + b * 128;
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + lane * 4));
+      fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + idx);
+    }
+    return;
+  }
+  constexpr int kPasses = kMaxCells / 256;
+  __shared__ uint64_t p[kMaxCells];
+  __shared__ int s_start[kMaxCells], s_gi[kMaxCells];
+  __shared__ int nb_w[kMaxCells / 32], nc_w[kMaxCells / 32];
+  const int tid = int(threadIdx.x), lane = tid & 31;
+  const int n_rows = hdr->n_rows;
+  const int c_lim = cells < kMaxCells ? (cells > 0 ? cells : 0) : kMaxCells;
+  for (int t = tid; t < c_lim; t += 256) {
+    p[t] = (t / n_used < n_rows) ? cell_ptr[t] : 0ull;
+  }
+  __syncthreads();
+  uint64_t me_p[kPasses];
+  int k_p[kPasses], lead_p[kPasses];
+  bool head_p[kPasses];
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int t = pass * 256 + tid, w = t >> 5;
+    const uint64_t me = (t < c_lim) ? p[t] : 0ull;
+    int k = 0, cnt = 0, lead = t;
+    if (me) {
+#pragma unroll 8
+      for (int c = 0; c < c_lim; ++c) {
+        const bool eq = (p[c] == me);
+        k += (eq && c < t);
+        cnt += eq;
+        lead = (eq && c < lead) ? c : lead;
+      }
+    }
+    const bool head = (me != 0ull) && (k == 0);
+    const unsigned hb = __ballot_sync(0xffffffffu, head);
+    int pc = head ? cnt : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, pc, o);
+      if (lane >= o) pc += v;
+    }
+    if (lane == 31) nb_w[w] = __popc(hb), nc_w[w] = pc;
+    if (head) s_gi[t] = __popc(hb & ((1u << lane) - 1u)), s_start[t] = pc - cnt;
+    me_p[pass] = me;
+    k_p[pass] = k;
+    lead_p[pass] = lead;
+    head_p[pass] = head;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    if (head_p[pass]) {
+      const int t = pass * 256 + tid, w = t >> 5;
+      int gi = s_gi[t], st = s_start[t];
+      for (int u = 0; u < w; ++u) gi += nb_w[u], st += nc_w[u];
+      s_gi[t] = gi, s_start[t] = st;
+      G->grp_ptr[gi] = me_p[pass];
+      G->grp_start[gi] = st;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int t = pass * 256 + tid;
+    if (me_p[pass]) {
+      const int e = s_start[lead_p[pass]] + k_p[pass];
+      G->ent_tok[e] = t / n_used;
+      G->ent_dst[e] = t;
+      G->cell_ent[t] = e;
+    } else {
+      G->cell_ent[t] = -1;
+    }
+  }
+  if (tid == 0) {
+    int ng = 0, ne = 0;
+    for (int u = 0; u < kMaxCells / 32; ++u) ng += nb_w[u], ne += nc_w[u];
+    G->n_groups = ng, G->n_entries = ne;
+    G->grp_start[ng] = ne;
+  }
+}
+
 // ---- launch (the engine's expert step for one launch of `cells` cells; scratch per stream)
 // Scratch defined in kern/hc3_expert.cuh
 }  // namespace vx::kern::hc3
@@ -2350,7 +2447,8 @@ void launch_fused_route_prep_ep4(
 
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
-            int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon) {
+            int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon,
+            bool xq_ready, const void* xq_override) {
   struct DevCaps {
     std::atomic<int> ready{0};
     int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
@@ -2430,12 +2528,22 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     return;
   }
   const int64_t nx = (gum && !gu_fitq) ? static_cast<int64_t>(rows) * d.H : 0;  // FITQ quantizes x into FitqAct128 below
+  const auto* fitq_xq = reinterpret_cast<const fitq_k::FitqAct128*>(
+      (gu_fitq && xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
   if (!skip_prep) {
-    prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,
-                                                                            gum == 2 ? sc.xq2 : nullptr);
     if (gum && gu_fitq) {
-      const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
-      fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(hdr, x, d.H, rows, reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
+      if (xq_ready) {
+        // M5.1b: x already quantized to FitqAct128 inside S3 k_route_plan -> build Groups only (0 redundant quant_x).
+        prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+      } else {
+        // M5.1c: Fused Groups prep (block 0) + FitqAct128 quant(x) (blocks 1..qblks) in ONE single launch.
+        const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+        prep_fitq_kernel<<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
+                                                   reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
+      }
+    } else {
+      prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,
+                                                                              gum == 2 ? sc.xq2 : nullptr);
     }
   }
   Layout L{slab, 2 * slab, slab / d.ff, down_row, d.ff, d.H, vx::kern::lane::base(gu_type), down_type};
@@ -2458,7 +2566,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   case T:                                                                                                              \
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
-        reinterpret_cast<const fitq_k::FitqAct128*>(sc.xq), L.up_off, L.gu_row,                                        \
+        fitq_xq, L.up_off, L.gu_row,                                                                                   \
         L.n_ff, L.n_embd, sc.gate, cells, hq_sc);                                                                      \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
@@ -2509,7 +2617,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
 #define XFQG(T)                                                                                                      \
   case T:                                                                                                            \
     fitq_k::launch_fitq_hc3_gulop<T>(nb, dev, cc, sms, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, \
-                                     reinterpret_cast<const fitq_k::FitqAct128*>(sc.xq), L.up_off, L.gu_row, L.n_ff, \
+                                     fitq_xq, L.up_off, L.gu_row, L.n_ff,                                            \
                                      L.n_embd, sc.gate, sc.up);                                                      \
     break;
       XFQG(T_FITQ_T2) XFQG(T_FITQ_T2P5) XFQG(T_FITQ_T3) XFQG(T_FITQ_T3P5) XFQG(T_FITQ_T4) XFQG(T_FITQ_T5)

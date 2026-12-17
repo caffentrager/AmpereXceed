@@ -4385,7 +4385,8 @@ struct Engine::Impl {
 
   // The routed experts of a window's GPU cells (cell_ptr; 0 = a cell another lane computes): the registry's pick - S1's
   // or the dense track's kernels. Shared with tracks that take the Moe step (S3).
-  void launch_experts(const LayerW& w, int R, cudaStream_t s, const uint64_t* cells = nullptr, bool skip_prep = false) {
+  void launch_experts(const LayerW& w, int R, cudaStream_t s, const uint64_t* cells = nullptr, bool skip_prep = false,
+                      bool xq_ready = false) {
     const int C = R * D.n_used;
     const uint64_t* cp = cells ? cells : cell_ptr;  // cells: S3 pull_async's pulled cells (cell_ptr_pull)
     Dims de = D;
@@ -4402,8 +4403,9 @@ struct Engine::Impl {
       const Entry* dn_e = need("expert_down", w.t_down, R);
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
+        const void* xq_ov = (xq_ready && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0]);
+                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0], xq_ready, xq_ov);
         ck();
         return;
       }

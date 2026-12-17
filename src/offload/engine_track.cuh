@@ -3563,9 +3563,16 @@ bool step(Step st, StepCtx& c) {
   // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32/F16/BF16 shg dot product!)
   const uint64_t* svp = (!v.prune.n && !v.cell_ptr_pull) ? sg.static_vram_ptr_fast() : nullptr;
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
-  const bool fuse_shg = (rp_gum > 0) && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
-                        kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
-  if (fuse_shg) {
+  const bool s3_rp_ok = (rp_gum == 0) && sg.can_route_plan();
+  const bool def_noninv = (e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance);
+  const bool shg_inlinable = w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+                             kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
+  const bool fuse_shg = (rp_gum > 0) && shg_inlinable;
+  const bool s3_inline_shg = s3_rp_ok && def_noninv && shg_inlinable;
+  const bool s3_inline_fqx = s3_rp_ok && def_noninv && e.hc3_sc[0].xq != nullptr &&
+                             vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) &&
+                             (e.D.H % 128) == 0 && e.pick("hc3_expert", kern::kAnyFormat, R) != nullptr;
+  if (fuse_shg || s3_inline_shg) {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}}, e.mixed, e.D.H, R);
   } else {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
@@ -3573,22 +3580,34 @@ bool step(Step st, StepCtx& c) {
   const bool fused_rp = (rp_gum > 0) && e.try_fused_route_prep(
       w, l, R, svp, c.st, fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
   // Fuse bit 1: the route and the plan in one launch (no tier: the stage refuses it when the SSD gate must run between)
-  if (!fused_rp && !sg.route_plan(l, R, c.st, v, {e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D})) {
-    moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);
-    e.ck();
-    if (gs->tier) {
-      if (sg.async_gate_active() && v.cell_ptr_pull)
-        tier::ssd_gate_post(gs->gate, e.d_hdr, l, e.chosen, sg.ssd_pend_device(), c.st);
-      else
-        tier::ssd_gate(gs->gate, e.d_hdr, l, e.chosen, c.st);
+  bool s3_rp_ran = false;
+  if (!fused_rp) {
+    offload::MoeStage::RouteArgs ra{e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D};
+    if (s3_inline_shg) {
+      ra.sh_logit_mut = e.shl;
+      ra.shg_w = w.shg.d;
+      ra.shg_type = static_cast<int>(w.shg.type);
     }
-    sg.plan(l, R, c.st, v);
+    if (s3_inline_fqx) ra.fitq_xq = e.hc3_sc[0].xq;
+    s3_rp_ran = sg.route_plan(l, R, c.st, v, ra);
+    if (!s3_rp_ran) {
+      moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);
+      e.ck();
+      if (gs->tier) {
+        if (sg.async_gate_active() && v.cell_ptr_pull)
+          tier::ssd_gate_post(gs->gate, e.d_hdr, l, e.chosen, sg.ssd_pend_device(), c.st);
+        else
+          tier::ssd_gate(gs->gate, e.d_hdr, l, e.chosen, c.st);
+      }
+      sg.plan(l, R, c.st, v);
+    }
   }
+  const bool xq_ready = s3_rp_ran && s3_inline_fqx;
   e.stamp(c.timed, s0 + 2);
-  if (v.cell_ptr_pull) e.launch_experts(w, R, sg.pull_begin(l, c.st), v.cell_ptr_pull);  // pulls + pulled cells, joined by sg.join
+  if (v.cell_ptr_pull) e.launch_experts(w, R, sg.pull_begin(l, c.st), v.cell_ptr_pull, false, xq_ready);  // pulls + pulled cells, joined by sg.join
   else sg.pull(l, c.st);
   e.stamp(c.timed, s0 + 3);
-  e.launch_experts(w, R, c.st, nullptr, fused_rp);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
+  e.launch_experts(w, R, c.st, nullptr, fused_rp, xq_ready);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
   e.stamp(c.timed, s0 + 4);
   if (par_shared) {
     sg.join(l, R, c.st, v);  // exactly-once join, fallback, assemble: dbuf complete before the combine reads it

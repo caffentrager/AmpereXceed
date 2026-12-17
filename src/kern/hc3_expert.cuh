@@ -89,7 +89,8 @@ void launch_fused_route_prep_ep4(
 
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
-            int layer = -1, bool all_vram = false, bool skip_prep = false, const vx::kern::lane::CanonBuf* canon = nullptr);
+            int layer = -1, bool all_vram = false, bool skip_prep = false, const vx::kern::lane::CanonBuf* canon = nullptr,
+            bool xq_ready = false, const void* xq_override = nullptr);
 
 bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_t* cp, int64_t slab, int64_t down_row,
                        const float* x, const Dims& d, float* hbuf, int cells, const Scratch& sc,

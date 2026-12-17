@@ -34,6 +34,7 @@
 #include "quant/nl3.h"
 #include "quant/nl4.h"  // NL3 (formats 51-53) gate / up dequantization in the GPU fallback
 #include "kern/expert_lane_layout.h"  // L4 lane-interleaved gate / up layout support in the GPU fallback
+#include "kern/fitq_common.cuh"       // FitqAct128 + quant_act128_in_reg for fused k_route_plan x quantization
 #include "tier/expert_tier.h"  // S5 prefetch ring layout (s3:ssd_pf)
 #include "tier/ssd_gate.cuh"   // S5 intra-layer async gate (VX_S5_ASYNC_GATE=1)
 
@@ -1808,6 +1809,10 @@ struct RouteK {
   float* sg;
   vx::kern::Dims d;
   int v2;  // Fuse bit 8: vx::kern::moe_route_row_v2 (same bits, 2 block barriers); the host sets it only when it applies
+  float* sh_logit_mut;
+  const uint8_t* shg_w;
+  int shg_type;
+  void* fitq_xq;
 };
 // a6 bit 16: out-of-line miss-aware Tree pruning helper invoked by the lean route+plan kernel when a prune view is attached,
 // out of line (it runs only when prune_n > 0, an `@lambda` policy): the same rule on the cells in shared memory, the
@@ -1902,16 +1907,75 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   __shared__ uint32_t s_ep;
   __shared__ unsigned int fetched[16];
   __shared__ uint32_t s_hist[16];  // cells per loss::Reason (the policy counters: one shared add per cell)
+  __shared__ float s_shg_red[16];
   const unsigned long long tr0 = gtime();
   const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+  const int r_blk = static_cast<int>(blockIdx.x);
+  const int R = hdr->n_rows;
+  // M5.1a: Optional inline 1xH shared-gate dot product (F32 / F16 / BF16) across all 512 threads (16 warps),
+  // eliminating a separate 1-row gemv(shg) kernel launch on every S3 MoE layer.
+  if (rk.shg_w && r_blk < R) {
+    const int n4 = rk.d.H >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(mixed + static_cast<int64_t>(r_blk) * rk.d.H);
+    float dot = 0.f;
+    if (rk.shg_type == vx::kern::T_F32) {
+      const float4* wr4 = reinterpret_cast<const float4*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const float4 w4 = __ldg(wr4 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(w4.x, xv.x, fmaf(w4.y, xv.y, fmaf(w4.z, xv.z, fmaf(w4.w, xv.w, dot))));
+      }
+    } else if (rk.shg_type == vx::kern::T_F16) {
+      const uint2* wr2 = reinterpret_cast<const uint2*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const uint2 wh = __ldg(wr2 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(vx::kern::f16f(wh.x & 0xffffu), xv.x, dot);
+        dot = fmaf(vx::kern::f16f(wh.x >> 16), xv.y, dot);
+        dot = fmaf(vx::kern::f16f(wh.y & 0xffffu), xv.z, dot);
+        dot = fmaf(vx::kern::f16f(wh.y >> 16), xv.w, dot);
+      }
+    } else {
+      const uint2* wr2 = reinterpret_cast<const uint2*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const uint2 wb = __ldg(wr2 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(__uint_as_float(wb.x << 16), xv.x, dot);
+        dot = fmaf(__uint_as_float(wb.x & 0xffff0000u), xv.y, dot);
+        dot = fmaf(__uint_as_float(wb.y << 16), xv.z, dot);
+        dot = fmaf(__uint_as_float(wb.y & 0xffff0000u), xv.w, dot);
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if (lane == 0) s_shg_red[w] = dot;
+    __syncthreads();
+    if (w == 0) {
+      float s = (lane < 16) ? s_shg_red[lane] : 0.f;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+      if (lane == 0) rk.sh_logit_mut[r_blk] = s;
+    }
+    __syncthreads();
+  }
   // the plan's VRAM entry of expert e, read before the route (the table changes only in the window-begin kernel)
   const uint64_t vres = (e < D.E) ? D.vram_ptr[static_cast<int64_t>(l) * D.E + e] : 0ull;
   if (rk.v2)
-    vx::kern::moe_route_row_v2(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
+    vx::kern::moe_route_row_v2(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, r_blk);
   else
-    vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
-  const int R = hdr->n_rows;
-  if (static_cast<int>(blockIdx.x) >= R) return;
+    vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, r_blk);
+  if (r_blk >= R) return;
+  // M5.1b: Optional inline 16-warp FWHT128+INT8 quantization of mixed[r_blk] -> FitqAct128* (shared read-only by both
+  // c.st and pull_st hc3 launches; eliminates both separate fitq_hc3_quant_x_kernel launches per S3 layer!).
+  if (rk.fitq_xq) {
+    const int nb = rk.d.H >> 7;
+    const float* xr = mixed + static_cast<int64_t>(r_blk) * rk.d.H;
+    auto* dst = reinterpret_cast<vx::kern::fitq_k::FitqAct128*>(rk.fitq_xq) + static_cast<int64_t>(r_blk) * nb;
+    for (int b = w; b < nb; b += 16) {
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + b * 128 + lane * 4));
+      vx::kern::fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + b);
+    }
+  }
   if ((D.all_vram_static || avs_rt_on(D)) && (!tp.n || *tp.n == 0)) {
     const int r = static_cast<int>(blockIdx.x);
     const int e = static_cast<int>(threadIdx.x);

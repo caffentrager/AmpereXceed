@@ -499,7 +499,12 @@ class MoeStage {
     float* wts = nullptr;              // = DeviceView::wts
     float* sg = nullptr;               // [R] shared-expert gate
     const void* dims = nullptr;
+    float* sh_logit_mut = nullptr;     // optional writable sh_logit when shg_w is inlined into k_route_plan
+    const uint8_t* shg_w = nullptr;    // optional 1xH shared-gate weight (F32/F16/BF16) inlined into k_route_plan
+    int shg_type = 0;                  // ggml type of shg_w
+    void* fitq_xq = nullptr;           // optional FitqAct128* [R, H/128] quantized in-kernel from mixed
   };
+  bool can_route_plan() const;
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra);
   void pull(int l, cudaStream_t st);                                // the demand pulls of the plan (grade 0)
   // pull_async: the demand pulls on the pull stream, forked from st after the plan; the caller runs the pulled cells'

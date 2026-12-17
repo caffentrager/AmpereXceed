@@ -773,11 +773,7 @@ fitq_hc3_gu_swiglu_ampere_kernel(
   __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
 
   const int ng = *n_groups_ptr;
-  const int g = static_cast<int>(blockIdx.y);
-  if (g >= ng) return;
-  const int e0 = grp_start[g];
-  const int e1 = grp_start[g + 1];
-  if (e1 <= e0) return;
+  if (static_cast<int>(blockIdx.y) >= ng) return;
 
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -788,11 +784,16 @@ fitq_hc3_gu_swiglu_ampere_kernel(
   const int sub = lane & 7;
   const int nb = n_embd >> 7;
   const int nchunks = (nb + 7) >> 3;
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
-  const uint8_t* wg = base + static_cast<int64_t>(j) * gu_row;
-  const uint8_t* wu = base + up_off + static_cast<int64_t>(j) * gu_row;
 
-  for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
+  for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    if (e1 <= e0) continue;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const uint8_t* wg = base + static_cast<int64_t>(j) * gu_row;
+    const uint8_t* wu = base + up_off + static_cast<int64_t>(j) * gu_row;
+
+    for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
     const int nc = SINGLE_TOK ? 1 : min(GRP_NC_MAX, e1 - ec);
     if (SINGLE_TOK || nc == 1) {
       const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
@@ -988,6 +989,7 @@ fitq_hc3_gu_swiglu_ampere_kernel(
         }
       }
     }
+    }
   }
 #else
   (void)grp_ptr; (void)grp_start; (void)n_groups_ptr; (void)ent_tok;
@@ -1149,7 +1151,8 @@ fitq_hc3_exp_down_fused_ampere_kernel(
 
 // Pre-quantize flat hbuf_entries [total_entries, n_ff] -> FitqAct128 [total_entries, nb] ONCE per entry.
 // Eliminates 160x redundant per-CTA FWHT128+INT8 quant, CALL.REL.NOINC outlining, and STACK:16 spills in down!
-[[maybe_unused]] static __global__ void __launch_bounds__(256)
+// 128 threads (4 warps) = 100% warp utilization on n_ff=512 (nb=4) and 2x occupancy vs 256T.
+[[maybe_unused]] static __global__ void __launch_bounds__(128)
 fitq_hc3_flat_hbuf_to_hq_kernel(const float* __restrict__ hbuf_entries, const int* __restrict__ grp_start,
                                 const int* __restrict__ n_groups_ptr, int n_ff, FitqAct128* __restrict__ hq) {
   const int ng = *n_groups_ptr;
@@ -1162,7 +1165,7 @@ fitq_hc3_flat_hbuf_to_hq_kernel(const float* __restrict__ hbuf_entries, const in
   const int lane = threadIdx.x & 31;
   const float* hr = hbuf_entries + static_cast<int64_t>(e) * n_ff;
   FitqAct128* dst = hq + static_cast<int64_t>(e) * nb;
-  for (int b = warp; b < nb; b += 8) {
+  for (int b = warp; b < nb; b += 4) {
     const int off = b * 128 + lane * 4;
     const float4 hv = __ldg(reinterpret_cast<const float4*>(hr + off));
     quant_act128_in_reg(hv.x, hv.y, hv.z, hv.w, lane, dst + b);
@@ -1170,12 +1173,12 @@ fitq_hc3_flat_hbuf_to_hq_kernel(const float* __restrict__ hbuf_entries, const in
 }
 
 // Pure 2-stage cp.async.cg.16B multi-token FITQ down kernel (ZERO FWHT128, ZERO __syncthreads, ZERO stack spill):
-// - Reads pre-quantized L2-hot FitqAct128* hq directly into registers.
+// - Reads pre-quantized L2-hot FitqAct128* hq directly into registers (or L1 on-the-fly for GRP_NC_MAX=8).
 // - Decodes weights ONCE per SLAB_ROWS-row slab (SLAB_ROWS=4 for NB4 R>1 and NB5 = 100% block-4 warp efficiency)
-//   and reuses across nc=1..4 tokens sharing an expert (zero HBM re-reads).
-// - Branchless 16B cp.async staging for all interior slabs; 6-CTA/SM occupancy even at R=16 GRP_NC_MAX=4 (+37% R=16!).
+//   and reuses across nc=1..8 tokens sharing an expert (eliminates HBM re-reads on hot experts).
+// - Grid-strided over expert groups g to prevent GigaThread empty-CTA starvation of concurrent shared-expert streams.
 template <int FTYPE, bool SINGLE_TOK = true, int GRP_NC_MAX = 4, int GROUPS_PER_W = 2, bool NB4 = false, int SLAB_ROWS = 2>
-__global__ void __launch_bounds__(128, (SINGLE_TOK && NB4 && SLAB_ROWS == 2) ? 8 : ((SINGLE_TOK || NB4 || GRP_NC_MAX <= 2) ? 6 : 4))
+__global__ void __launch_bounds__(128, (SINGLE_TOK && NB4 && SLAB_ROWS == 2) ? 8 : ((SINGLE_TOK || (NB4 && GRP_NC_MAX <= 4) || GRP_NC_MAX <= 2) ? 6 : 4))
 fitq_hc3_exp_down_ampere_v2_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ grp_start,
     const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
@@ -1191,12 +1194,8 @@ fitq_hc3_exp_down_ampere_v2_kernel(
   __shared__ alignas(16) uint32_t sm_w[4][2][kSmW];
 
   const int ng = *n_groups_ptr;
-  const int g = static_cast<int>(blockIdx.y);
-  if (g >= ng) return;
-  const int e0 = grp_start[g];
-  const int e1 = grp_start[g + 1];
   const int nb = NB4 ? 4 : (n_ff >> 7);
-  if (e1 <= e0 || nb <= 0 || nb > kMaxNb) return;
+  if (static_cast<int>(blockIdx.y) >= ng || nb <= 0 || nb > kMaxNb) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1208,19 +1207,24 @@ fitq_hc3_exp_down_ampere_v2_kernel(
   const int sr0 = max(0, min(SLAB_ROWS, n_embd - o_base));
   if (sr0 <= 0) return;
 
-  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + down_off;
   const int row_bytes = static_cast<int>(d_row);
 
-  auto stage_slab = [&](int og, int sr, int stg) -> int {
-    const uint8_t* src = wbase + static_cast<int64_t>(og) * d_row;
-    const int nb_bytes = sr * row_bytes;
-    if ((og + sr) < n_embd) {
-      return stage_fitq_cg16_fast(src, nb_bytes, lane, sm_w[warp][stg]);
-    }
-    return stage_fitq_bytes_cg16(src, nb_bytes, lane, sm_w[warp][stg], true, false);
-  };
+  for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    if (e1 <= e0) continue;
+    const uint8_t* wbase = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + down_off;
 
-  for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
+    auto stage_slab = [&](int og, int sr, int stg) -> int {
+      const uint8_t* src = wbase + static_cast<int64_t>(og) * d_row;
+      const int nb_bytes = sr * row_bytes;
+      if ((og + sr) < n_embd) {
+        return stage_fitq_cg16_fast(src, nb_bytes, lane, sm_w[warp][stg]);
+      }
+      return stage_fitq_bytes_cg16(src, nb_bytes, lane, sm_w[warp][stg], true, false);
+    };
+
+    for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
     const int nc = SINGLE_TOK ? 1 : min(GRP_NC_MAX, e1 - ec);
     int lead_cur = stage_slab(o_base, sr0, 0);
     vx::gpu::cp_async_commit();
@@ -1325,22 +1329,24 @@ fitq_hc3_exp_down_ampere_v2_kernel(
       }
     } else if constexpr (!SINGLE_TOK) {
       int dst_c[GRP_NC_MAX];
-      int4 hq4_c[GRP_NC_MAX];
+      constexpr bool kPreloadHq = (GRP_NC_MAX <= 4);
+      int4 hq4_c[kPreloadHq ? GRP_NC_MAX : 1];
       float h_sum_c[GRP_NC_MAX], h_sc_c[GRP_NC_MAX];
 #pragma unroll
       for (int c = 0; c < GRP_NC_MAX; ++c) {
         dst_c[c] = (c < nc) ? ent_dst[ec + c] : 0;
         if (c < nc && bi < nb) {
           const FitqAct128* ah = hq + static_cast<int64_t>(ec + c) * nb + bi;
-          hq4_c[c] = __ldg(reinterpret_cast<const int4*>(ah->qs) + sub);
+          if constexpr (kPreloadHq) hq4_c[c] = __ldg(reinterpret_cast<const int4*>(ah->qs) + sub);
           h_sum_c[c] = __ldg(&ah->sum_a);
           h_sc_c[c] = __ldg(&ah->scale);
         } else {
-          hq4_c[c] = make_int4(0, 0, 0, 0);
+          if constexpr (kPreloadHq) hq4_c[c] = make_int4(0, 0, 0, 0);
           h_sum_c[c] = 0.0f;
           h_sc_c[c] = 0.0f;
         }
       }
+      if constexpr (!kPreloadHq) hq4_c[0] = make_int4(0, 0, 0, 0);
 #pragma unroll 1
       for (int gi = 0; gi < GROUPS_PER_W; ++gi) {
         const int og = o_base + gi * SLAB_ROWS;
@@ -1381,10 +1387,17 @@ fitq_hc3_exp_down_ampere_v2_kernel(
 #pragma unroll
               for (int c = 0; c < GRP_NC_MAX; ++c) {
                 if (c < nc) {
-                  int32_t s0 = dp4a_u8s8(q[0], hq4_c[c].x, 0);
-                  s0 = dp4a_u8s8(q[1], hq4_c[c].y, s0);
-                  s0 = dp4a_u8s8(q[2], hq4_c[c].z, s0);
-                  idot[c] = dp4a_u8s8(q[3], hq4_c[c].w, s0);
+                  int4 hv;
+                  if constexpr (kPreloadHq) {
+                    hv = hq4_c[c];
+                  } else {
+                    const FitqAct128* ah = hq + static_cast<int64_t>(ec + c) * nb + bi;
+                    hv = __ldg(reinterpret_cast<const int4*>(ah->qs) + sub);
+                  }
+                  int32_t s0 = dp4a_u8s8(q[0], hv.x, 0);
+                  s0 = dp4a_u8s8(q[1], hv.y, s0);
+                  s0 = dp4a_u8s8(q[2], hv.z, s0);
+                  idot[c] = dp4a_u8s8(q[3], hv.w, s0);
                 }
               }
             }
@@ -1456,6 +1469,7 @@ fitq_hc3_exp_down_ampere_v2_kernel(
         __syncwarp();
         lead_cur = lead_nxt;
       }
+    }
     }
   }
 #else
@@ -1537,7 +1551,19 @@ inline bool use_fitq_imma(int dev, int cc, int rows) {
 
 inline bool use_fitq_ampere_fused_pair(int dev, int cc, int rows, int n_ff) {
   return cc >= 80 && fitq_ampere_r1_enabled() && !use_fitq_imma(dev, cc, rows) &&
-         compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 16 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
+         compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 31 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
+}
+
+inline int fitq_amp_nc_for_rows(int rows) {
+  static const int ov = [] {
+    const char* s = std::getenv("VX_FITQ_AMP_NC");
+    return (s && *s) ? std::atoi(s) : 0;
+  }();
+  if (ov == 2 || ov == 4 || ov == 8) return ov;
+  // Empirical RTX 3060 / sm_86 sweep (Qwen4-35B-A3B 256E):
+  //   - R <= 8: NC=2 keeps 6 CTAs/SM occupancy (+10.2% on C8: 947.4 vs 859.6 tok/s).
+  //   - R = 9..31: NC=8 halves HBM weight re-reads on hot DFlash2/C16 experts (+21.9% on DFlash2: 246.3 vs 202.1 tok/s).
+  return (rows <= 8) ? 2 : 8;
 }
 
 // Fused 4-rows/warp continuous cp.async.cg.16B Gate+Up+SwiGLU + last-CTA in-kernel FWHT128+INT8 quant directly into
@@ -1888,16 +1914,23 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
 #else
   (void)max_entries; (void)hq_scratch;
 #endif
-  const dim3 g(static_cast<unsigned>((n_ff + 3) / 4), static_cast<unsigned>(max_groups));
+  const int gy_gu = std::max(1, std::min(max_groups, 32));
+  const dim3 g(static_cast<unsigned>((n_ff + 3) / 4), static_cast<unsigned>(gy_gu));
   if (rows <= 1) {
     fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, true><<<g, 128, 0, s>>>(
         grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
-  } else if (rows <= 8) {
-    fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 2><<<g, 128, 0, s>>>(
-        grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
   } else {
-    fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 4><<<g, 128, 0, s>>>(
-        grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
+    const int nc_cap = fitq_amp_nc_for_rows(rows);
+    if (nc_cap <= 2) {
+      fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 2><<<g, 128, 0, s>>>(
+          grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
+    } else if (nc_cap <= 4) {
+      fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 4><<<g, 128, 0, s>>>(
+          grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
+    } else {
+      fitq_hc3_gu_swiglu_ampere_kernel<FTYPE, false, 8><<<g, 128, 0, s>>>(
+          grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries);
+    }
   }
   return false;
 }
@@ -1913,7 +1946,7 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
 #if defined(CX_ARCH_PACK_AMPERE)
   if (hq_scratch && max_entries > 0 && fitq_down_v2_enabled()) {
     if (!hq_ready) {
-      fitq_hc3_flat_hbuf_to_hq_kernel<<<static_cast<unsigned>(max_entries), 256, 0, s>>>(
+      fitq_hc3_flat_hbuf_to_hq_kernel<<<static_cast<unsigned>(max_entries), 128, 0, s>>>(
           hbuf_entries, grp_start, n_groups_ptr, n_ff, hq_scratch);
     }
     static const int r1_gpw = [] {
@@ -1922,53 +1955,65 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
     }();
     const bool is_nb4 = (n_ff == 512);
     const bool is_nb5 = (n_ff == 640);
+    const int gy_dn = std::max(1, std::min(max_groups, 64));
     if (rows <= 1) {
       if (is_nb4 && r1_gpw == 4) {
         // Proven Phase 2B winner for R=1 NB4: 2-row slab, GPW=2, 8 CTAs/SM (128x8=1024 CTAs -> 1.04x, 0 spills, bit-exact).
-        const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(max_groups));
+        const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(gy_dn));
         fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, true, 1, 2, true, 2><<<g, 128, 0, s>>>(
             grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
       } else if (is_nb5 && r1_gpw == 4) {
         // Flash-Next (NB5 d_ff=640) R=1: 4-row slab, GPW=2 -> 100% warp lane utilization on block 4 (vs 50% at SLAB_ROWS=2) + 2x cp.async burst!
-        const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(max_groups));
+        const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy_dn));
         fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, true, 1, 2, false, 4><<<g, 128, 0, s>>>(
             grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
       } else if (r1_gpw == 4) {
-        const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(max_groups));
+        const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy_dn));
         fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, true, 4, 4, false, 2><<<g, 128, 0, s>>>(
             grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
       } else {
-        const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(max_groups));
+        const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(gy_dn));
         fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, true, 4, 2, false, 2><<<g, 128, 0, s>>>(
             grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
       }
-    } else if (rows <= 8) {
-      const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(max_groups));
-      if (is_nb4) {
-        // Proven Phase 2B winner for R=2..8 NB4: 4-row slab (1344B cp.async burst), GPW=2, 6 CTAs/SM (1.04x, 97% HBM, bit-exact).
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 2, true, 4><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
-      } else if (is_nb5) {
-        // Flash-Next (NB5 d_ff=640) R=2..8: 4-row slab (1360B T4 / 1680B T5 burst), GPW=2, 6 CTAs/SM, 100% block-4 warp efficiency.
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 2, false, 4><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
-      } else {
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 4, false, 2><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
-      }
     } else {
-      const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(max_groups));
-      if (is_nb4) {
-        // Proven Phase 2B winner for R=9..16 NB4: 4-row slab, GPW=2, GRP_NC_MAX=4, 6 CTAs/SM (1.37x!! 0 spills, bit-exact).
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 2, true, 4><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
-      } else if (is_nb5) {
-        // Flash-Next (NB5 d_ff=640) R=9..16: 4-row slab, GPW=2, GRP_NC_MAX=4, 100% block-4 warp efficiency.
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 2, false, 4><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+      const int nc_cap = fitq_amp_nc_for_rows(rows);
+      const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy_dn));
+      if (nc_cap <= 2) {
+        if (is_nb4) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 2, true, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else if (is_nb5) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 2, false, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 2, 4, false, 2><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        }
+      } else if (nc_cap <= 4) {
+        if (is_nb4) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 2, true, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else if (is_nb5) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 2, false, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 4, false, 2><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        }
       } else {
-        fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 4, 4, false, 2><<<g, 128, 0, s>>>(
-            grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        // M5.2: GRP_NC_MAX=8 (L1-cached hq4 reload, 0 spills) halves HBM weight re-reads on hot experts (nc=5..16)
+        // in DFlash2 B=16 verify & C8/C16 serving, while nc==1 groups still hit the 1-token fast path!
+        if (is_nb4) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 8, 2, true, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else if (is_nb5) {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 8, 2, false, 4><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        } else {
+          fitq_hc3_exp_down_ampere_v2_kernel<FTYPE, false, 8, 4, false, 2><<<g, 128, 0, s>>>(
+              grp_ptr, grp_start, n_groups_ptr, ent_dst, hq_scratch, down_off, d_row, n_ff, n_embd, dbuf);
+        }
       }
     }
     return;
