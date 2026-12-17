@@ -1827,10 +1827,10 @@ __global__ void commit_ple_kernel(int n_req, const CommitReq* creq, const Commit
   }
 }
 
-// [TG-2] Fused single-GPU commit_conv + commit_ple + d_pend HCH copy in one kernel launch.
+// [TG-2] Fused single-GPU commit_conv + commit_ple + d_pend HCH copy in one kernel launch (FP32 or FP16 gx scratch).
 __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
     int n_req, const CommitReq* creq, const CommitEntry* ce, const RequestSlot* slots, Pools p, Dims d, Scratch sc,
-    float* d_pend, const float* hyper, int pend_stride) {
+    float* d_pend, const float* hyper, int pend_stride, const __half* __restrict__ gx_f16 = nullptr) {
   const int q = blockIdx.z;
   if (q >= n_req) return;
   const CommitReq cr = creq[q];
@@ -1843,7 +1843,12 @@ __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const int k = cr.n - 3 + j;
-      v[j] = k >= 0 ? sc.gx[sidx(by, sc.n_slots, ce[cr.off + k].slot) * d.conv_dim + idx] : hist[(3 + k) * d.conv_dim + idx];
+      if (k >= 0) {
+        const int64_t off = sidx(by, sc.n_slots, ce[cr.off + k].slot) * d.conv_dim + idx;
+        v[j] = gx_f16 ? __half2float(gx_f16[off]) : sc.gx[off];
+      } else {
+        v[j] = hist[(3 + k) * d.conv_dim + idx];
+      }
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j) hist[j * d.conv_dim + idx] = v[j];

@@ -121,12 +121,15 @@ inline int shgu_slot(cudaStream_t st) {
   return slot;
 }
 
-inline bool shgu_imma_enabled() {
-  static const bool on = [] {
+// 0 = off, 1 = R=2..16, 2 (default) = R=9..16 only (where rn_kernel does not exist; R=2..8 keeps fast single-pass rn_kernel).
+inline int shgu_imma_mode() {
+  static const int mode = [] {
     const char* e = std::getenv("VX_SHGU_IMMA");
-    return (e && *e) ? (std::atoi(e) != 0) : false;
+    if (!e || !*e) return 2;
+    const int v = std::atoi(e);
+    return (v <= 0) ? 0 : (v == 1 ? 1 : 2);
   }();
-  return on;
+  return mode;
 }
 
 template <int R_CAP>
@@ -425,7 +428,9 @@ bool try_launch_shared_gu_silu_q8_r1(
   }
 #if defined(CX_ARCH_PACK_AMPERE)
   const int tiles_m = (fs + 15) >> 4;
-  if (shgu_imma_enabled() && tiles_m <= kShGuMaxTiles && compiled_shgu_imma_sm80()) {
+  const int imma_m = shgu_imma_mode();
+  const bool use_imma = (imma_m == 1) || (imma_m == 2 && R > 8);
+  if (use_imma && tiles_m <= kShGuMaxTiles && compiled_shgu_imma_sm80()) {
     const int nsb = ncols >> 8;
     const int S = std::min(kShGuMaxSplits, std::max(1, nsb));
     const int slot = (S > 1) ? shgu_slot(st) : 0;

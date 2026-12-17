@@ -107,6 +107,11 @@ double Scheduler::t_cpu(int l, int k) const {
     const double ram_left = std::max(cfg_.ram_Bpus * 0.25, cfg_.ram_Bpus - util_link_ * link_Bpus_);
     t = std::max(t, static_cast<double>(units) * cfg_.chunk_bytes / ram_left);
   }
+  if (cpu_wait_ewma_us_ > 1.0) {
+    // Closed-loop feedback from observed exposed CPU join-wait (e.g., multi-row stragglers / NUMA contention).
+    const double scale = static_cast<double>(k) / std::max(1.0, cpu_items_ewma_);
+    t += std::min(600.0, cpu_wait_ewma_us_ * scale);
+  }
   return t + cpu_l0_us();  // doorbell + last-finisher sum + join poll
 }
 
@@ -168,7 +173,13 @@ void Scheduler::build_tables() {
         k = std::clamp(m - j, 0, kmax);
       } else {
         double best = 1e300;
-        for (int kk = 0; kk <= kmax; ++kk) {
+        // When dynamic VRAM demand-landing is active, keep at least 1 miss on PCIe link for multi-miss layers under
+        // speculative verify (rb_ >= 2, where plan_miss_split_order puts multi-row hot experts on link) or idle PCIe,
+        // preventing fast CPU lanes from starving dynamic VRAM promotions.
+        const int k_hi = (cfg_.land_credit_us > 0.0 && m >= 2 && (rb_ >= 2 || util_link_ < 0.35))
+                             ? std::min(kmax, m - 1)
+                             : kmax;
+        for (int kk = 0; kk <= k_hi; ++kk) {
           const double tc = t_cpu(l, kk), tl = t_link(l, m - kk);
           const double crit = cfg_.pull_async ? std::max({tc, tl, gpu}) : std::max(tc, tl + gpu);
           const double cost = crit + price_link_ * tl + price_cpu_ * tc - cfg_.land_credit_us * (m - kk);
@@ -241,7 +252,7 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
   ++windows_;
   const double a = cfg_.ewma;
   const int NL = std::min<int>(cfg_.n_layers, static_cast<int>(obs.size()));
-  double pull_bytes = 0, pull_us = 0, pf_bytes = 0, layers_us = 0, win_wait_fb_us = 0;
+  double pull_bytes = 0, pull_us = 0, pf_bytes = 0, layers_us = 0, win_wait_fb_us = 0, win_cpu_wait_us = 0;
   uint64_t win_cpu_items = 0, win_link_pulls = 0, win_fb_chunks = 0;
   int cpu_layers = 0, pull_layers = 0;
   // split_model: this window's row bucket (cells per layer = rows x n_used)
@@ -256,7 +267,10 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
     layers_us += o.layer_ns * 1e-3;
     win_wait_fb_us += (static_cast<double>(o.wait_ns) + static_cast<double>(o.fb_ns)) * 1e-3;
     win_cpu_items += o.cpu_items;
-    if (o.cpu_items > 0) ++cpu_layers;
+    if (o.cpu_items > 0) {
+      ++cpu_layers;
+      win_cpu_wait_us += static_cast<double>(o.wait_ns) * 1e-3;
+    }
     win_link_pulls += o.link_pulls;
     if (o.link_pulls > 0) ++pull_layers;
     win_fb_chunks += o.fallback_chunks;
@@ -304,6 +318,14 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
     if (cpu_layers > 0 && safe_cpu_busy_us > 0.0) {
       const double layer_cpu_us = (safe_cpu_busy_us / std::max(1, cfg_.cpu_workers)) / static_cast<double>(cpu_layers);
       cpu_ewma_us_ = cpu_ewma_us_ > 0.0 ? ((1.0 - a) * cpu_ewma_us_ + a * layer_cpu_us) : layer_cpu_us;
+    }
+    if (cpu_layers > 0) {
+      const double w_per_l = std::clamp(win_cpu_wait_us / static_cast<double>(cpu_layers), 0.0, 2000.0);
+      const double it_per_l = std::max(1.0, static_cast<double>(win_cpu_items) / static_cast<double>(cpu_layers));
+      cpu_wait_ewma_us_ = (1.0 - a) * cpu_wait_ewma_us_ + a * w_per_l;
+      cpu_items_ewma_ = (1.0 - a) * cpu_items_ewma_ + a * it_per_l;
+    } else {
+      cpu_wait_ewma_us_ *= (1.0 - a);
     }
     if (pull_layers > 0 && pull_bytes > 0.0) {
       const double obs_pull_us = pull_us > 0.5 ? pull_us : (pull_bytes / std::max(1.0, link_Bpus_));

@@ -7,6 +7,7 @@
 #include "kern/expert_lane_layout.h"  // lane::is_lane / is_nl3 (CpuLane::accepts)
 #include "offload/layer_drain_owner.h"
 #include "quant/dequant.h"
+#include "quant/fitq.h"
 
 #include <algorithm>
 #include <chrono>
@@ -564,7 +565,18 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     gw.rb = static_cast<size_t>(f.gu_row);
     gw.gate_mat = he.blob, gw.up_mat = he.blob + f.slab_gu, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
   }
-  cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  static const bool fitq_cpu_i8_on = [] {
+    const char* s = std::getenv("VX_FITQ_CPU_I8");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  const bool use_fitq_i8_gu =
+      fitq_cpu_i8_on && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_) &&
+      !gw.r4 && quant::fitq::is_fitq(static_cast<int>(base_gu)) && (H_ % 128) == 0;
+  if (use_fitq_i8_gu) {
+    cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x, ldx, T, hbuf, nn);
+  } else {
+    cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  }
 #if defined(VX_E2_Q8)
   static const bool hybrid_q8_dn = [] {
     const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
@@ -592,7 +604,14 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     }
   }
 #endif
-  cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum);
+  const bool use_fitq_i8_dn =
+      fitq_cpu_i8_on && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_) &&
+      quant::fitq::is_fitq(static_cast<int>(f.t_down)) && (nn % 128) == 0;
+  if (use_fitq_i8_dn) {
+    cpu::chunk_down_q8(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo);
+  } else {
+    cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum);
+  }
   return path;
 }
 

@@ -226,6 +226,7 @@ class Scheduler {
   double join_floor_base_us_ = 35.0, pred_win_base_ms_ = 0.0;
   double pred_win_ms_ = 0.0, ewma_win_ms_ = 0.0;
   double cpu_ewma_us_ = 0.0, pull_ewma_us_ = 0.0, stall_ewma_us_ = 0.0;
+  double cpu_wait_ewma_us_ = 0.0, cpu_items_ewma_ = 1.0;
   uint32_t drift_windows_ = 0, calm_windows_ = 0, replan_cooldown_ = 0;
   uint64_t replan_count_ = 0;
 };

@@ -372,6 +372,26 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
+// Native Ampere / Ada / Hopper / Blackwell FP16-accumulate Tensor Core
+// mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (sm_80+, 2x throughput vs f32-acc on sm_86/89/120).
+// d0 holds {(groupID, 2*t4), (groupID, 2*t4+1)}, d1 holds {(groupID+8, 2*t4), (groupID+8, 2*t4+1)}.
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
 // Native Ada / Blackwell FP8 (e4m3) Tensor Core mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (sm_89+)
 __device__ __forceinline__ void mma_m16n8k32_f32_e4m3(
     float& d0, float& d1, float& d2, float& d3,

@@ -796,7 +796,7 @@ struct SpecEngine::Impl {
   uint64_t slot_bytes = 0;
   sd::PlanStats* pstats = nullptr;
   sd::Scratch scr{};
-  static constexpr int kArgmaxParts = 64;
+  static constexpr int kArgmaxParts = 512;
 
   // ---- commit inputs -------------------------------------------------------------------------------------------------
   sd::CommitReq* h_creq = nullptr;

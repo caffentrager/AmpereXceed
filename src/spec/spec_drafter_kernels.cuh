@@ -871,8 +871,8 @@
             d_hdr, d_trow, w.gl, scr.n_slots, D, gdn_gx_bounce, gdn_gkv_bounce, scr_gx_f16, scr_gkv_f16);
         ck();
       }
-    } else if ([] { static const bool on = [] { const char* ev = std::getenv("VX_P14A_CONV16"); return ev && *ev && std::atoi(ev) != 0; }(); return on; }() &&
-               (fuse_chain_mask() & 1) != 0 && R == 16) {
+    } else if ([] { static const bool on = [] { const char* ev = std::getenv("VX_P14A_CONV16"); return !ev || !*ev || std::atoi(ev) != 0; }(); return on; }() &&
+               (fuse_chain_mask() & 1) != 0 && R >= 9 && R <= 16) {
       const int gx = D.conv_dim / 128;
       sd::tree_gdn_conv_hist_16_kernel<<<gx, 1024, 0, st>>>(d_hdr, d_thdr, d_treq, d_rows, E->d_slots, d_trow, d_anc, E->P, w.gl, qkvb, w.conv_w, D, conv_out, sc_conv);
       ck();
@@ -1106,19 +1106,45 @@
     if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
-    gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-    if (has_lang_guard_dev()) {
-      apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
-          d_hdr, d_rows, logits, D.vocab, 0, nullptr,
-          d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
-          d_lang_slot_on, max_req_slots);
+    int fused_am_parts = 0;
+    if (!has_lang_guard_dev() && R >= 2 && R <= 16 && sc.diag_s1 == 0 && E &&
+        E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      GemvArgs ha{};
+      ha.nseg = 1;
+      ha.ncols = E->head.ncols;
+      ha.seg[0] = {E->head.d, E->head.row_bytes, E->head.nrows, logits, D.vocab, EPI_NONE};
+      ha.total_rows = E->head.nrows;
+      ha.x = mixed;
+      ha.ldx = D.H;
+      ha.hdr = d_hdr;
+      ha.rows = R;
+      if (dense::tc2_16816::try_launch_head_argmax(static_cast<int>(E->head.type), ha, R, am_v, am_i,
+                                                   kArgmaxParts, &fused_am_parts, st)) {
+        (void)E->need("gemv", E->head.type, std::min(R, kGemvRows));
+        ck();
+      } else {
+        fused_am_parts = 0;
+      }
+    }
+    if (fused_am_parts > 0) {
+      l2s(2);
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, fused_am_parts, d_out);
+      ck();
+    } else {
+      gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (has_lang_guard_dev()) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
+      l2s(2);
+      argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+      ck();
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
       ck();
     }
-    l2s(2);
-    argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
-    ck();
-    argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
-    ck();
     if (l3_in_graph_on() && R > 1 && l3_dtests && l3_dout && !attached_steps) {
       const int l3_grid = std::min<int>(l3::kMaxTests, R);
       l3::relax_tests_graph_kernel<<<l3_grid, l3::kBlock, 0, st>>>(logits, d_out, d_pruned, l3_dtests, l3_dout);
@@ -1314,7 +1340,7 @@
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
 #if defined(CX_ARCH_PACK_AMPERE)
-    if (R >= 1 && R <= 8 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+    if (R >= 1 && R <= 16 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
         dense::try_launch_shared_gu_silu_q8_r1(
             d_hdr, static_cast<int>(w.gate_sh.type), static_cast<int>(w.up_sh.type),
             w.gate_sh.d, w.up_sh.d, w.gate_sh.row_bytes, w.up_sh.row_bytes,

@@ -66,6 +66,9 @@ bool try_launch_r16(int type, const GemvArgs& a, int R, const EpStore& ep, cudaS
 bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInject& ep, cudaStream_t st) { return try_launch_r16_tpl<EpInject>(type, a, R, ep, st); }
 bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInjectSs4& ep, cudaStream_t st) { return try_launch_r16_tpl<EpInjectSs4>(type, a, R, ep, st); }
 bool try_launch_r16(int type, const GemvArgs& a, int R, const EpCombine& ep, cudaStream_t st) { return try_launch_r16_tpl<EpCombine>(type, a, R, ep, st); }
+bool try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i, int max_parts, int* out_parts, cudaStream_t st) {
+  return try_launch_head_argmax_tpl(type, a, R, am_v, am_i, max_parts, out_parts, st);
+}
 
 }  // namespace tc2_16816
 

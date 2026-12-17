@@ -1556,6 +1556,66 @@
         dmap.push_back(i);
       }
       if (!dreqs.empty() && dreqs.size() == N) {
+        // Pre-DFlash2 ~5 us CPU Suffix Bypass (100% lossless via target verify):
+        // Default mode (1) queries ONLY the current request's own history (cross_req=false) so repeated benchmark reps
+        // never leak cross-request outputs while true intra-request spans (structured/code/JSON/RAG) bypass DFlash2.
+        // Mode 2 (VX_DFLASH2_PRE_SUFFIX=2) opts in to cross-request pre-suffix lookup for template-heavy serving.
+        static const int pre_sfx_mode = [] {
+          const char* ev = std::getenv("VX_DFLASH2_PRE_SUFFIX");
+          if (!ev || !*ev) return 1;
+          const int v = std::atoi(ev);
+          return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+        }();
+        bool bypassed_by_suffix = false;
+        if (pre_sfx_mode > 0 && N == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
+          const size_t i0 = dmap[0];
+          auto& sq0 = rq(rs[i0]);
+          const int cap_max = std::max(dreqs[0].max_draft, dreqs[0].burst_max_draft);
+          if (cap_max >= 4) {
+            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist);
+            const bool is_greedy = (cfgs[i0] == nullptr || cfgs[i0]->greedy());
+            const int min_m = is_greedy ? 5 : 6;
+            const int32_t root_tok = roots[i0];
+            const bool allow_cross = (pre_sfx_mode >= 2) && env_suffix_cross_req();
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i0], sq0.generation, sq0.hist, &root_tok, 1,
+                cap_max, D.vocab, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true);
+            if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
+              DraftTree t;
+              t.root_pos = sq0.pos;
+              DraftNode root;
+              root.token = root_tok;
+              root.parent = -1;
+              root.depth = 0;
+              root.id = 0;
+              root.path_q = 1.0;
+              root.kind = ProposalMode::Deterministic;
+              root.expanded = true;
+              t.nodes.push_back(std::move(root));
+              double pq = 1.0;
+              for (int c = 0; c < sm.len; ++c) {
+                const int32_t parent_idx = c;
+                const int32_t node_idx = c + 1;
+                pq *= 0.96;
+                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = sm.toks[static_cast<size_t>(c)];
+                nd.parent = parent_idx;
+                nd.depth = c + 1;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                nd.expanded = false;
+                t.nodes.push_back(std::move(nd));
+              }
+              out[i0] = std::move(t);
+              bypassed_by_suffix = true;
+            }
+          }
+        }
+        if (bypassed_by_suffix) return out;
         std::vector<std::vector<int32_t>> btoks;
         std::vector<std::vector<float>> bq;
         std::vector<std::vector<int32_t>> btopi;
@@ -3543,8 +3603,42 @@
       side_start_speculative(items[0].req, *items[0].tree);
     }
     if (!pipeline && dflash2_sess && dflash2_tap_buf) {
-      const bool is_multi = items.size() > 1;
-      dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      if (!dflash2_in_prefill && items.size() == 1 && n > 0 && n <= 16) {
+        const int base_req = items[0].req;
+        const int base_pos = rq(base_req).pos;
+        bool valid_single = true;
+        bool is_chain = true;
+        int32_t rtoks[16];
+        int rpos[16];
+        for (int j = 0; j < n; ++j) {
+          const auto& rw = rows[static_cast<size_t>(j)];
+          if (rw.req != base_req || rw.pos < base_pos) {
+            valid_single = false;
+            is_chain = false;
+            break;
+          }
+          if (rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+            is_chain = false;
+          }
+          rtoks[j] = rw.token;
+          rpos[j] = rw.pos;
+        }
+        if (valid_single) {
+          int32_t mnt = -1;
+          float mnp = 0.0f;
+          if (is_chain && d2_mtp_next_req == base_req && d2_mtp_next_pos == base_pos + n) {
+            mnt = d2_mtp_next_tok;
+            mnp = d2_mtp_next_p;
+          }
+          dflash2::on_window_begin(dflash2_sess, base_req, dflash2_tap_buf, base_pos, n, rtoks, rpos,
+                                   mnt, mnp, d2_mtp_next_rel, is_chain);
+        } else {
+          dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
+        }
+      } else {
+        const bool is_multi = !dflash2_in_prefill && items.size() > 1;
+        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      }
     }
     launch_main(R, n, &vo.ms);
     if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
@@ -4535,7 +4629,7 @@
       s3_async_after_live = true;
       s3_pre_started = true;
     }
-    const bool fuse_commit = vx_commit_fuse_on() && !gdn_state_fp16;
+    const bool fuse_commit = vx_commit_fuse_on();
     int off = 0;
     for (size_t it = 0; it < items.size(); ++it) {
       const auto& path = paths[it];
@@ -4563,7 +4657,8 @@
       const unsigned gx = static_cast<unsigned>(( std::max(D.conv_dim, D.HCH) + 255 ) / 256);
       const unsigned gy = static_cast<unsigned>(n_gdn + 1 + (mtp ? (Rm + 1) : 0));
       sd::commit_conv_ple_pend_kernel<<<dim3(gx, gy, nq), 256, 0, st>>>(
-          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride());
+          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride(),
+          gdn_state_fp16 ? scr_gx_f16 : nullptr);
       ck();
     } else {
       if (gdn_state_fp16) {
