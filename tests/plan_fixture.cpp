@@ -8,6 +8,7 @@
 #include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
+#include "offload/market_dyn.h"
 #include "offload/s3_registry.h"
 #include "offload/sched.h"
 #include "offload/loss_policy.h"
@@ -6129,6 +6130,62 @@ int main(int argc, char** argv) {
             "PASS 49.4: KV bytes/token strictly monotonic: F16 > K16V8 > Int8 > K8V4 > Q4");
 
       std::puts("PASS 49 v0.5.0 M2 Asymmetric KV (K16V8 / K8V4) & TurboQuant 1-bit QJL verified");
+    }
+
+    // PASS 50: v0.5.0 M5 S3 MovingMarket VRAM L1 S3-FIFO (scan resistance + Ghost promotion) & LRFU eviction policies
+    {
+      using namespace vx::offload;
+      // 1) S3-FIFO scan resistance: a newly landed cold probation expert (Small, freq=0) must be evicted BEFORE a
+      //    protected Main core expert even if the newcomer temporarily has a slightly higher raw value.
+      MovingMarket mm("m5-s3fifo", 1, 8, {0}, {4096});
+      mm.set_classes({SlotClass{4096, 0x100000ULL, 3}});
+      mm.set_evict_policy(EvictPolicy::S3Fifo);
+      (void)mm.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});  // e0, e1 in Main (tag=2, freq=2)
+      // Land cold e2 into free slot 2 via window 1 -> enters Small probation (tag=1, freq=0)
+      std::vector<TablePatch> p1;
+      auto v1 = mm.begin_window(1, 0, {1}, &p1);
+      check(v1.size() == 1 && v1[0].slot == 2, "PASS 50.1: free slot 2 selected first");
+      mm.end_window(1, {Landing{0, 2, 0, 2, true}}, {1});
+      check(mm.s3_tag_of(0, 2) == 1 && mm.s3_tag_of(0, 0) == 2, "PASS 50.1: newcomer enters Small(1), seeded stays Main(2)");
+      // Give cold newcomer e2 higher raw value (150.0) than core e0 (100.0), then request 1 victim -> Small(freq=0) e2 must be evicted!
+      mm.set_value(0, 2, 150.0);
+      mm.set_value(0, 0, 100.0);
+      mm.set_value(0, 1, 100.0);
+      std::vector<TablePatch> p2;
+      auto v2 = mm.begin_window(2, 1, {1}, &p2);
+      check(v2.size() == 1 && v2[0].slot == 2, "PASS 50.2: S3-FIFO evicts Small probation burst (slot 2) before protected Main core");
+      // Overwrite slot 2 with e3 -> evicted Small e2 enters Ghost(3)
+      mm.end_window(2, {Landing{0, 3, 0, 2, true}}, {1});
+      check(mm.s3_tag_of(0, 2) == 3, "PASS 50.2: evicted Small expert transitions to Ghost(3)");
+      // Re-landing Ghost e2 must bypass Small and promote directly to Main(2) with ghost_hits++!
+      std::vector<TablePatch> p3;
+      auto v3 = mm.begin_window(3, 2, {1}, &p3);
+      check(v3.size() == 1 && v3[0].slot == 2, "PASS 50.3: cold e3 in Small selected as victim");
+      mm.end_window(3, {Landing{0, 2, 0, 2, true}}, {1});
+      check(mm.s3_tag_of(0, 2) == 2 && mm.stats().s3_ghost_hits == 1,
+            "PASS 50.3: Ghost hit promotes e2 directly into protected Main(2)");
+      // Repeated note_access on a Small newcomer promotes it to Main
+      std::vector<TablePatch> p4;
+      auto v4 = mm.begin_window(4, 3, {1}, &p4);
+      mm.end_window(4, {Landing{0, 4, 0, v4[0].slot, true}}, {1});
+      check(mm.s3_tag_of(0, 4) == 1, "PASS 50.4: fresh e4 enters Small(1)");
+      mm.note_access(0, 4, 5);
+      mm.note_access(0, 4, 6);
+      check(mm.s3_tag_of(0, 4) == 2 && mm.stats().s3_promotions >= 1,
+            "PASS 50.4: repeated accesses promote Small newcomer to Main(2)");
+
+      // 2) LRFU policy: stale expert with old access decays below recently-used expert of equal raw value
+      MovingMarket ml("m5-lrfu", 1, 4, {0}, {4096});
+      ml.set_classes({SlotClass{4096, 0x200000ULL, 2}});
+      ml.set_evict_policy(EvictPolicy::Lrfu, 0.10);  // half-life = 10 epochs
+      (void)ml.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
+      ml.note_access(0, 0, 1);    // old access at epoch 1
+      ml.note_access(0, 1, 40);   // fresh access at epoch 40
+      std::vector<TablePatch> pl;
+      auto vl = ml.begin_window(41, 40, {1}, &pl);
+      check(vl.size() == 1 && vl[0].slot == 0, "PASS 50.5: LRFU evicts stale slot 0 while protecting recently-used slot 1");
+
+      std::puts("PASS 50 v0.5.0 M5 S3 MovingMarket VRAM L1 S3-FIFO (scan/Ghost) & LRFU policies verified");
     }
 
 #if defined(VX_HAVE_CUDA)

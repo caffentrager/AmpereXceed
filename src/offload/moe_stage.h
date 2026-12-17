@@ -590,6 +590,9 @@ class MoeStage {
   // copies in slot order and rewrites the device table). Both between windows, outside any hold; no-ops when off.
   bool ws_lend_enabled() const;
   void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints);
+  // v0.5.0 M5: Feed S4 prefill's per-layer expert routing histogram into S3 UseModel & MovingMarket
+  // (VX_S3_PF_REUSE=1 default in non-repro mode) so decode starts domain-warm on token 0.
+  void warm_from_prefill(const std::vector<uint64_t>& route_counts);
   void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
   uint64_t ws_slot_lent_bytes() const;
   void ws_reclaim();

@@ -850,7 +850,10 @@
         }
         const double back = (cfg.tier && !cfg.tier->in_ram(i)) ? ssd_lu : 0.0;
         if (has_prior) pu = std::max(pu, pf * p_prior[i]);
-        if (u) last_use[i] = ep1;
+        if (u) {
+          last_use[i] = ep1;
+          mk->note_access(l, e, epoch);
+        }
         if (rec_w && last_use[i] && ep1 - last_use[i] < rec_w) pu = std::max(pu, rec_p);
         mk->set_value(l, e, pu * (lu + back));
       }
@@ -1795,6 +1798,10 @@ bool MoeStage::ws_lend_enabled() const { return impl_->cfg.ws_lend; }
 void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
+}
+void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+  impl_->wait_async_after();
+  impl_->warm_from_prefill(route_counts);
 }
 void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
   impl_->wait_async_after();

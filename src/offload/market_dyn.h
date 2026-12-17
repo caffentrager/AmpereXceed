@@ -74,8 +74,18 @@ struct RefillTicket {
 
 struct MarketStats {
   uint64_t landings = 0, promotions = 0, victims_used = 0, victims_returned = 0, refused = 0;
+  uint64_t s3_ghost_hits = 0, s3_promotions = 0;
   double rent_per_byte = 0;
 };
+
+enum class EvictPolicy : uint8_t { Value = 0, S3Fifo = 1, Lrfu = 2 };
+inline const char* evict_policy_name(EvictPolicy p) {
+  switch (p) {
+    case EvictPolicy::S3Fifo: return "s3fifo";
+    case EvictPolicy::Lrfu: return "lrfu";
+    default: return "val";
+  }
+}
 
 class MovingMarket final : public mem::Market {
  public:
@@ -143,6 +153,13 @@ class MovingMarket final : public mem::Market {
   std::vector<TablePatch> take_pending_patches();
   uint32_t last_epoch() const { return last_epoch_; }
 
+  // v0.5.0 M5: Scan-resistant S3-FIFO and recency-frequency LRFU eviction policies for VRAM L1 dynamic cache.
+  void set_evict_policy(EvictPolicy p, double lrfu_lambda = 0.02);
+  EvictPolicy evict_policy() const { return evict_policy_; }
+  void note_access(int layer, int expert, uint32_t epoch) noexcept;
+  uint8_t s3_tag_of(int layer, int expert) const { return s3_tag_[idx(layer, expert)]; }
+  float lrfu_crf_of(int layer, int expert) const { return lrfu_crf_[idx(layer, expert)]; }
+
   bool resident(int layer, int expert) const { return slot_of_[idx(layer, expert)] >= 0 && st_[idx(layer, expert)] == mem::State::Ready; }
   bool pinned(int layer, int expert) const { return pin_[idx(layer, expert)] != 0; }
   uint64_t ptr(int layer, int expert) const {    // device address if placed, else 0
@@ -204,6 +221,14 @@ class MovingMarket final : public mem::Market {
   std::vector<uint32_t> gen_, leases_;
   std::vector<uint8_t> pin_;
   std::vector<double> val_;
+  EvictPolicy evict_policy_ = EvictPolicy::Value;
+  double lrfu_lambda_ = 0.02;
+  // v0.5.0 M5: per-expert S3-FIFO (0=Out, 1=Small probation, 2=Main core, 3=Ghost) & LRFU CRF metadata
+  std::vector<uint8_t> s3_tag_;
+  std::vector<uint8_t> s3_freq_;
+  std::vector<float> lrfu_crf_;
+  std::vector<uint32_t> lrfu_last_ep_;
+  double effective_evict_pb(size_t o, double inv_b, uint32_t epoch) const noexcept;
   struct EpochLease { int item; uint32_t gen, epoch; mem::ItemKind kind; };
   std::vector<std::vector<EpochLease>> epoch_leases_;  // epoch %64 is a bucket, never the full identity
   bool window_open_ = false;

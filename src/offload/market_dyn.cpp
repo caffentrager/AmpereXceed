@@ -24,7 +24,66 @@ MovingMarket::MovingMarket(std::string name, int n_layers, int n_expert, std::ve
   leases_.assign(n, 0);
   pin_.assign(n, 0);
   val_.assign(n, 0.0);
+  s3_tag_.assign(n, 0);
+  s3_freq_.assign(n, 0);
+  lrfu_crf_.assign(n, 0.0f);
+  lrfu_last_ep_.assign(n, 0);
   epoch_leases_.resize(64);
+}
+
+void MovingMarket::set_evict_policy(EvictPolicy p, double lrfu_lambda) {
+  evict_policy_ = p;
+  if (std::isfinite(lrfu_lambda) && lrfu_lambda > 0.0 && lrfu_lambda <= 1.0) lrfu_lambda_ = lrfu_lambda;
+}
+
+void MovingMarket::note_access(int layer, int expert, uint32_t epoch) noexcept {
+  if (layer < 0 || layer >= NL_ || expert < 0 || expert >= E_) return;
+  const size_t i = idx(layer, expert);
+  // S3-FIFO O(1) hit counter + probation -> Main promotion on repeated access
+  const uint8_t tag = s3_tag_[i];
+  if (tag == 1) {
+    if (s3_freq_[i] < 3) ++s3_freq_[i];
+    if (s3_freq_[i] >= 2) {
+      s3_tag_[i] = 2;  // promote from Small probation to protected Main core
+      s3_freq_[i] = 1;
+      ++st_count_.s3_promotions;
+    }
+  } else if (tag == 2) {
+    if (s3_freq_[i] < 3) ++s3_freq_[i];
+  }
+  // LRFU Combined Recency and Frequency update: CRF(t) = CRF(t_prev) * 2^(-lambda * dt) + 1
+  const uint32_t prev = lrfu_last_ep_[i];
+  const uint32_t dt = (epoch > prev) ? (epoch - prev) : 0u;
+  const float decay = (dt == 0u) ? 1.0f : std::exp2f(-static_cast<float>(lrfu_lambda_ * static_cast<double>(dt)));
+  lrfu_crf_[i] = lrfu_crf_[i] * decay + 1.0f;
+  lrfu_last_ep_[i] = epoch;
+}
+
+double MovingMarket::effective_evict_pb(size_t o, double inv_b, uint32_t epoch) const noexcept {
+  const double raw_pb = val_[o] * inv_b;
+  const double pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+  if (evict_policy_ == EvictPolicy::S3Fifo) {
+    const uint8_t tag = s3_tag_[o];
+    const uint8_t freq = s3_freq_[o];
+    if (tag == 1) {
+      // Small probation queue: one-hit-wonders (freq == 0) are evicted first before touching Main core
+      return pb * (freq == 0 ? 0.25 : 0.75);
+    }
+    if (tag == 2) {
+      // Main core: boost protection proportionally to saturating 2-bit hit counter
+      return pb * (1.0 + 0.25 * static_cast<double>(freq));
+    }
+    return pb;
+  }
+  if (evict_policy_ == EvictPolicy::Lrfu) {
+    const uint32_t prev = lrfu_last_ep_[o];
+    const uint32_t dt = (epoch > prev) ? (epoch - prev) : 0u;
+    const double decay = (dt == 0u) ? 1.0 : std::exp2(-lrfu_lambda_ * static_cast<double>(dt));
+    const double crf = static_cast<double>(lrfu_crf_[o]) * decay;
+    const double lrfu_w = 0.25 + 0.75 * (crf / (1.0 + crf));
+    return pb * lrfu_w;
+  }
+  return pb;
 }
 
 void MovingMarket::set_classes(std::vector<SlotClass> c) {
@@ -86,6 +145,9 @@ std::vector<Landing> MovingMarket::seed(const std::vector<Seed>& items) {
     gen_[it] = sr.gen;
     pin_[it] = s.pinned ? 1 : 0;
     val_[it] = (std::isfinite(s.value) && s.value >= 0.0) ? s.value : 0.0;
+    s3_tag_[it] = 2;   // Seeded core experts enter protected Main queue
+    s3_freq_[it] = 2;
+    lrfu_crf_[it] = 2.0f;
     used_ += blob_[static_cast<size_t>(s.layer)];
     out.push_back({s.layer, s.expert, c, slot, true});
   }
@@ -381,8 +443,8 @@ std::vector<Victim> MovingMarket::begin_window(uint32_t epoch, uint32_t complete
         const size_t o = static_cast<size_t>(r.owner);
         if (pin_[o] || leases_[o] || st_[o] != State::Ready) continue;
         if (eligible && !(*eligible)[o]) continue;
-        const double raw_pb = val_[o] * inv_b;
-        pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+        const double pb_eff = effective_evict_pb(o, inv_b, epoch);
+        pb = std::isfinite(pb_eff) ? pb_eff : 0.0;
         if (cand.size() == cap_k && pb > cand.front().pb) continue;
       }
       const Cand item{pb, static_cast<int>(s)};
@@ -448,6 +510,9 @@ void MovingMarket::end_window(uint32_t epoch, const std::vector<Landing>& landed
         used_ -= blob_[o / static_cast<size_t>(E_)];
         r.owner = -1;
         r.free_after = epoch;  // readers of the old entry ended with the windows before this one (removed at its start)
+        // S3-FIFO: Small-queue victims record Ghost tag (3) so rapid re-references promote directly to Main
+        s3_tag_[o] = (s3_tag_[o] == 1) ? 3u : 0u;
+        s3_freq_[o] = 0;
         ++st_count_.victims_used;
         if (evict_fn_) evict_fn_({mem::ItemKind::Expert, static_cast<int32_t>(o / static_cast<size_t>(E_)), static_cast<int32_t>(o % static_cast<size_t>(E_))}, mem::Tier::Ram);
       } else {
@@ -468,6 +533,15 @@ void MovingMarket::end_window(uint32_t epoch, const std::vector<Landing>& landed
     gen_[it] = r.gen;
     st_[it] = d.deferred ? State::Moving : State::Ready;
     pin_[it] = 0;
+    // S3-FIFO admission: Ghost hits bypass Small probation directly into Main; cold misses enter Small (probation).
+    if (s3_tag_[it] == 3u) {
+      s3_tag_[it] = 2u;
+      s3_freq_[it] = 1u;
+      ++st_count_.s3_ghost_hits;
+    } else {
+      s3_tag_[it] = 1u;
+      s3_freq_[it] = 0u;
+    }
     used_ += blob_[static_cast<size_t>(d.layer)];
     if (d.deferred) {
       r.refill = true;

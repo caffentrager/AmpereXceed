@@ -3944,6 +3944,7 @@ struct Prefiller::Impl {
     }
     if (placement_owner) placement_owner->hold(false);  // same engine owner as acquisition
     placement_held = false;
+    if (placement_owner && !route_host.empty()) placement_owner->warm_from_prefill(route_host);
     ws_lend_now();  // idle until the next run_begin
     static const bool prewake_cpu = [] {
       const char* s = std::getenv("VX_PF_PREWAKE_CPU");
