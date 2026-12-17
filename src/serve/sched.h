@@ -25,6 +25,7 @@
 
 #include "prefill/prefill.h"
 #include "serve/backend.h"
+#include "serve/prefix_disk_cache.h"
 
 namespace vx::serve {
 
@@ -113,7 +114,10 @@ struct SchedConfig {
   spec::TreePolicy policy = no_draft();  // default draft shape (max_nodes = 0: no speculation)
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
-  int max_radix_nodes = 128;             // max retained checkpoints in the Radix tree (LRU leaf eviction)
+  int max_radix_nodes = 128;             // max retained L1 VRAM checkpoints in the Radix tree (LRU leaf demotion/eviction)
+  int hicache_ram_mb = -1;               // v0.5.0 M3 HiCache L2 Host RAM cap in MB (-1 = auto, 0 = off)
+  std::string prefix_cache_dir;          // v0.5.0 M3 HiCache L3 NVMe persistent prefix cache dir (empty = off)
+  double prefix_cache_max_gb = 16.0;     // v0.5.0 M3 HiCache L3 NVMe max disk size in GB (LRU file eviction)
   static spec::TreePolicy no_draft() {
     spec::TreePolicy p;
     p.max_nodes = 0;
@@ -133,7 +137,9 @@ struct SchedStats {
   double stagger_rate[4][2] = {};
   int stagger_mode[4] = {-1, -1, -1, -1};
   uint64_t radix_hits = 0;
+  uint64_t radix_l2_hits = 0, radix_l3_hits = 0, radix_demotions = 0, radix_disk_writes = 0;
   int radix_nodes = 0;
+  int radix_l2_nodes = 0, radix_l3_nodes = 0;
 };
 
 class Scheduler {
@@ -188,6 +194,8 @@ class Scheduler {
   int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
+  void radix_warm_from_disk();
+  void prune_empty_radix_path(RadixNode* n);
   int radix_checkpoint_count() const;
   // Async lanes
   struct LaneRun;
@@ -219,7 +227,11 @@ class Scheduler {
   std::vector<Cached> cache_;
   mutable std::recursive_mutex radix_mu_;
   std::unique_ptr<RadixNode> radix_root_;
-  int radix_checkpoint_count_ = 0;
+  int radix_l1_count_ = 0;
+  int radix_l2_count_ = 0;
+  int radix_l3_count_ = 0;
+  uint64_t hicache_ram_bytes_ = 0;
+  PrefixDiskCache disk_cache_;
   PrefixId pinned_prefix_id_ = -1;
   bool radix_on_ = false;
   bool ws_lent_idle_ = true;

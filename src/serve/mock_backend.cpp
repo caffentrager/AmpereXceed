@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
@@ -44,6 +45,7 @@ class MockBackend final : public Backend {
     std::vector<int32_t> ctx;
     std::vector<int> pages;
     int generated = 0;
+    bool on_host = false;
   };
 
  public:
@@ -241,10 +243,25 @@ class MockBackend final : public Backend {
     if (f == prefixes_.end()) return false;
     Slot& s = at(slot);
     release_slot_pages(s);
+    if (f->second.on_host) {
+      const int need = pages_for(f->second.ctx.size());
+      std::vector<int> fresh;
+      fresh.reserve(static_cast<size_t>(need));
+      for (int p = 0; p < need; ++p) {
+        const int phys = alloc_page();
+        if (phys < 0) {
+          for (int fp : fresh) unref_page(fp);
+          return false;
+        }
+        fresh.push_back(phys);
+      }
+      s.pages = std::move(fresh);
+    } else {
+      s.pages = f->second.pages;
+      for (int phys : s.pages) ++page_ref_[static_cast<size_t>(phys)];
+    }
     s.ctx = f->second.ctx;
     s.generated = f->second.generated;
-    s.pages = f->second.pages;
-    for (int phys : s.pages) ++page_ref_[static_cast<size_t>(phys)];
     s.has_pending_root = true;
     {
       std::lock_guard lk(stat_mu_);
@@ -255,7 +272,9 @@ class MockBackend final : public Backend {
   void drop_prefix(PrefixId id) override {
     auto f = prefixes_.find(id);
     if (f == prefixes_.end()) return;
-    for (int phys : f->second.pages) unref_page(phys);
+    if (!f->second.on_host) {
+      for (int phys : f->second.pages) unref_page(phys);
+    }
     prefixes_.erase(f);
   }
   int prefix_position(PrefixId id) const override {
@@ -263,8 +282,61 @@ class MockBackend final : public Backend {
     return f == prefixes_.end() ? -1 : static_cast<int>(f->second.ctx.size());
   }
   uint64_t prefix_host_bytes(PrefixId id) const override {
-    if (id < 0) return static_cast<uint64_t>(prefixes_.size()) * 64ull;
-    return prefixes_.count(id) ? 64ull : 0ull;
+    auto bytes_of = [](const Prefix& pf) -> uint64_t {
+      return pf.on_host ? (64ull + static_cast<uint64_t>(pf.ctx.size()) * 16ull) : 64ull;
+    };
+    if (id < 0) {
+      uint64_t sum = 0;
+      for (const auto& [k, pf] : prefixes_) sum += bytes_of(pf);
+      return sum;
+    }
+    auto f = prefixes_.find(id);
+    return f == prefixes_.end() ? 0ull : bytes_of(f->second);
+  }
+  bool demote_prefix_to_ram(PrefixId id) override {
+    auto f = prefixes_.find(id);
+    if (f == prefixes_.end() || f->second.on_host) return false;
+    for (int phys : f->second.pages) unref_page(phys);
+    f->second.pages.clear();
+    f->second.on_host = true;
+    return true;
+  }
+  bool prefix_in_ram(PrefixId id) const override {
+    auto f = prefixes_.find(id);
+    return f != prefixes_.end() && f->second.on_host;
+  }
+  uint64_t prefix_compat_hash() const override {
+    uint64_t h = 0x4d4f434b50465831ULL ^ mix64(static_cast<uint64_t>(c_.n_vocab)) ^
+                 mix64(c_.salt + 0x9e3779b97f4a7c15ULL) ^ mix64(static_cast<uint64_t>(info_.page_tokens));
+    return h ? h : 1ULL;
+  }
+  std::vector<uint8_t> export_prefix_blob(PrefixId id) override {
+    auto f = prefixes_.find(id);
+    if (f == prefixes_.end()) return {};
+    const auto& pf = f->second;
+    std::vector<uint8_t> out(8 + pf.ctx.size() * sizeof(int32_t));
+    const uint32_t n = static_cast<uint32_t>(pf.ctx.size());
+    const int32_t gen = pf.generated;
+    std::memcpy(out.data(), &n, 4);
+    std::memcpy(out.data() + 4, &gen, 4);
+    if (!pf.ctx.empty()) std::memcpy(out.data() + 8, pf.ctx.data(), pf.ctx.size() * sizeof(int32_t));
+    return out;
+  }
+  PrefixId import_prefix_blob(const uint8_t* data, size_t n) override {
+    if (!data || n < 8) return -1;
+    uint32_t len = 0;
+    int32_t gen = 0;
+    std::memcpy(&len, data, 4);
+    std::memcpy(&gen, data + 4, 4);
+    if (8u + static_cast<size_t>(len) * sizeof(int32_t) != n) return -1;
+    Prefix pf;
+    pf.on_host = true;
+    pf.generated = gen;
+    pf.ctx.resize(len);
+    if (len > 0) std::memcpy(pf.ctx.data(), data + 8, static_cast<size_t>(len) * sizeof(int32_t));
+    const PrefixId id = next_prefix_++;
+    prefixes_[id] = std::move(pf);
+    return id;
   }
 
   bool sleep() override {

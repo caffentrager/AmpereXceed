@@ -17,8 +17,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1256,6 +1259,178 @@ void test_v042_jump_forward_and_anthropic_api() {
   svr.stop();
 }
 
+void test_v050_m3_hicache_radix_l2_l3() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_v050_m3_hicache";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+
+  struct SyncSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage usage{};
+    std::vector<int32_t> tokens;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      tokens.insert(tokens.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      usage = u;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  auto run_one = [](vx::serve::Scheduler& sched, const std::vector<int32_t>& prompt, int max_tok = 4) {
+    auto sink = std::make_shared<SyncSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = max_tok;
+    gr.sampler.temperature = 0.f;
+    gr.seed = 42;
+    gr.reuse = true;
+    gr.sink = sink;
+    sched.submit(std::move(gr));
+    sink->wait();
+    return sink;
+  };
+
+  // Build two distinct 128-token prompts (2 KV pages each at page_tokens=64).
+  std::vector<int32_t> pA(128), pB(128), pC(128);
+  for (int i = 0; i < 128; ++i) {
+    pA[static_cast<size_t>(i)] = 10 + (i % 50);
+    pB[static_cast<size_t>(i)] = 100 + (i % 50);
+    pC[static_cast<size_t>(i)] = 200 + (i % 50);
+  }
+
+  // Phase 1: Tight VRAM KV pool (5 pages total, page_tokens=64) with L2 RAM + L3 NVMe enabled.
+  // Running pA (2 pages), pB (2 pages), pC (2 pages) MUST trigger L1->L2 demotion to free VRAM pages,
+  // then re-running pA MUST hit L2 Host RAM with 100% prefix reuse (0 prefill tokens) and exact same output!
+  std::vector<int32_t> expected_out_A;
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 5;  // Only 5 VRAM pages total -> forces L1->L2 demotion!
+    mc.salt = 0x12345678ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;  // Disable slot parking so every hit goes through Radix HiCache!
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.max_radix_nodes = 16;
+    sc.hicache_ram_mb = 32;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA1 = run_one(sched, pA, 4);
+    check(rA1->done && rA1->fin == vx::serve::Finish::Length, "M3 phase1 pA1 finishes cleanly");
+    check(rA1->usage.reused == 0, "M3 phase1 pA1 starts cold");
+    expected_out_A = rA1->tokens;
+
+    auto rB1 = run_one(sched, pB, 4);
+    check(rB1->done && rB1->fin == vx::serve::Finish::Length, "M3 phase1 pB1 finishes cleanly");
+
+    auto rC1 = run_one(sched, pC, 4);
+    check(rC1->done && rC1->fin == vx::serve::Finish::Length, "M3 phase1 pC1 finishes cleanly under tight VRAM");
+
+    const auto st_after_c = sched.stats();
+    check(st_after_c.radix_demotions > 0, "M3 tight VRAM triggered L1->L2 Radix demotion");
+    check(st_after_c.radix_disk_writes >= 3, "M3 write-through persisted checkpoints to L3 NVMe dir");
+
+    // Re-run pA: must hit L2 Host RAM with 100% reused prefix and bit-exact output!
+    auto rA2 = run_one(sched, pA, 4);
+    check(rA2->done && rA2->fin == vx::serve::Finish::Length, "M3 phase1 pA2 finishes cleanly");
+    check(rA2->usage.reused == 128, "M3 phase1 pA2 reused 100% of prompt from L2 RAM");
+    check(rA2->tokens == expected_out_A, "M3 phase1 pA2 output matches cold run bit-exact");
+    check(sched.stats().radix_l2_hits >= 1, "M3 recorded radix_l2_hits >= 1");
+
+    sched.stop();
+  }
+
+  // Phase 2: Cold Server Restart Recovery! Fresh Backend + Scheduler pointing to the SAME cache_dir.
+  // pA MUST hit L3 NVMe disk cache on the very first request with 0 prefill tokens and exact same output!
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 8;
+    mc.salt = 0x12345678ULL;  // Same compat_hash!
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.hicache_ram_mb = 32;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA_cold = run_one(sched, pA, 4);
+    check(rA_cold->done && rA_cold->fin == vx::serve::Finish::Length, "M3 phase2 cold-restart pA finishes cleanly");
+    check(rA_cold->usage.reused == 128, "M3 phase2 cold-restart pA reused 100% of prompt from L3 NVMe");
+    check(rA_cold->tokens == expected_out_A, "M3 phase2 cold-restart pA output bit-exact with Phase 1");
+    check(sched.stats().radix_l3_hits >= 1, "M3 phase2 recorded radix_l3_hits >= 1");
+    check(sched.stats().prefill_tokens == 0, "M3 phase2 ran ZERO prompt prefill tokens on exact L3 hit");
+
+    sched.stop();
+  }
+
+  // Phase 3: Compatibility Guard! Different model salt -> stale disk files must be safely ignored.
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 8;
+    mc.salt = 0x99999999ULL;  // Different compat_hash!
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA_diff = run_one(sched, pA, 4);
+    check(rA_diff->done && rA_diff->fin == vx::serve::Finish::Length, "M3 phase3 mismatched compat_hash runs cleanly");
+    check(rA_diff->usage.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "M3 phase3 mismatched compat_hash safely ignored stale L3 files");
+
+    sched.stop();
+  }
+
+  fs::remove_all(cache_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1267,6 +1442,7 @@ int main() {
   test_grammar_fast_helpers_exact_parity();
   test_mode_presets_and_selection_opts();
   test_v042_jump_forward_and_anthropic_api();
+  test_v050_m3_hicache_radix_l2_l3();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

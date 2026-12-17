@@ -222,7 +222,8 @@ const std::set<std::string> kValueOpts = {
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
-    "min-reuse", "snapshots", "park", "idle-sleep", "draft", "draft-conf", "depth-rule", "debug-stagger",
+    "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
+    "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
@@ -1082,6 +1083,17 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
   c.max_snapshots = a.geti("snapshots", 32);
   c.park_slots = a.geti("park", 2);
   c.idle_sleep_s = a.getd("idle-sleep", 0);
+  if (a.has("prefix-cache-dir")) c.prefix_cache_dir = a.get("prefix-cache-dir");
+  if (a.has("prefix-cache-ram")) {
+    c.hicache_ram_mb = a.geti("prefix-cache-ram", -1);
+    if (c.hicache_ram_mb < 0 || c.hicache_ram_mb > 1048576)
+      fail("--prefix-cache-ram {}: expected in [0, 1048576] MB", c.hicache_ram_mb);
+  }
+  if (a.has("prefix-cache-max-gb")) {
+    c.prefix_cache_max_gb = a.getd("prefix-cache-max-gb", 16.0);
+    if (!std::isfinite(c.prefix_cache_max_gb) || c.prefix_cache_max_gb < 0.0 || c.prefix_cache_max_gb > 1e6)
+      fail("--prefix-cache-max-gb {}: expected in [0, 1000000] GB", c.prefix_cache_max_gb);
+  }
   if (c.min_reuse_tokens < 0) fail("--min-reuse {}: expected >= 0", c.min_reuse_tokens);
   if (c.max_snapshots < 0) fail("--snapshots {}: expected >= 0", c.max_snapshots);
   if (c.park_slots < 0) fail("--park {}: expected >= 0", c.park_slots);
@@ -3264,8 +3276,9 @@ void usage() {
       "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
+      "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"
-      "           [--no-relax] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
+      "           [--no-relax] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--image <img.png>] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--image <img.png>] [--system TEXT] [--no-think] [--show-reasoning]\n"

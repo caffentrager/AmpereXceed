@@ -282,7 +282,10 @@ class SpecEngine {
   // for RadixPrefixCache across both single-card and Multi-Stage PP.
   struct StagePrefixState {
     bool gdn_fp16 = false;
-    std::vector<int32_t> kv_pages;
+    std::vector<int32_t> kv_pages;      // L1 VRAM ref-counted physical page IDs (empty when on_host)
+    int32_t kv_num_pages = 0;           // number of KV pages stored in kv_host_bytes (L2/L3)
+    uint32_t kv_page_bytes = 0;         // bytes per page in kv_host_bytes (validated on restore)
+    std::vector<uint8_t> kv_host_bytes; // L2 Host RAM / L3 serialized KV pages (empty when in L1 VRAM)
     std::vector<uint8_t> gdn_state;
     std::vector<float> gdn_conv;
     std::vector<float> ple_hist;
@@ -291,6 +294,7 @@ class SpecEngine {
   struct PrefixCheckpoint {
     int position = 0;
     int32_t mrope_delta = 0;
+    bool on_host = false;               // false = L1 VRAM CoW pages retained; true = L2 Host RAM
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;
@@ -299,7 +303,7 @@ class SpecEngine {
     size_t host_bytes() const {
       size_t b = history.size() * sizeof(int32_t) + mtp_bytes.size();
       for (const auto& s : stages) {
-        b += s.kv_pages.size() * sizeof(int32_t) + s.gdn_state.size() +
+        b += s.kv_pages.size() * sizeof(int32_t) + s.kv_host_bytes.size() + s.gdn_state.size() +
              (s.gdn_conv.size() + s.ple_hist.size() + s.raw_keys.size()) * sizeof(float);
       }
       return b;
@@ -312,6 +316,10 @@ class SpecEngine {
   PrefixCheckpoint save_prefix_checkpoint(int req);
   void restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp);
   void release_prefix_checkpoint(const PrefixCheckpoint& cp);
+  bool demote_prefix_checkpoint(PrefixCheckpoint& cp);
+  std::vector<uint8_t> serialize_prefix_checkpoint(const PrefixCheckpoint& cp);
+  PrefixCheckpoint deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const;
+  uint64_t prefix_compat_hash() const;
   void set_kv_evict_callback(std::function<int(int)> cb);
   uint64_t release_prefill_workspace();
   void acquire_prefill_workspace();

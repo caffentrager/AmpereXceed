@@ -2395,6 +2395,109 @@ struct Engine::Impl {
     }
   }
 
+  // Exact contiguous host byte size of 1 physical KV page across all `n_qsa` layers (M3 HiCache L2/L3).
+  size_t kv_page_host_bytes() const {
+    if (n_qsa <= 0) return 0;
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    return static_cast<size_t>(n_qsa) * (kb + vb + ksb + vsb + qjlb + pb);
+  }
+
+  // Download `phys_pages` KV pages from VRAM to `host_dst` (must hold `phys_pages.size() * kv_page_host_bytes()`).
+  void kv_download_pages(const std::vector<int32_t>& phys_pages, uint8_t* host_dst) {
+    if (n_qsa <= 0 || phys_pages.empty() || !host_dst) return;
+    VX_CK(cudaSetDevice(cfg.device));
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t nq = static_cast<size_t>(n_qsa);
+    const size_t np_tot = static_cast<size_t>(P.n_pages_total);
+    uint8_t* dst = host_dst;
+    for (int32_t phys : phys_pages) {
+      if (phys < 0 || phys >= P.n_pages_total) fail("gpu: kv_download_pages invalid physical page {}", phys);
+      const size_t pi = static_cast<size_t>(phys);
+      VX_CK(cudaMemcpy2DAsync(dst, kb, static_cast<const uint8_t*>(P.k) + pi * kb, np_tot * kb, kb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * kb;
+      VX_CK(cudaMemcpy2DAsync(dst, vb, static_cast<const uint8_t*>(P.v) + pi * vb, np_tot * vb, vb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * vb;
+      if (ksb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, ksb, reinterpret_cast<const uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, ksb, nq, cudaMemcpyDeviceToHost, st));
+        dst += nq * ksb;
+      }
+      if (vsb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, vsb, reinterpret_cast<const uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, vsb, nq, cudaMemcpyDeviceToHost, st));
+        dst += nq * vsb;
+      }
+      if (qjlb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, qjlb, reinterpret_cast<const uint8_t*>(P.k_qjl) + pi * qjlb, np_tot * qjlb, qjlb, nq, cudaMemcpyDeviceToHost, st));
+        dst += nq * qjlb;
+      }
+      VX_CK(cudaMemcpy2DAsync(dst, pb, reinterpret_cast<const uint8_t*>(P.pooled) + pi * pb, np_tot * pb, pb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * pb;
+    }
+    VX_CK(cudaStreamSynchronize(st));
+  }
+
+  // Allocate fresh VRAM KV pages for `req` and upload `num_pages` serialized pages from Host RAM (M3 HiCache restore).
+  void kv_upload_pages_into_slot(int req, const uint8_t* host_src, int num_pages, int pos) {
+    if (req < 0 || req >= static_cast<int>(reqs.size()) || !reqs[static_cast<size_t>(req)].used) return;
+    if (n_qsa <= 0 || num_pages <= 0 || !host_src) return;
+    VX_CK(cudaSetDevice(cfg.device));
+    std::vector<int32_t> dst_pages;
+    if (kv_pool.enabled) {
+      kv_release_slot(req, 0);
+      const int end_p = std::max(pos + 1, num_pages * D.page);
+      ensure_kv_pages(req, end_p, 0);
+      dst_pages = kv_pool.get_slot_pages(req, num_pages);
+      if (static_cast<int>(dst_pages.size()) != num_pages)
+        fail("gpu: kv_upload_pages_into_slot got {} pages (wanted {})", dst_pages.size(), num_pages);
+    } else {
+      dst_pages.resize(static_cast<size_t>(num_pages));
+      for (int p = 0; p < num_pages; ++p) dst_pages[static_cast<size_t>(p)] = req * D.max_pages + p;
+    }
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t nq = static_cast<size_t>(n_qsa);
+    const size_t np_tot = static_cast<size_t>(P.n_pages_total);
+    const uint8_t* src = host_src;
+    for (int32_t phys : dst_pages) {
+      const size_t pi = static_cast<size_t>(phys);
+      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.k) + pi * kb, np_tot * kb, src, kb, kb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * kb;
+      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.v) + pi * vb, np_tot * vb, src, vb, vb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * vb;
+      if (ksb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, src, ksb, ksb, nq, cudaMemcpyHostToDevice, st));
+        src += nq * ksb;
+      }
+      if (vsb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, src, vsb, vsb, nq, cudaMemcpyHostToDevice, st));
+        src += nq * vsb;
+      }
+      if (qjlb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_qjl) + pi * qjlb, np_tot * qjlb, src, qjlb, qjlb, nq, cudaMemcpyHostToDevice, st));
+        src += nq * qjlb;
+      }
+      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.pooled) + pi * pb, np_tot * pb, src, pb, pb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * pb;
+    }
+    VX_CK(cudaStreamSynchronize(st));
+  }
+
   void apply_l2_persist_stream(cudaStream_t target_st) {
     if (!target_st || !l2_persist_on || !l2_persist_base || l2_persist_win_bytes == 0) return;
     static const bool streaming_miss = [] {

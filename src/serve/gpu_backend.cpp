@@ -2098,6 +2098,24 @@ class GpuBackend final : public Backend {
       }
     }
     pos_hint_.assign(static_cast<size_t>(slots), 0);
+    // Model shard fingerprint for M3 HiCache L3 NVMe compatibility guard
+    {
+      uint64_t h = 14695981039346656037ULL;
+      auto mix = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+          h ^= static_cast<uint64_t>(b[i]);
+          h *= 1099511628211ULL;
+        }
+      };
+      for (const auto& sh : mf.shards()) {
+        const std::string p8 = platform::path_to_utf8(sh.path.filename());
+        mix(p8.data(), p8.size());
+        const uint64_t sz = sh.file_size;
+        mix(&sz, sizeof(sz));
+      }
+      model_pfx_hash_ = h;
+    }
   }
 
   ~GpuBackend() override {
@@ -2941,6 +2959,63 @@ class GpuBackend final : public Backend {
     auto f = prefixes_.find(id);
     return f == prefixes_.end() ? 0 : f->second.host_bytes();
   }
+  bool demote_prefix_to_ram(PrefixId id) override {
+    if (!info_.radix_cache || !se_) return false;
+    spec::SpecEngine::PrefixCheckpoint* cp_ptr = nullptr;
+    {
+      std::lock_guard lk(snaps_mu_);
+      auto f = prefixes_.find(id);
+      if (f == prefixes_.end() || f->second.on_host) return false;
+      cp_ptr = &f->second;
+    }
+    try {
+      return se_->demote_prefix_checkpoint(*cp_ptr);
+    } catch (const DeviceFaultError&) {
+      (void)cudaGetLastError();
+      throw;
+    } catch (...) {
+      (void)cudaGetLastError();
+      return false;
+    }
+  }
+  bool prefix_in_ram(PrefixId id) const override {
+    std::lock_guard lk(snaps_mu_);
+    auto f = prefixes_.find(id);
+    return f != prefixes_.end() && f->second.on_host;
+  }
+  uint64_t prefix_compat_hash() const override {
+    if (!se_) return 0;
+    const uint64_t h = se_->prefix_compat_hash() ^ (model_pfx_hash_ * 1099511628211ULL);
+    return h ? h : 1ULL;
+  }
+  std::vector<uint8_t> export_prefix_blob(PrefixId id) override {
+    if (!info_.radix_cache || !se_) return {};
+    const spec::SpecEngine::PrefixCheckpoint* cp_ptr = nullptr;
+    {
+      std::lock_guard lk(snaps_mu_);
+      auto f = prefixes_.find(id);
+      if (f == prefixes_.end()) return {};
+      cp_ptr = &f->second;
+    }
+    try {
+      return se_->serialize_prefix_checkpoint(*cp_ptr);
+    } catch (...) {
+      (void)cudaGetLastError();
+      return {};
+    }
+  }
+  PrefixId import_prefix_blob(const uint8_t* data, size_t n) override {
+    if (!info_.radix_cache || !se_ || !data || n == 0) return -1;
+    try {
+      auto cp = se_->deserialize_prefix_checkpoint(data, n);
+      std::lock_guard lk(snaps_mu_);
+      const PrefixId id = next_prefix_++;
+      prefixes_.emplace(id, std::move(cp));
+      return id;
+    } catch (...) {
+      return -1;
+    }
+  }
   void set_kv_evict_callback(std::function<int(int)> cb) override {
     kv_evict_cb_ = std::move(cb);
     if (se_) se_->set_kv_evict_callback(kv_evict_cb_);
@@ -3291,6 +3366,7 @@ class GpuBackend final : public Backend {
   std::map<PrefixId, spec::SpecEngine::PrefixCheckpoint> prefixes_;
   SnapshotId next_ = 1;
   PrefixId next_prefix_ = 1;
+  uint64_t model_pfx_hash_ = 0;
   struct LaneHostOnlyDecider final : public spec::Decider {
     explicit LaneHostOnlyDecider(spec::Decider& d) : d_(d) {}
     bool coin(double a, int32_t p, int32_t n, int32_t r) override { return d_.coin(a, p, n, r); }

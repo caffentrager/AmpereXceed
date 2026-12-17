@@ -237,12 +237,18 @@ class Backend {
   virtual void drop(SnapshotId id) { (void)id; }
   virtual int snapshot_position(SnapshotId id) const { (void)id; return -1; }
 
-  // Block-level Copy-on-Write Radix prefix checkpoints (retaining ref-counted VRAM KV pages + compact GDN state).
+  // Block-level Copy-on-Write Radix prefix checkpoints (retaining ref-counted VRAM KV pages + compact GDN state),
+  // extended in v0.5.0 M3 (HiCache) with L2 Host RAM demotion and L3 NVMe binary serialization.
   virtual PrefixId save_prefix(int slot) { (void)slot; return -1; }
   virtual bool restore_prefix(PrefixId id, int slot) { (void)id; (void)slot; return false; }
   virtual void drop_prefix(PrefixId id) { (void)id; }
   virtual int prefix_position(PrefixId id) const { (void)id; return -1; }
   virtual uint64_t prefix_host_bytes(PrefixId id = -1) const { (void)id; return 0; }
+  virtual bool demote_prefix_to_ram(PrefixId id) { (void)id; return false; }
+  virtual bool prefix_in_ram(PrefixId id) const { (void)id; return false; }
+  virtual uint64_t prefix_compat_hash() const { return 0; }
+  virtual std::vector<uint8_t> export_prefix_blob(PrefixId id) { (void)id; return {}; }
+  virtual PrefixId import_prefix_blob(const uint8_t* data, size_t n) { (void)data; (void)n; return -1; }
   virtual void set_kv_evict_callback(std::function<int(int)> cb) { (void)cb; }
   virtual int kv_free_pages() const { return -1; }
   virtual int kv_total_pages() const { return -1; }

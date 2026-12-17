@@ -102,11 +102,18 @@ struct Scheduler::RadixNode {
   std::map<std::vector<int32_t>, std::unique_ptr<RadixNode>> tail_children;  // sub-page turn/shared leaves (1..page_tokens-1)
   RadixNode* parent = nullptr;
   size_t depth_tokens = 0;
-  PrefixId prefix_id = -1;
+  PrefixId prefix_id = -1;     // >= 0 when held in L1 VRAM (in_ram=false) or L2 Host RAM (in_ram=true)
+  bool in_ram = false;         // true when demoted from L1 VRAM to L2 Host RAM
+  std::string disk_path;       // non-empty when persisted in L3 NVMe disk cache
+  uint64_t disk_token_hash = 0;
   PrefillPath prefill_path = PrefillPath::Existing;
   std::vector<float> logits;
   bool shared = false;
   uint64_t last = 0;
+  bool has_entry() const { return prefix_id >= 0 || !disk_path.empty(); }
+  bool is_l1() const { return prefix_id >= 0 && !in_ram; }
+  bool is_l2() const { return prefix_id >= 0 && in_ram; }
+  bool is_l3_only() const { return prefix_id < 0 && !disk_path.empty(); }
 };
 
 struct Scheduler::LaneRun {
@@ -131,8 +138,40 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
   const bool rx_allowed = !rx_env || !*rx_env || std::atoi(rx_env) != 0;
   radix_on_ = c_.radix_cache && b_.info().radix_cache && rx_allowed && c_.max_radix_nodes > 0;
   radix_root_ = std::make_unique<RadixNode>();
+  // v0.5.0 M3 HiCache: L2 Host RAM cap and L3 NVMe persistent prefix cache
+  {
+    int ram_mb = c_.hicache_ram_mb;
+    if (ram_mb < 0) {
+      const char* e = std::getenv("VX_PREFIX_CACHE_RAM_MB");
+      if (!e || !*e) e = std::getenv("VX_HICACHE_RAM_MB");
+      if (e && *e) ram_mb = std::atoi(e);
+    }
+    if (ram_mb == 0) {
+      hicache_ram_bytes_ = 0;
+    } else if (ram_mb > 0) {
+      hicache_ram_bytes_ = static_cast<uint64_t>(ram_mb) * 1024ULL * 1024ULL;
+    } else {
+      const uint64_t avail_b = platform::ram_probe().avail;
+      const uint64_t auto_cap = avail_b > 0 ? std::min<uint64_t>(4ULL << 30, avail_b / 4u) : (256ULL << 20);
+      hicache_ram_bytes_ = auto_cap;
+    }
+    std::string dir = c_.prefix_cache_dir;
+    if (dir.empty()) {
+      const char* de = std::getenv("VX_PREFIX_CACHE_DIR");
+      if (de && *de) dir = de;
+    }
+    double max_gb = c_.prefix_cache_max_gb;
+    if (const char* ge = std::getenv("VX_PREFIX_CACHE_MAX_GB"); ge && *ge) {
+      const double v = std::atof(ge);
+      if (std::isfinite(v) && v > 0.0) max_gb = v;
+    }
+    if (!dir.empty() && max_gb > 0.0) {
+      disk_cache_ = PrefixDiskCache(dir, static_cast<uint64_t>(max_gb * 1024.0 * 1024.0 * 1024.0));
+    }
+  }
   if (radix_on_) {
     b_.set_kv_evict_callback([this](int need_pages) { return evict_radix_leaves(need_pages); });
+    if (disk_cache_.enabled()) radix_warm_from_disk();
   }
   const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
   clamp_depth_rem_ = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
@@ -328,7 +367,13 @@ SchedStats Scheduler::stats() const {
     out.lane_windows[1] += ps.lane_windows[1];
     out.stagger_probes += ps.stagger_probes;
     out.radix_hits += ps.radix_hits;
+    out.radix_l2_hits += ps.radix_l2_hits;
+    out.radix_l3_hits += ps.radix_l3_hits;
+    out.radix_demotions += ps.radix_demotions;
+    out.radix_disk_writes += ps.radix_disk_writes;
     out.radix_nodes += ps.radix_nodes;
+    out.radix_l2_nodes += ps.radix_l2_nodes;
+    out.radix_l3_nodes += ps.radix_l3_nodes;
   }
   return out;
 }
@@ -507,13 +552,21 @@ void Scheduler::loop() {
         st_.parked = st_.snapshots_held = 0;
         for (const auto& e : cache_) (e.slot >= 0 ? st_.parked : st_.snapshots_held)++;
         st_.radix_nodes = rx_held;
+        {
+          std::lock_guard rlk(radix_mu_);
+          st_.radix_l2_nodes = radix_l2_count_;
+          st_.radix_l3_nodes = radix_l3_count_;
+        }
         st_.snapshots_held += rx_held;
         JsonWriter j;
         j.begin_object().key("sleeping").value(b_.sleeping()).key("requests").begin_array().end_array().key("cache").begin_array();
         for (const auto& e : cache_)
           j.begin_object().key("kind").value(e.slot >= 0 ? "parked" : e.shared ? "shared" : "turn").key("tokens")
               .value(static_cast<int64_t>(e.tokens.size())).end_object();
-        j.end_array().key("radix_nodes").value(rx_held).end_object();
+        j.end_array().key("radix_nodes").value(rx_held)
+            .key("radix_l2_nodes").value(st_.radix_l2_nodes)
+            .key("radix_l3_nodes").value(st_.radix_l3_nodes)
+            .end_object();
         status_ = j.str();
       }
       continue;
@@ -684,6 +737,11 @@ void Scheduler::loop() {
       st_.parked = st_.snapshots_held = 0;
       for (const auto& e : cache_) (e.slot >= 0 ? st_.parked : st_.snapshots_held)++;
       st_.radix_nodes = rx_held;
+      {
+        std::lock_guard rlk(radix_mu_);
+        st_.radix_l2_nodes = radix_l2_count_;
+        st_.radix_l3_nodes = radix_l3_count_;
+      }
       st_.snapshots_held += rx_held;
       if (rebuild_json) {
         last_status_ts = now_st;
@@ -702,7 +760,10 @@ void Scheduler::loop() {
         for (const auto& e : cache_)
           j.begin_object().key("kind").value(e.slot >= 0 ? "parked" : e.shared ? "shared" : "turn").key("tokens")
               .value(static_cast<int64_t>(e.tokens.size())).end_object();
-        j.end_array().key("radix_nodes").value(rx_held).end_object();
+        j.end_array().key("radix_nodes").value(rx_held)
+            .key("radix_l2_nodes").value(st_.radix_l2_nodes)
+            .key("radix_l3_nodes").value(st_.radix_l3_nodes)
+            .end_object();
         status_ = j.str();
       }
     }
@@ -865,7 +926,78 @@ bool Scheduler::can_save_radix(size_t n_logits) const {
 
 int Scheduler::radix_checkpoint_count() const {
   std::lock_guard lk(radix_mu_);
-  return radix_checkpoint_count_;
+  return radix_l1_count_ + radix_l2_count_ + radix_l3_count_;
+}
+
+void Scheduler::prune_empty_radix_path(RadixNode* n) {
+  while (n && n != radix_root_.get() && !n->has_entry() && n->page_children.empty() && n->tail_children.empty()) {
+    RadixNode* p = n->parent;
+    if (!p) break;
+    bool erased = false;
+    for (auto it = p->tail_children.begin(); it != p->tail_children.end(); ++it) {
+      if (it->second.get() == n) {
+        p->tail_children.erase(it);
+        erased = true;
+        break;
+      }
+    }
+    if (!erased) {
+      for (auto it = p->page_children.begin(); it != p->page_children.end(); ++it) {
+        if (it->second.get() == n) {
+          p->page_children.erase(it);
+          break;
+        }
+      }
+    }
+    n = p;
+  }
+}
+
+void Scheduler::radix_warm_from_disk() {
+  if (!radix_on_ || !disk_cache_.enabled()) return;
+  const uint64_t ch = b_.prefix_compat_hash();
+  if (ch == 0) return;
+  auto metas = disk_cache_.scan(ch);
+  if (metas.empty()) return;
+  std::lock_guard lk(radix_mu_);
+  if (!radix_root_) return;
+  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+  for (auto& em : metas) {
+    if (static_cast<int>(em.tokens.size()) < c_.min_reuse_tokens) continue;
+    RadixNode* cur = radix_root_.get();
+    size_t off = 0;
+    while (off + pt <= em.tokens.size()) {
+      std::vector<int32_t> chunk(em.tokens.begin() + static_cast<std::ptrdiff_t>(off),
+                                 em.tokens.begin() + static_cast<std::ptrdiff_t>(off + pt));
+      auto& ch_node = cur->page_children[chunk];
+      if (!ch_node) {
+        ch_node = std::make_unique<RadixNode>();
+        ch_node->parent = cur;
+        ch_node->depth_tokens = off + pt;
+      }
+      cur = ch_node.get();
+      off += pt;
+    }
+    if (off < em.tokens.size()) {
+      std::vector<int32_t> tail(em.tokens.begin() + static_cast<std::ptrdiff_t>(off), em.tokens.end());
+      auto& ch_node = cur->tail_children[tail];
+      if (!ch_node) {
+        ch_node = std::make_unique<RadixNode>();
+        ch_node->parent = cur;
+        ch_node->depth_tokens = em.tokens.size();
+      }
+      cur = ch_node.get();
+    }
+    if (!cur->has_entry()) {
+      cur->disk_path = std::move(em.path);
+      cur->disk_token_hash = em.token_hash;
+      cur->prefill_path = em.prefill_path;
+      cur->logits = std::move(em.logits);
+      cur->shared = em.shared;
+      cur->last = ++clock_;
+      ++radix_l3_count_;
+    }
+  }
 }
 
 void Scheduler::clear_radix_cache() {
@@ -878,6 +1010,7 @@ void Scheduler::clear_radix_cache() {
       if (n->prefix_id >= 0) {
         ids.push_back(n->prefix_id);
         n->prefix_id = -1;
+        n->in_ram = false;
       }
       for (auto& [k, ch] : n->page_children) self(self, ch.get());
       for (auto& [k, ch] : n->tail_children) self(self, ch.get());
@@ -885,7 +1018,9 @@ void Scheduler::clear_radix_cache() {
     collect(collect, radix_root_.get());
     radix_root_->page_children.clear();
     radix_root_->tail_children.clear();
-    radix_checkpoint_count_ = 0;
+    radix_l1_count_ = 0;
+    radix_l2_count_ = 0;
+    radix_l3_count_ = 0;
     pinned_prefix_id_ = -1;
   }
   for (PrefixId id : ids) {
@@ -916,33 +1051,18 @@ void Scheduler::drop_radix_prefix(PrefixId id) {
     };
     find_fn(find_fn, radix_root_.get());
     if (found) {
+      if (found->in_ram) --radix_l2_count_;
+      else --radix_l1_count_;
       found->prefix_id = -1;
-      found->logits.clear();
-      found->shared = false;
-      --radix_checkpoint_count_;
-      dropped_here = true;
-      RadixNode* n = found;
-      while (n && n != radix_root_.get() && n->prefix_id < 0 && n->page_children.empty() && n->tail_children.empty()) {
-        RadixNode* p = n->parent;
-        if (!p) break;
-        bool erased = false;
-        for (auto it = p->tail_children.begin(); it != p->tail_children.end(); ++it) {
-          if (it->second.get() == n) {
-            p->tail_children.erase(it);
-            erased = true;
-            break;
-          }
-        }
-        if (!erased) {
-          for (auto it = p->page_children.begin(); it != p->page_children.end(); ++it) {
-            if (it->second.get() == n) {
-              p->page_children.erase(it);
-              break;
-            }
-          }
-        }
-        n = p;
+      found->in_ram = false;
+      if (found->disk_path.empty()) {
+        found->logits.clear();
+        found->shared = false;
+        prune_empty_radix_path(found);
+      } else {
+        ++radix_l3_count_;
       }
+      dropped_here = true;
     }
   }
   if (dropped_here && !backend_faulted_) {
@@ -956,19 +1076,19 @@ void Scheduler::drop_radix_prefix(PrefixId id) {
 
 int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
   std::lock_guard lk(radix_mu_);
-  if (backend_faulted_ || !radix_root_ || radix_checkpoint_count_ <= 0) return 0;
+  if (backend_faulted_ || !radix_root_ || radix_l1_count_ <= 0) return 0;
   const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
   const int want = std::max(1, need_pages);
   int freed_pages = 0;
   int evicted_nodes = 0;
-  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want) && radix_checkpoint_count_ > 0) {
+  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want) && radix_l1_count_ > 0) {
     RadixNode* best = nullptr;
     bool best_leaf = false;
     auto pick_fn = [&](auto& self, RadixNode* n) -> void {
       if (!n) return;
       for (auto& [k, ch] : n->page_children) self(self, ch.get());
       for (auto& [k, ch] : n->tail_children) self(self, ch.get());
-      if (n->prefix_id < 0 || n->prefix_id == pinned_prefix_id_) return;
+      if (!n->is_l1() || n->prefix_id == pinned_prefix_id_) return;
       const bool is_leaf = n->page_children.empty() && n->tail_children.empty();
       if (!best) {
         best = n;
@@ -992,7 +1112,7 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
     if (!best) break;
     size_t anc_depth = 0;
     for (RadixNode* a = best->parent; a; a = a->parent) {
-      if (a->prefix_id >= 0) {
+      if (a->is_l1()) {
         anc_depth = a->depth_tokens;
         break;
       }
@@ -1000,39 +1120,46 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
     const size_t delta_toks = best->depth_tokens > anc_depth ? (best->depth_tokens - anc_depth) : 1;
     const int est = std::max(1, static_cast<int>((delta_toks + pt - 1) / pt));
     const PrefixId pid = best->prefix_id;
-    best->prefix_id = -1;
-    best->logits.clear();
-    best->shared = false;
-    --radix_checkpoint_count_;
-    RadixNode* n = best;
-    while (n && n != radix_root_.get() && n->prefix_id < 0 && n->page_children.empty() && n->tail_children.empty()) {
-      RadixNode* p = n->parent;
-      if (!p) break;
-      bool erased = false;
-      for (auto it = p->tail_children.begin(); it != p->tail_children.end(); ++it) {
-        if (it->second.get() == n) {
-          p->tail_children.erase(it);
-          erased = true;
-          break;
-        }
-      }
-      if (!erased) {
-        for (auto it = p->page_children.begin(); it != p->page_children.end(); ++it) {
-          if (it->second.get() == n) {
-            p->page_children.erase(it);
-            break;
-          }
-        }
-      }
-      n = p;
-    }
     const int before_free = b_.kv_free_pages();
-    try {
-      b_.drop_prefix(pid);
-    } catch (const std::exception& ex) {
-      latch_if_device_fault(ex);
+
+    // v0.5.0 M3 HiCache: prefer demoting L1 VRAM leaf -> L2 Host RAM so VRAM pages are freed immediately
+    // while keeping the prefix warm for fast H2D restore (~7 ms vs seconds of prefill).
+    bool demoted = false;
+    if (hicache_ram_bytes_ > 0) {
+      try {
+        demoted = b_.demote_prefix_to_ram(pid);
+      } catch (const std::exception& ex) {
+        latch_if_device_fault(ex);
+        demoted = false;
+      }
     }
     if (backend_faulted_) break;
+    if (demoted) {
+      best->in_ram = true;
+      --radix_l1_count_;
+      ++radix_l2_count_;
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.radix_demotions++;
+      }
+    } else {
+      best->prefix_id = -1;
+      best->in_ram = false;
+      --radix_l1_count_;
+      if (best->disk_path.empty()) {
+        best->logits.clear();
+        best->shared = false;
+        prune_empty_radix_path(best);
+      } else {
+        ++radix_l3_count_;
+      }
+      try {
+        b_.drop_prefix(pid);
+      } catch (const std::exception& ex) {
+        latch_if_device_fault(ex);
+      }
+      if (backend_faulted_) break;
+    }
     const int after_free = b_.kv_free_pages();
     if (before_free >= 0 && after_free >= 0) {
       freed_pages += std::max(0, after_free - before_free);
@@ -1052,17 +1179,79 @@ void Scheduler::trim_radix_cache() {
                                  ? static_cast<uint64_t>(c_.ram_guard_gb * 1e9)
                                  : (check_host_ram ? 1'500'000'000ULL : 0ULL);
   const uint64_t byte_cap = avail_b > reserve_b ? (avail_b - reserve_b) / 4u : 0ULL;
+  // Step 1: Trim L1 VRAM nodes exceeding max_radix_nodes (demotes to L2 RAM when enabled).
   for (;;) {
     if (backend_faulted_) return;
-    bool need_evict = false;
+    bool need_l1_evict = false;
     {
       std::lock_guard lk(radix_mu_);
       if (!radix_root_) return;
-      need_evict = radix_checkpoint_count_ > c_.max_radix_nodes ||
-                   (check_host_ram && radix_checkpoint_count_ > 0 && avail_b > 0 && b_.prefix_host_bytes() > byte_cap);
+      need_l1_evict = radix_l1_count_ > c_.max_radix_nodes;
     }
-    if (!need_evict) break;
+    if (!need_l1_evict) break;
     if (evict_radix_leaves(1, 1) <= 0 || backend_faulted_) break;
+  }
+  // Step 2: Trim L2 Host RAM nodes exceeding hicache_ram_bytes_ (or host RAM guard), retaining L3 disk entries if persisted.
+  uint64_t ram_cap = hicache_ram_bytes_;
+  if (check_host_ram && avail_b > 0 && byte_cap > 0) {
+    ram_cap = ram_cap > 0 ? std::min(ram_cap, byte_cap) : byte_cap;
+  }
+  const int max_l2_nodes = std::max(64, c_.max_radix_nodes * 4);
+  for (;;) {
+    if (backend_faulted_) return;
+    PrefixId drop_pid = -1;
+    {
+      std::lock_guard lk(radix_mu_);
+      if (!radix_root_ || radix_l2_count_ <= 0) break;
+      const bool over_ram = (ram_cap == 0) || (b_.prefix_host_bytes() > ram_cap);
+      const bool over_cnt = radix_l2_count_ > max_l2_nodes;
+      if (!over_ram && !over_cnt) break;
+      RadixNode* best = nullptr;
+      auto pick_l2 = [&](auto& self, RadixNode* n) -> void {
+        if (!n) return;
+        for (auto& [k, ch] : n->page_children) self(self, ch.get());
+        for (auto& [k, ch] : n->tail_children) self(self, ch.get());
+        if (!n->is_l2() || n->prefix_id == pinned_prefix_id_) return;
+        if (!best || (n->shared != best->shared ? !n->shared : n->last < best->last)) best = n;
+      };
+      pick_l2(pick_l2, radix_root_.get());
+      if (!best) break;
+      drop_pid = best->prefix_id;
+      best->prefix_id = -1;
+      best->in_ram = false;
+      --radix_l2_count_;
+      if (best->disk_path.empty()) {
+        best->logits.clear();
+        best->shared = false;
+        prune_empty_radix_path(best);
+      } else {
+        ++radix_l3_count_;
+      }
+    }
+    if (drop_pid >= 0) {
+      try {
+        b_.drop_prefix(drop_pid);
+      } catch (const std::exception& ex) {
+        latch_if_device_fault(ex);
+      }
+    }
+  }
+  // Step 3: If host RAM guard is still exceeded with only L1 nodes left, evict L1 leaves directly.
+  if (check_host_ram && avail_b > 0) {
+    for (;;) {
+      if (backend_faulted_) return;
+      bool over = false;
+      {
+        std::lock_guard lk(radix_mu_);
+        over = radix_l1_count_ > 0 && b_.prefix_host_bytes() > byte_cap;
+      }
+      if (!over) break;
+      const uint64_t saved_cap = hicache_ram_bytes_;
+      hicache_ram_bytes_ = 0;  // force real drop under acute host RAM pressure
+      const int n_ev = evict_radix_leaves(1, 1);
+      hicache_ram_bytes_ = saved_cap;
+      if (n_ev <= 0 || backend_faulted_) break;
+    }
   }
 }
 
@@ -1086,7 +1275,7 @@ bool Scheduler::radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath 
     if (it == cur->tail_children.end()) return false;
     cur = it->second.get();
   }
-  return cur->prefix_id >= 0 && cur->prefill_path == path;
+  return cur->has_entry() && cur->prefill_path == path;
 }
 
 Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const {
@@ -1097,7 +1286,7 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
   RadixNode* best = nullptr;
   size_t best_len = 0;
   auto consider = [&](RadixNode* n, size_t len) {
-    if (!n || n->prefix_id < 0 || n->prefill_path != path) return;
+    if (!n || !n->has_entry() || n->prefill_path != path) return;
     if (static_cast<int>(len) < c_.min_reuse_tokens) return;
     if (len == prompt.size() && n->logits.empty()) return;
     if (len > best_len) {
@@ -1171,21 +1360,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
       return true;
     }
     if (!can_save_radix(logits.size())) {
-      RadixNode* n = cur;
-      while (n && n != radix_root_.get() && n->prefix_id < 0 && n->page_children.empty() && n->tail_children.empty()) {
-        RadixNode* p = n->parent;
-        if (!p) break;
-        bool erased = false;
-        for (auto it = p->tail_children.begin(); it != p->tail_children.end(); ++it) {
-          if (it->second.get() == n) { p->tail_children.erase(it); erased = true; break; }
-        }
-        if (!erased) {
-          for (auto it = p->page_children.begin(); it != p->page_children.end(); ++it) {
-            if (it->second.get() == n) { p->page_children.erase(it); break; }
-          }
-        }
-        n = p;
-      }
+      prune_empty_radix_path(cur);
       return false;
     }
     PrefixId pid = -1;
@@ -1196,38 +1371,45 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
       pid = -1;
     }
     if (pid < 0) {
-      RadixNode* n = cur;
-      while (n && n != radix_root_.get() && n->prefix_id < 0 && n->page_children.empty() && n->tail_children.empty()) {
-        RadixNode* p = n->parent;
-        if (!p) break;
-        bool erased = false;
-        for (auto it = p->tail_children.begin(); it != p->tail_children.end(); ++it) {
-          if (it->second.get() == n) { p->tail_children.erase(it); erased = true; break; }
-        }
-        if (!erased) {
-          for (auto it = p->page_children.begin(); it != p->page_children.end(); ++it) {
-            if (it->second.get() == n) { p->page_children.erase(it); break; }
-          }
-        }
-        n = p;
-      }
+      prune_empty_radix_path(cur);
       return false;
     }
+    const bool was_l3_only = cur->is_l3_only();
     if (cur->prefix_id >= 0) {
+      if (cur->in_ram) --radix_l2_count_;
+      else --radix_l1_count_;
       try {
         b_.drop_prefix(cur->prefix_id);
       } catch (const std::exception& e) {
         latch_if_device_fault(e);
       }
-      --radix_checkpoint_count_;
+    } else if (was_l3_only) {
+      --radix_l3_count_;
     }
     cur->prefix_id = pid;
+    cur->in_ram = false;
     cur->prefill_path = path;
     cur->logits = logits;
     cur->shared = shared || cur->shared;
     cur->last = ++clock_;
-    ++radix_checkpoint_count_;
+    ++radix_l1_count_;
     added_snapshot = true;
+    // Write-through to L3 NVMe persistent disk cache when --prefix-cache-dir is configured.
+    if (disk_cache_.enabled()) {
+      const uint64_t ch = b_.prefix_compat_hash();
+      if (ch != 0) {
+        std::vector<uint8_t> blob = b_.export_prefix_blob(pid);
+        if (!blob.empty()) {
+          std::string dp = disk_cache_.save(ch, tokens, path, cur->logits, cur->shared, blob);
+          if (!dp.empty()) {
+            cur->disk_path = std::move(dp);
+            cur->disk_token_hash = PrefixDiskCache::hash_tokens(tokens, path);
+            std::lock_guard slk(stat_mu_);
+            st_.radix_disk_writes++;
+          }
+        }
+      }
+    }
   }
   if (added_snapshot) {
     if (!backend_faulted_) trim_radix_cache();
@@ -1321,18 +1503,50 @@ void Scheduler::lookup_reuse(Req& r) {
     if (prefer_radix) {
       PrefixId pid = -1;
       bool shared = false;
+      bool hit_l2 = false;
+      bool hit_l3 = false;
+      std::string disk_path;
+      uint64_t disk_th = 0;
       std::vector<float> logits;
       {
         std::lock_guard lk(radix_mu_);
         rnode->last = ++clock_;
         pid = rnode->prefix_id;
+        hit_l2 = rnode->is_l2();
+        hit_l3 = rnode->is_l3_only();
+        disk_path = rnode->disk_path;
+        disk_th = rnode->disk_token_hash;
         shared = rnode->shared;
         if (radix_len == p.size()) logits = rnode->logits;
-        pinned_prefix_id_ = pid;
+        if (pid >= 0) pinned_prefix_id_ = pid;
+      }
+      // If hit is L3 NVMe-only, load and import into L2 Host RAM outside radix_mu_.
+      bool temp_l3_pid = false;
+      if (hit_l3 && !disk_path.empty()) {
+        std::vector<uint8_t> blob;
+        if (disk_cache_.load_blob(disk_path, b_.prefix_compat_hash(), disk_th, blob)) {
+          pid = b_.import_prefix_blob(blob.data(), blob.size());
+          if (pid >= 0) {
+            if (hicache_ram_bytes_ > 0) {
+              std::lock_guard lk(radix_mu_);
+              if (rnode->is_l3_only() && rnode->disk_path == disk_path) {
+                rnode->prefix_id = pid;
+                rnode->in_ram = true;
+                --radix_l3_count_;
+                ++radix_l2_count_;
+                pinned_prefix_id_ = pid;
+              } else {
+                temp_l3_pid = true;
+              }
+            } else {
+              temp_l3_pid = true;
+            }
+          }
+        }
       }
       int s = -1;
       bool restored = false;
-      {
+      if (pid >= 0) {
         struct PinGuard {
           std::recursive_mutex& mu;
           PrefixId& pin;
@@ -1342,19 +1556,38 @@ void Scheduler::lookup_reuse(Req& r) {
           }
         } pin_guard{radix_mu_, pinned_prefix_id_};
         s = take_slot();
-        if (s < 0) return;  // no slot: stays queued
+        if (s < 0) {
+          if (temp_l3_pid) b_.drop_prefix(pid);
+          return;  // no slot: stays queued
+        }
         try {
           restored = b_.restore_prefix(pid, s);
         } catch (const std::exception& e) {
           latch_if_device_fault(e);
           restored = false;
         }
+        if (temp_l3_pid && !backend_faulted_) {
+          try { b_.drop_prefix(pid); } catch (const std::exception& e) { latch_if_device_fault(e); }
+        }
       }
       if (!restored) {
-        if (!backend_faulted_) {
+        if (s >= 0 && !backend_faulted_) {
           try { b_.close(s); } catch (const std::exception& e) { latch_if_device_fault(e); }
         }
-        drop_radix_prefix(pid);
+        if (pid >= 0 && !temp_l3_pid) {
+          drop_radix_prefix(pid);
+        } else if (hit_l3) {
+          // Stale or corrupt disk entry: remove disk path from Radix node so we fall through to fresh prefill.
+          std::lock_guard lk(radix_mu_);
+          if (rnode->is_l3_only() && rnode->disk_path == disk_path) {
+            rnode->disk_path.clear();
+            rnode->disk_token_hash = 0;
+            rnode->logits.clear();
+            rnode->shared = false;
+            --radix_l3_count_;
+            prune_empty_radix_path(rnode);
+          }
+        }
         if (backend_faulted_) return;
         // take_slot() may have evicted or shifted cache_ entries; recompute before fallback lookup.
         best = find_best_cache();
@@ -1369,6 +1602,8 @@ void Scheduler::lookup_reuse(Req& r) {
         st_.restores++;
         st_.reuse_hits++;
         st_.radix_hits++;
+        if (hit_l2) st_.radix_l2_hits++;
+        if (hit_l3) st_.radix_l3_hits++;
         st_.reused_tokens += r.fed;
       }
     }
