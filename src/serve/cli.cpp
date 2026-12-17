@@ -206,7 +206,7 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 }
 
 const std::set<std::string> kFlags = {
-    "remeasure", "no-reuse", "no-think", "yes", "check", "check-invariance", "no-gpu",
+    "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help"};
 
@@ -1089,11 +1089,13 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     if (c.hicache_ram_mb < 0 || c.hicache_ram_mb > 1048576)
       fail("--prefix-cache-ram {}: expected in [0, 1048576] MB", c.hicache_ram_mb);
   }
+  c.prefix_cache_max_gb = 16.0;
   if (a.has("prefix-cache-max-gb")) {
     c.prefix_cache_max_gb = a.getd("prefix-cache-max-gb", 16.0);
     if (!std::isfinite(c.prefix_cache_max_gb) || c.prefix_cache_max_gb < 0.0 || c.prefix_cache_max_gb > 1e6)
       fail("--prefix-cache-max-gb {}: expected in [0, 1000000] GB", c.prefix_cache_max_gb);
   }
+  if (a.has("no-async-overlap")) c.async_overlap = false;
   if (c.min_reuse_tokens < 0) fail("--min-reuse {}: expected >= 0", c.min_reuse_tokens);
   if (c.max_snapshots < 0) fail("--snapshots {}: expected >= 0", c.max_snapshots);
   if (c.park_slots < 0) fail("--park {}: expected >= 0", c.park_slots);
@@ -2119,6 +2121,7 @@ struct BenchSink final : Sink {
     cv.notify_all();
   }
   bool cancelled() const override { return cancel; }
+  bool supports_async_delivery() const override { return cancel_after < 0; }
   void wait() {
     std::unique_lock lk(mu);
     cv.wait(lk, [&] { return done; });

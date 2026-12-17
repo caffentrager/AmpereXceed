@@ -30,6 +30,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -1431,6 +1432,87 @@ void test_v050_m3_hicache_radix_l2_l3() {
   fs::remove_all(cache_dir, ec);
 }
 
+void test_v050_m4_async_cpu_overlap() {
+  struct SlowOverlapSink final : public vx::serve::Sink {
+    bool allow_async = true;
+    int cpu_ms_per_batch = 15;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool saw_tokens_after_done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    std::vector<int32_t> tokens;
+    bool supports_async_delivery() const override { return allow_async; }
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(cpu_ms_per_batch));
+      std::lock_guard lk(mu);
+      if (done) saw_tokens_after_done = true;
+      tokens.insert(tokens.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  auto run_mode = [](bool overlap_on, std::vector<int32_t>& out_toks, uint64_t& async_batches) -> double {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 256;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    mc.window_ms = 15.0;  // 15 ms simulated GPU decode window
+    mc.salt = 0x55AA55AAULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.async_overlap = overlap_on;
+    sc.reproducible = false;
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto sink = std::make_shared<SlowOverlapSink>();
+    sink->allow_async = true;
+    sink->cpu_ms_per_batch = 15;
+
+    vx::serve::GenRequest gr;
+    gr.prompt = {10, 20, 30, 40, 50, 60, 70, 80};
+    gr.max_tokens = 10;
+    gr.sampler.temperature = 0.f;
+    gr.seed = 77;
+    gr.reuse = false;
+    gr.sink = sink;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    sched.submit(std::move(gr));
+    sink->wait();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(sink->done && sink->fin == vx::serve::Finish::Length, "M4 request finishes cleanly");
+    check(!sink->saw_tokens_after_done, "M4 strict FIFO guarantees on_tokens strictly precedes on_done");
+    out_toks = sink->tokens;
+    async_batches = sched.stats().async_deliver_batches;
+    sched.stop();
+    return ms;
+  };
+
+  std::vector<int32_t> toks_sync, toks_async;
+  uint64_t b_sync = 0, b_async = 0;
+  const double ms_sync = run_mode(false, toks_sync, b_sync);
+  const double ms_async = run_mode(true, toks_async, b_async);
+
+  check(toks_sync == toks_async && toks_sync.size() == 10, "M4 async overlap produces bit-exact identical tokens");
+  check(b_sync == 0 && b_async == 10, "M4 async_deliver_batches tracks overlapped batches accurately");
+  check(ms_async < ms_sync * 0.78, "M4 async CPU-GPU overlap measurably accelerates end-to-end latency");
+}
+
 }  // namespace
 
 int main() {
@@ -1443,6 +1525,7 @@ int main() {
   test_mode_presets_and_selection_opts();
   test_v042_jump_forward_and_anthropic_api();
   test_v050_m3_hicache_radix_l2_l3();
+  test_v050_m4_async_cpu_overlap();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

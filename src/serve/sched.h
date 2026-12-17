@@ -55,6 +55,9 @@ class Sink {
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
+  // v0.5.0 M4: true when on_tokens() never returns false (e.g., no custom stop strings) and can run on the
+  // dedicated async CPU delivery worker overlapped with the next GPU decode window.
+  virtual bool supports_async_delivery() const { return false; }
 };
 
 struct GenRequest {
@@ -118,6 +121,7 @@ struct SchedConfig {
   int hicache_ram_mb = -1;               // v0.5.0 M3 HiCache L2 Host RAM cap in MB (-1 = auto, 0 = off)
   std::string prefix_cache_dir;          // v0.5.0 M3 HiCache L3 NVMe persistent prefix cache dir (empty = off)
   double prefix_cache_max_gb = 16.0;     // v0.5.0 M3 HiCache L3 NVMe max disk size in GB (LRU file eviction)
+  bool async_overlap = true;             // v0.5.0 M4 VX_ASYNC_OVERLAP (default 1): overlap CPU detok/SSE delivery with GPU decode
   static spec::TreePolicy no_draft() {
     spec::TreePolicy p;
     p.max_nodes = 0;
@@ -138,6 +142,7 @@ struct SchedStats {
   int stagger_mode[4] = {-1, -1, -1, -1};
   uint64_t radix_hits = 0;
   uint64_t radix_l2_hits = 0, radix_l3_hits = 0, radix_demotions = 0, radix_disk_writes = 0;
+  uint64_t async_deliver_batches = 0;
   int radix_nodes = 0;
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
 };
@@ -210,6 +215,19 @@ class Scheduler {
   DecodeItem item_for(Req& r, int need) const;
   void apply_window(LaneRun& run, double us, int lane);
   void latch_if_device_fault(const std::exception& e);
+  struct DeliveryTask {
+    std::shared_ptr<Sink> sink;
+    std::vector<int32_t> tokens;
+    std::vector<TokenLogprob> logprobs;
+    bool is_done = false;
+    Finish finish_reason = Finish::None;
+    Usage usage{};
+    std::string error;
+  };
+  void delivery_loop();
+  void enqueue_delivery(DeliveryTask task);
+  void flush_staged_deliveries();
+  void stop_delivery_worker();
 
   Backend& b_;
   SchedConfig c_;
@@ -222,6 +240,14 @@ class Scheduler {
   bool backend_faulted_ = false;
   std::string backend_fault_msg_;
   std::thread th_;
+  bool async_overlap_on_ = false;
+  mutable std::mutex delivery_mu_;
+  std::condition_variable delivery_cv_;
+  std::deque<DeliveryTask> delivery_q_;
+  std::vector<DeliveryTask> staged_deliveries_;  // scheduler-thread-only per-window batch buffer
+  bool batching_window_deliveries_ = false;
+  bool delivery_stop_ = false;
+  std::thread delivery_th_;
   // scheduler thread only
   std::vector<std::unique_ptr<Req>> queue_, active_;
   std::vector<Cached> cache_;

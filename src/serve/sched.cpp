@@ -81,6 +81,7 @@ struct Scheduler::Req {
   std::string vision_key;         // SHA-256 summary of vision spans (empty for text-only)
   size_t first_vision_pos = std::numeric_limits<size_t>::max();  // index of first vision token in prompt
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
+  bool used_async_delivery = false;         // v0.5.0 M4: on_tokens dispatched via delivery_th_
   Usage u;
   Clock::time_point t_submit, t_admit;
 };
@@ -180,10 +181,72 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
   const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
   quantum_windows_ = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
   for (int l = 0; l < std::min(2, b_.max_lanes()); ++l) lanes_.push_back(std::make_unique<LaneRun>());
+  {
+    const char* ao_env = std::getenv("VX_ASYNC_OVERLAP");
+    const bool ao_allowed = !ao_env || !*ao_env || std::atoi(ao_env) != 0;
+    async_overlap_on_ = c_.async_overlap && ao_allowed && !c_.reproducible;
+    if (async_overlap_on_) {
+      delivery_th_ = std::thread([this] { delivery_loop(); });
+    }
+  }
   th_ = std::thread([this] { loop(); });
 }
 
 Scheduler::~Scheduler() { stop(); }
+
+void Scheduler::delivery_loop() {
+  for (;;) {
+    DeliveryTask task;
+    {
+      std::unique_lock lk(delivery_mu_);
+      delivery_cv_.wait(lk, [&] { return delivery_stop_ || !delivery_q_.empty(); });
+      if (delivery_q_.empty() && delivery_stop_) break;
+      task = std::move(delivery_q_.front());
+      delivery_q_.pop_front();
+    }
+    if (!task.sink) continue;
+    if (task.is_done) {
+      safe_on_done(task.sink.get(), task.finish_reason, task.usage, task.error);
+    } else {
+      try {
+        if (!task.logprobs.empty()) task.sink->on_logprobs(task.logprobs.data(), task.logprobs.size());
+        if (!task.tokens.empty()) (void)task.sink->on_tokens(task.tokens.data(), task.tokens.size());
+      } catch (...) {
+      }
+    }
+  }
+}
+
+void Scheduler::enqueue_delivery(DeliveryTask task) {
+  if (batching_window_deliveries_) {
+    staged_deliveries_.push_back(std::move(task));
+    return;
+  }
+  {
+    std::lock_guard lk(delivery_mu_);
+    delivery_q_.push_back(std::move(task));
+  }
+  delivery_cv_.notify_one();
+}
+
+void Scheduler::flush_staged_deliveries() {
+  if (staged_deliveries_.empty()) return;
+  {
+    std::lock_guard lk(delivery_mu_);
+    for (auto& t : staged_deliveries_) delivery_q_.push_back(std::move(t));
+  }
+  staged_deliveries_.clear();
+  delivery_cv_.notify_one();
+}
+
+void Scheduler::stop_delivery_worker() {
+  {
+    std::lock_guard lk(delivery_mu_);
+    delivery_stop_ = true;
+  }
+  delivery_cv_.notify_all();
+  if (delivery_th_.joinable()) delivery_th_.join();
+}
 
 void Scheduler::add_replica(Backend& b) {
   auto rep = std::make_unique<Scheduler>(b, c_);
@@ -330,11 +393,15 @@ void Scheduler::stop() {
   for (auto& p : peer_replicas_) p->stop();
   {
     std::lock_guard lk(mu_);
-    if (stop_ && !th_.joinable()) return;
+    if (stop_ && !th_.joinable()) {
+      stop_delivery_worker();
+      return;
+    }
     stop_ = true;
   }
   cv_.notify_all();
   if (th_.joinable()) th_.join();
+  stop_delivery_worker();
 }
 
 SchedStats Scheduler::stats() const {
@@ -371,6 +438,7 @@ SchedStats Scheduler::stats() const {
     out.radix_l3_hits += ps.radix_l3_hits;
     out.radix_demotions += ps.radix_demotions;
     out.radix_disk_writes += ps.radix_disk_writes;
+    out.async_deliver_batches += ps.async_deliver_batches;
     out.radix_nodes += ps.radix_nodes;
     out.radix_l2_nodes += ps.radix_l2_nodes;
     out.radix_l3_nodes += ps.radix_l3_nodes;
@@ -2042,21 +2110,33 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
   if (!keep.empty() && r.g.sink) {
-    bool want_more = true;
-    try {
-      if (!keep_lps.empty()) r.g.sink->on_logprobs(keep_lps.data(), keep_lps.size());
-      want_more = r.g.sink->on_tokens(keep.data(), keep.size());
-    } catch (const RequestError& re) {
-      finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
-      return;
-    } catch (const std::exception& e) {
-      finish(r, Finish::Error, e.what(), 500);
-      return;
-    } catch (...) {
-      finish(r, Finish::Error, "sink on_tokens callback failed", 500);
-      return;
+    if (async_overlap_on_ && r.g.sink->supports_async_delivery()) {
+      r.used_async_delivery = true;
+      DeliveryTask dt;
+      dt.sink = r.g.sink;
+      dt.tokens = std::move(keep);
+      dt.logprobs = std::move(keep_lps);
+      dt.is_done = false;
+      enqueue_delivery(std::move(dt));
+      std::lock_guard slk(stat_mu_);
+      st_.async_deliver_batches++;
+    } else {
+      bool want_more = true;
+      try {
+        if (!keep_lps.empty()) r.g.sink->on_logprobs(keep_lps.data(), keep_lps.size());
+        want_more = r.g.sink->on_tokens(keep.data(), keep.size());
+      } catch (const RequestError& re) {
+        finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
+        return;
+      } catch (const std::exception& e) {
+        finish(r, Finish::Error, e.what(), 500);
+        return;
+      } catch (...) {
+        finish(r, Finish::Error, "sink on_tokens callback failed", 500);
+        return;
+      }
+      if (!want_more && f == Finish::None) f = Finish::Stop;
     }
-    if (!want_more && f == Finish::None) f = Finish::Stop;
   }
   if (f == Finish::None && static_cast<int>(r.hist.size()) + 2 >= b_.info().max_context) f = Finish::ContextFull;
   if (f != Finish::None) finish(r, f);
@@ -2072,7 +2152,17 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
   r.u.request_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
   r.u.total_ms = ms_between(r.t_submit, Clock::now());
   if (err_status > 0) r.u.error_status = err_status;
-  safe_on_done(r.g.sink.get(), f, r.u, err);
+  if (r.used_async_delivery && r.g.sink) {
+    DeliveryTask dt;
+    dt.sink = r.g.sink;
+    dt.is_done = true;
+    dt.finish_reason = f;
+    dt.usage = r.u;
+    dt.error = err;
+    enqueue_delivery(std::move(dt));
+  } else {
+    safe_on_done(r.g.sink.get(), f, r.u, err);
+  }
   {
     std::lock_guard lk(stat_mu_);
     st_.finished++;
@@ -2657,6 +2747,14 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     st_.est_window_us = ewma(st_.est_window_us, us);
     if (lane >= 0 && lane < 2) st_.lane_windows[lane]++;
   }
+  struct WindowDeliveryBatchGuard {
+    Scheduler* self;
+    WindowDeliveryBatchGuard(Scheduler* s) : self(s) { self->batching_window_deliveries_ = true; }
+    ~WindowDeliveryBatchGuard() {
+      self->batching_window_deliveries_ = false;
+      self->flush_staged_deliveries();
+    }
+  } batch_guard(this);
   for (size_t k = 0; k < run.items.size(); ++k) {
     Req& r = *run.who[k];
     r.lane = -1;

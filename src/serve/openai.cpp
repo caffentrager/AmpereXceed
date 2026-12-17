@@ -244,6 +244,7 @@ class Router {
   }
 
   bool stopped() const { return stopped_; }
+  bool has_stops() const { return !stops_.empty(); }
 
   void flush() {
     route(pend_);
@@ -879,6 +880,7 @@ struct ApiSink final : Sink {
     return !router.stopped();
   }
   bool cancelled() const override { return cancel_flag || (q && q->gone()); }
+  bool supports_async_delivery() const override { return !router.has_stops(); }
 
   json usage_json() const {
     json u = {{"prompt_tokens", usage.prompt},
