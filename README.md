@@ -1,17 +1,17 @@
 # AmpereXceed
 
-**English** · [한국어](README.ko.md) · [Hardware Profiles](profiles/ampere/README.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md) · [Ampere Pack Guide](docs/ARCH_FORK_GUIDE.md)
+**English** · [한국어](README.ko.md) · [Quality Guide](docs/QUALITY_GUIDE.md) · [Hardware Profiles](profiles/ampere/README.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md) · [Ampere Pack Guide](docs/ARCH_FORK_GUIDE.md)
 
 [![Target: NVIDIA Ampere sm_80 + sm_86](https://img.shields.io/badge/Target-NVIDIA%20Ampere%20sm__80%20%2B%20sm__86-76B900.svg)](#scope--hardware-targets)
 [![CUDA](https://img.shields.io/badge/CUDA-12.9%20%7C%2013.x-blue.svg)](#1-build)
-[![Verified: A100 SXM4 + RTX 3060](https://img.shields.io/badge/Verified-A100%20SXM4%20%2B%20RTX%203060%2012GB-0D9488.svg)](#verified-hardware-benchmarks)
+[![Verified: A100 + RTX 3090 + RTX 3060](https://img.shields.io/badge/Verified-A100%20%2B%20RTX%203090%20%2B%20RTX%203060-0D9488.svg)](#verified-hardware-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **AmpereXceed** is a standalone C++20/CUDA inference engine forked from **CUDAXceed** and specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **NVIDIA A100 (40/80 GB PCIe & SXM4 NVLink)**, **Fully-Unlocked NVIDIA CMP 170HX (64/80 GB HBM2e)**, and **Consumer/Workstation RTX 30-Series / A40 / A6000** — running **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next 125.7B** and **Qwen4-35B-A3B**) with first-class **FITQ-128** (`FITQ_T2..T5`) quantization, **Native MTP / DFlash2 / DMTP** speculative decoding, **AVX2 rotated-activation CPU expert lane** for offload cards, prompt-aware `--lang-guard`, and an OpenAI/Ollama-compatible HTTP server.
 
-> **Verified Status (`v0.3.2`)**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× NVIDIA RTX 3090 24GB (350 W, Linux, CUDA 12.9 `sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`.
+> **Verified Status (`v0.4.0`)**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× NVIDIA RTX 3090 24GB (350 W, Linux, CUDA 12.9 `sm_80+sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, CTest `13/13 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`, live Korean/English OOB foreign leaks **`0`**.
 >
-> **v0.3.2 Highlights**: **Bit-Exact Fast Grammar-Guided JSON** (`+10.2–16.2%` via `is_allowed()` + Lazy Greedy Grammar Walk — `337.8 tok/s` on RTX 3090 `4.2bpw`, `96.7%` of Free JSON), **Same-GPU `DMTP` Direct Zero-Copy Default** (`+9–23%` on `T=0.7` lossless sampling — `470.2 tok/s` KO Code on RTX 3090 `4.2bpw`), **RTX 3090 24GB Verified `657.2 tok/s` strict lossless / `9,007 tok/s` `4K pf_hi` prefill**, plus **DFlash2 `M=32` / Dynamic Low-VRAM Pareto Suite / `KvMode::Q4` / `sm_86+` Zero-cuBLAS Prefill**.
+> **v0.4.0 Highlights**: **5 Quality & Precision Fixes** (safe OOB sampling `T=0.7/top_p=0.95/top_k=20/min_p=0.05` cutting foreign leaks `292 → 0`, clean `Q8→FP16`/cuBLAS prefill default, exact FP32-Q `--kv i8`, strictly lossless `--mode default` greedy verify, `VX_AUTO_VRAM_PLAN=lossless` + [Quality Guide](docs/QUALITY_GUIDE.md)), **Unified `sm_80+` `pf_hi` OOB Prefill** (`2.64×` OOB on RTX 3090 `7,715 tok/s` / `9,163` opt-in; `+87%` on RTX 3060 `2,843 tok/s`), **SM-Aware Grouped-MoE FITQ & S3 Route Fusion** (`+39–49%` `T=0.7` Prose, RTX 3090 `C2 907.2 / C4 895.5 / C8 832.6 tok/s`, RTX 3060 `2.2bpw` `C8 1,032.3 / 1,126.7 tok/s`), **OOB Lightweight `DMTP` Diet** (`-426 MB` VRAM, `5.1bpw` KO Code `T=0.7` `+24.1%`), **Dynamic `slot_lend`**, **Unified `--mode exact|lossless|reproducible|default|fast` + `--route-tau`**, and **`5.5×` Faster 9-TU Parallel CUDA Builds**.
 
 ---
 
@@ -50,37 +50,38 @@ All decode numbers below follow the standardized **`sparkDash (EN)` + `sparkDash
 
 ### 2. Consumer Flagship Ampere — 1× NVIDIA RTX 3090 24GB (`sm_86`, 350 W, Linux, PCIe 4.0 x16)
 
-Measured on `v0.3.2` (`sparkDash EN + KO`, Best-of-3 excl. warmup, `f16 KV`, `invariance_mismatches = 0`, `exactly-once violations = 0`). `4.2bpw` runs **100.0% All-VRAM** (`misses = 0.0`, `4.2 GB` spare); `5.1bpw` holds **90.3% (`slots=8`) / 98.0% (`slots=2`) / 99.6% (prefill)** of routed experts in VRAM.
+Measured on **`v0.4.0`** (`sparkDash EN + KO`, Best-of-3 excl. warmup, **100% OOB strict lossless default** `relax_r=0.00`, `f16 KV`, `gpu-kcheck 0 fail`, `invariance_mismatches = 0`, live KO/EN quality audit **`0` foreign leaks**). `4.2bpw` runs **100.0% All-VRAM** (`misses = 0.0`); `5.1bpw` holds **93.6–93.8% (`slots=8`, OOB Lightweight DMTP `q4=2`) / 99.6% (prefill)** of routed experts in VRAM.
 
-#### Qwen4-35B-A3B (`VX-Qwen4-35B-A3B-KO-FITQ`, `4.2bpw` / `5.1bpw`, `B=16` DFlash2 & DMTP)
-| Workload (`sparkDash EN / KO`) | `4.2bpw` (`100%` VRAM) | `5.1bpw` (`90.3–98.0%` VRAM) | Notes |
+#### Qwen4-35B-A3B (`VX-Qwen4-35B-A3B-KO-FITQ`, `4.2bpw` / `5.1bpw`, `B=16` DFlash2 & OOB Lightweight DMTP)
+| Workload (`sparkDash EN / KO`, OOB Lossless) | `4.2bpw` (`100%` VRAM) | `5.1bpw` (`93.6–99.6%` VRAM) | Notes |
 |---|---:|---:|---|
-| **EN Struct (`T=0.0`, `--no-relax`)** | **657.2 tok/s** *(TTFT 51 ms)* | **562.7 tok/s** *(TTFT 60 ms)* | Strict lossless (`E[τ]=9.48`, `94.3%` of 1× A100) |
-| **KO Struct (`T=0.0`)** | **651.3 tok/s** *(TTFT 67 ms)* | **559.9 tok/s** *(TTFT 79 ms)* | `5.1bpw` `--slots 2`: `566.1 tok/s` (`med 564.2`) |
-| **EN / KO Code (`T=0.0`)** | **605.9 / 570.8 tok/s** | **498.8 / 493.5 tok/s** | `E[τ]=8.1–8.3`; Native MTP `388.7 / 339.9` |
-| **EN / KO Prose (`T=0.0`)** | **286.3 / 218.5 tok/s** | **269.0 / 239.7 tok/s** | Native MTP EN `281.6 / 249.5 tok/s` |
-| **EN / KO Free JSON (`T=0.0`)** | **349.4 / 468.7 tok/s** | **300.6 / 433.8 tok/s** | Unconstrained JSON |
-| **EN / KO Guided JSON (`T=0.0`)** | **337.8 / 336.0 tok/s** | **275.5 / 320.0 tok/s** | Bit-exact GBNF (`+10.2–16.2%` in `v0.3.2`) |
-| **EN / KO Code (`T=0.7` Lossless)** | **423.9 / 470.2 tok/s** | **370.2 / 352.3 tok/s** | Same-GPU `DMTP B=16` (`+15.2%` KO in `v0.3.2`) |
-| **EN / KO Prose (`T=0.7` Lossless)** | **180.2** *(D2)* · **171.3 / 148.6** *(DMTP)* | **157.2** *(D2)* · **154.3 / 153.8** *(DMTP)* | `DMTP` direct mode `+9.1–22.8%` in `v0.3.2` |
-| **Multi-Request `C2 / C4 / C8` Struct** | **886.2 / 868.0 / 812.5 tok/s** | **770.1 / 751.1 / 712.9 tok/s** | Overlap-dec (`C2` steady `807.7 / 697.9 tok/s`) |
-| **Pure Prefill `4K` (`pf_hi` / std)** | **9,007** *(2,921)* tok/s *(0.46 s)* | **7,968** *(2,716)* tok/s *(0.51 s)* | **`3.08× / 2.93×`** `sm_86` IMMA/QSA speedup |
-| **Pure Prefill `16K` / `32K` (`pf_hi`)** | **8,039 / 7,789 tok/s** *(2.04 / 4.21 s)* | **7,245 / 7,044 tok/s** *(2.26 / 4.65 s)* | `vx-prefill`, `f16 KV`, `0 failure(s)` |
+| **EN Struct (`T=0.0`, OOB lossless)** | **636.6 tok/s** *(TTFT 52 ms)* | **544.0 tok/s** *(TTFT 62 ms)* | `relax=0` default OOB (`DMTP` 5.1bpw `483.0 tok/s`) |
+| **KO Struct (`T=0.0`, OOB lossless)** | **639.3 tok/s** *(TTFT 67 ms)* | **541.6 tok/s** *(TTFT 81 ms)* | Strict lossless (`invariance = 0`) |
+| **EN / KO Code (`T=0.0`, OOB lossless)** | 493.6 / **605.0 tok/s** | 487.3 / **514.1 tok/s** | KO Code **`+6.0% / +4.2%`** vs `v0.3.2` |
+| **EN / KO Prose (`T=0.0`, OOB lossless)** | 222.9 / **230.8 tok/s** | 243.7 / 214.2 tok/s | KO Prose `4.2bpw` **`+5.6%`** vs `v0.3.2` |
+| **EN Free JSON (`T=0.0`)** | **393.2 tok/s** *(TTFT 80 ms)* | **333.4 tok/s** *(TTFT 96 ms)* | **`+12.5% / +10.9%`** vs `v0.3.2` |
+| **EN / KO Guided JSON (`T=0.0`)** | **370.2 / 356.5 tok/s** | **308.1 / 326.8 tok/s** | Bit-exact GBNF (**`+9.6% / +11.8%` EN**) |
+| **EN / KO Code (`T=0.7` Lossless `DMTP`)** | **462.3 / 526.3 tok/s** | **347.8 / 437.1 tok/s** | **`+9.1% / +11.9%`** (`4.2bpw`), **`+24.1%` KO** (`5.1bpw` OOB diet) |
+| **EN / KO Prose (`T=0.7` Lossless)** | **263.1 / 202.4** *(D2)* · **239.0 / 221.1** *(DMTP)* | **227.5 / 190.6 tok/s** *(DMTP OOB)* | **`+39.5% ~ +48.8%`** vs `v0.3.2`! |
+| **Multi-Request `C2 / C4 / C8` Struct** | **907.2 / 895.5 / 832.6 tok/s** | **716.4 / 741.6** *(C2/C4)* | Overlap-dec (`4.2bpw` `C2` steady **`863.0`**, **`+6.8%`**; all 3 records!) |
+| **Pure Prefill `4K` OOB (`Q8→FP16` / `MODE=2`)** | **7,715** *(9,163)* tok/s *(0.53 s)* | **6,904** *(8,005)* tok/s *(0.59 s)* | **`2.64× / 2.54×`** OOB vs `v0.3.2` (`2×` lower KL than FWHT) |
+| **Pure Prefill `16K` / `32K` OOB** | **6,992 / 6,819 tok/s** *(8,160 / 7,909)* | **6,377 / 6,248 tok/s** *(7,302)* | `vx-prefill`, `f16 KV`, `0 failure(s)` |
 
 ### 3. Consumer Ampere Offload — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
 
-Zero tuning flags required (100% out-of-the-box default). Features WDDM non-paging headroom guards and an **8-wide AVX2 rotated-activation `FITQ_T2..T5` CPU expert lane** (`210.9 us/row` on `FITQ_T4`, `11.9×` faster than scalar FWHT, `0` skipped chunks across `>1.1M` chunks).
+Measured on **`v0.4.0`** with zero tuning flags (**100% OOB strict lossless default** `relax_r=0.00`, `f16 KV`, live KO/EN quality audit **`0` foreign leaks**). Features WDDM non-paging headroom guards, Rung 2 target-lossless `DFlash2 Q4=2` + OOB Lightweight `DMTP`, and an **8-wide AVX2 rotated-activation `FITQ_T2..T5` CPU expert lane** (`210.9 us/row` on `FITQ_T4`, `11.9×` faster than scalar FWHT).
 
 #### Qwen4-35B-A3B `FITQ-4.2bpw` (`32.03 GB` model on `12 GB` VRAM, `f16 KV`)
-| Workload (`sparkDash EN / KO`) | `DFlash2` OOB (`relax` / `--no-relax`) | `@embedded MTP` OOB (`relax` / `--no-relax`) | `T=0.7` Lossless (`D2` / `MTP`) |
-|---|---:|---:|---:|
-| **EN / KO Struct (`1→200`)** | **252.2 / 242.8** *(strict 245.6 / 241.0)* | 143.5 / 146.5 *(strict 148.0 / 144.9)* | **208.5 / 208.5** · 124.9 / 121.5 |
-| **EN / KO Code (`binary_search`)** | **171.5 / 165.6** *(strict 131.4 / 164.8)* | 113.5 / 126.5 *(strict 120.7 / 123.1)* | **114.6 / 137.9** · 100.6 / 102.6 |
-| **EN / KO Prose (`hash map`)** | 90.9 / 89.5 *(strict 83.9 / 76.8)* | **102.4 / 100.5** *(strict 95.3 / 92.0)* | 67.2 / 69.0 · **69.9 / 82.3** |
-| **EN / KO JSON Free / Guided** | **126.4–149.4** / **131.1–115.7** | 121.7–125.3 / 100.0–98.7 | `invariance_mismatches = 0` |
-| **Multi-Request `C2` (`N=2`, MTP OOB)** | — | **219.1** (Struct) / **164.3 tok/s** (Code) | `109.5` / `82.2 tok/s/user` |
-| **Pure Prefill `4K` / `16K` (`f16 KV`)** | **`4K` `1,520.1 tok/s`** (`2.71 s`) | **`16K` `1,469.8` → `1,639.5 tok/s`** (`pf_far`, `10.01 s`) | `H2D 13.11 GB/s`, `GPU waited 0.000 s` |
+| Workload (`sparkDash EN / KO`, OOB Lossless) | `DFlash2` OOB (`T=0.0` lossless) | OOB Lightweight `DMTP` | Gain vs `v0.3.2` strict lossless |
+|---|---:|---:|---|
+| **EN / KO Struct (`1→200`)** | **255.0 / 256.3 tok/s** *(TTFT 155 ms)* | **231.6 tok/s** *(EN Struct)* | **`+3.8% / +6.3%`** (`DMTP` `-426 MB` VRAM OOB) |
+| **EN / KO Code (`binary_search`)** | **157.8 / 218.7 tok/s** | — | **`+20.1% / +32.7%`** |
+| **EN / KO Prose (`hash map`)** | **99.8 / 83.5 tok/s** | — | **`+19.0% / +8.7%`** |
+| **EN Free JSON / EN·KO Guided JSON** | **159.4** / **151.6 · 167.0 tok/s** | — | **`+26.1%`** Free / **`+15.6% · +44.3%`** Guided |
+| **EN / KO Prose (`T=0.7` Lossless)** | **90.0 tok/s** *(EN)* | **90.8 / 78.8 tok/s** | **`+34.0% / +35.0%`** EN, **`+14.1%`** KO |
+| **Pure Prefill `4K` / `16K` OOB (`f16 KV`)** | **`4K` `2,843.1 tok/s`** *(1.44 s)* | **`16K` `2,658.4 tok/s`** *(6.16 s)* | **`+87.0% / +80.9%`** OOB (`H2D 13.0 GB/s`, `0 fail`) |
 
+- **Multi-Request `C8` on 12 GB (`FITQ-2.2bpw` OOB, 8 concurrent users)**: **`1,032.3 tok/s` steady (`129.0 tok/s/user`, `1,126.7 tok/s` overlap-dec)** — breaking `1,000+ tok/s` on a single consumer RTX 3060 12 GB!
 - **Additional FITQ Tiers Verified on RTX 3060 12GB (`@embedded MTP` OOB, `EXIT=0`)**:
   - `FITQ-2.2bpw` (`FITQ_T2`, `73.5%` VRAM-resident): **EN/KO Struct `188.1 / 187.1`**, **Code `159.1 / 167.3`**, **Prose `100.8 / 106.1 tok/s`** (`TTFT 170 ms`, CPU chunk `152.3 us/row`).
   - `FITQ-5.1bpw` (`FITQ_T5`): **EN/KO Struct `138.4 / 137.1`**, **Code `98.0 / 102.3`**, **Prose `85.5 / 74.4 tok/s`** (CPU chunk `235.9 us/row`).

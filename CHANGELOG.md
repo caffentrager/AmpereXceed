@@ -4,6 +4,38 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.4.0] - 2026-12-17
+
+### Quality-First Precision Hardening (0 Foreign Leaks OOB), Unified `sm_80+` Prefill & Decode Kernels, OOB Lightweight `DMTP`, Dynamic `slot_lend`, 5.5× Faster Builds & Unified `--mode lossless|fast` (#20–#27)
+- **5 Root-Cause Generation Quality & Precision Fixes (`src/serve/{cli,gpu_backend}.cpp`, `src/arch/ampere/{pf_imma_sm86,pf_attn_gdn_sm86}.cu`, `src/kern/dense_ops.cuh`, `src/spec/tree_ops.cuh`, `src/plan/vram_budget.cpp`, `docs/QUALITY_GUIDE{,.ko}.md`, #27)**:
+  - **Safe API Default Sampling**: Changed `vx serve` / `vx chat` defaults from unfiltered `T=1.0, top_p=1.0, top_k=0, min_p=0.0` to **`T=0.7, top_p=0.95, top_k=20, min_p=0.05`** (100% overridable via CLI or per-request JSON). Verified on live Korean + English audits: `4.2bpw` OOB foreign-script leaks dropped **`292 → 0`** (RTX 3060 & RTX 3090 `cjk=0, cyr=0, oth=0, fffd=0`), `2.2bpw` OOB dropped **`580 → 24`** (**`0`** with `--lang-guard auto`).
+  - **Clean `Q8_0→FP16` / cuBLAS FP32-acc Dense Prefill Default**: Switched `pf_imma_sm86.cu` default `VX_PF_Q8_MODE` from `2` (BF16 FWHT-128 per-row INT8, 512-pos KL `0.0744 / p99 1.14`) to **`1` (Exact `Q8_0→FP16` HMMA, KL `0.0415 / p99 0.547`)** on `sm_86+` and **cuBLAS FP16→FP32-acc** on `sm_80` (keeping `VX_PF_Q8_MODE=2` as opt-in for peak prefill benchmarks: `9,163.3 tok/s` 4K on RTX 3090).
+  - **Exact FP32/FP16 `Q × dequant(K_i8)` for `--kv i8`**: Removed `dp4a Q-INT8` double quantization in decode (`dense_ops.cuh`), speculative verify (`tree_ops.cuh`), and default prefill (`pf_attn_gdn_sm86.cu`), restoring full consistency with `ops.cuh` and achieving **`0` foreign leaks** on RTX 3090 `--kv i8`.
+  - **Strictly Lossless `--mode default` Greedy Verify (`relax=0`)**: Moved default-on greedy relaxed acceptance (`R=0.30, prose=0.10`) out of `--mode default` into **`--mode fast`** (or explicit `--relax 0.30` / `VX_DEFAULT_RELAX=1`).
+  - **`VramBudget` Quality Guard**: Raised Rung 3 `kv_f16_share` threshold (`0.08 → 0.14`) so 20–24 GB long-context runs preserve `f16 KV`, and added **`VX_AUTO_VRAM_PLAN=lossless`** (retains target-lossless Rung 1–2 drafter/staging reclamation while blocking all automatic KV/dense/head downgrades).
+  - Added bilingual **[Quality & Troubleshooting Guide](docs/QUALITY_GUIDE.md)** ([한국어](docs/QUALITY_GUIDE.ko.md)).
+- **M1 — 9-TU Parallel No-RDC CUDA Build Split (`CMakeLists.txt`, `src/gpu/engine*.cu`, #20)**:
+  - Split monolithic `engine.cu` / `engine_kcheck.cu` into 9 parallel No-RDC CUDA translation units, cutting full builds **`~5.5×`** (`35–47 min → 6.75–8.85 min` even for dual-arch `sm_80+sm_86`).
+- **M2 — Lossless `DFlash2 Q4=2` Rung 2 + Offload-Aware Adaptive Verify Depth (`src/plan/vram_budget.cpp`, `src/spec/{dmtp_policy.{h,cpp},dflash2_cuda.cu}`, #21, #27)**:
+  - Promoted target-lossless `DFlash2 Q4=2` into Rung 2 (`cur_cov < 0.75`, keeping 128K multilingual vocab) and added offload-isolated `DmtpBucketEwma` (smoothly calibrated for S3 PCIe offload while preserving rock-steady All-VRAM RTX 3090 / A100 stability).
+- **M3 — Dynamic Idle-Slot VRAM Lending (`slot_lend`) (`src/serve/sched.{h,cpp}`, `src/gpu/kv_pool.{h,cpp}`, #22)**:
+  - Dynamically lends idle request KV page tails (`KvPagePool::lent_tail_lo` + `reclaim_lent_cb`) to S3 dynamic expert caches and reclaims cleanly on demand before concurrent slot activation.
+- **M4 & M4.5 — Audited `pf_hi` OOB Default & `sm_80+` Prefill Unification (`src/arch/ampere/`, `src/prefill/`, #23, #24, #27)**:
+  - Promoted audited `pf_hi` to `Mode::Default` across `sm_80+` (A100 / CMP 170HX / RTX 30·40·50) while strictly preserving 2-limb `hilo` in `exact`/`lossless`/`reproducible`/`--disable pf_hi`.
+  - Unified `sm_80` (A100 / CMP 170HX) across Stage A5.2 FITQ IMMA, fused `hc_q8s_up_mix` (`mma.f32.f16`), and `Br=2` sorted-union sparse QSA (`mma.f32.f16`) without FP16-acc downgrades.
+  - Verified OOB Pure Prefill (clean `Q8→FP16` HMMA default, `0 fail`): RTX 3090 `4.2bpw` **`7,714.9 / 6,992.2 / 6,818.9 tok/s`** (`4K/16K/32K`, **`2.64×`** vs v0.3.2 OOB `2,921`; opt-in `VX_PF_Q8_MODE=2`: **`9,163.3 / 8,160.0 / 7,908.6 tok/s`**), `5.1bpw` **`6,903.8 / 6,376.6 / 6,248.4 tok/s`**; RTX 3060 `4.2bpw` **`2,843.1 / 2,658.4 tok/s`** (`4K/16K`, **`+87.0% / +80.9%`** vs v0.3.2 OOB).
+- **M5 — S3 Route-Plan Fusion & SM-Aware `R=1..31` Grouped-MoE FITQ Tiles (`src/kern/fitq_hc3.cuh`, `src/offload/`, #25, #27)**:
+  - Fused inline `shg` + 16-warp `FitqAct128` quant into S3 `k_route_plan` (`-120` launches/window), fused `prep_fitq_kernel`, added SM-aware `fitq_amp_nc_for_rows` (`R<=8 -> NC=2`, `R=9..31 -> NC=8` on `<=48` SMs / `NC=4, gy=96/128` on `>48` SMs RTX 3090/A100), and 128T `flat_hbuf_to_hq`.
+  - Verified on RTX 3090 350W `4.2bpw`: **`C2 907.21` (steady `863.01`, `+6.8%`), `C4 895.48` (`+3.2%`), `C8 832.61` (`+2.5%`)**, `DMTP T=0.7` EN/KO Code **`462.27 / 526.26`** (`+9.1% / +11.9%`), EN/KO Prose **`238.98 / 221.11`** (`+39.5% / +48.8%`), DFlash2 EN Prose `T=0.7` **`263.12`** (`+46.0%`), KO Code `T=0.0` **`605.02`** (`+6.0%`), EN/KO Guided JSON **`370.23 / 356.53`** (`+9.6% / +6.1%`).
+  - Verified on RTX 3060 12 GB OOB: `4.2bpw` DFlash2 EN/KO Code **`157.80 / 218.68`** (`+20.1% / +32.7%`), EN/KO Prose **`99.80 / 83.50`** (`+19.0% / +8.7%`), EN/KO Guided JSON **`151.59 / 167.01`** (`+15.6% / +44.3%`), `2.2bpw` **`C8 1,032.30 tok/s` steady (`1,126.68` overlap-dec)**.
+- **M6 — Safe `pf_slots + ws_lend` Coexistence & OOB Lightweight `DMTP` Diet (`src/offload/`, `src/plan/vram_budget.{h,cpp}`, `src/serve/gpu_backend.cpp`, #26)**:
+  - Enabled safe `pf_slots + ws_lend` coexistence (`pf_transient > 0` + `pf_min_prec=0.20` gate, RTX 3060 `R=1 +41.6%`) and added target-lossless OOB Lightweight `DMTP` diet (`main-head=1`, `mtp_rows=4/8`, `mtp_resident=96/256`, `dflash2 q4=2`, `-426 MB` Native MTP VRAM): RTX 3090 `5.1bpw` `T=0.7` KO Code **`437.08` (`+24.1%`)**, EN/KO Prose **`227.52 / 190.58`** (`+47.5% / +23.9%`); RTX 3060 `4.2bpw` EN Struct **`231.59`**, EN/KO Prose `T=0.7` **`90.75 / 78.76 tok/s`**.
+- **VoltaXceed Backports (`PRs #34, #36–#39`, #27)**:
+  - Unified `--mode exact|lossless|reproducible|default|fast` (`VX_MODE`, `src/serve/selection_opts.h`, `--mode lossless` supporting FITQ/NL4 `kcheck_compat` on `sm_80`/`sm_86`), `--route-tau` (`pf_route_tau_drop_kernel` + `tau_drop_slot`), `--pf-far-topk`/`--pf-far-near`/`--pf-lastdead`, offload `chain7/chain6` MTP burst depth, and `relax_tests_kernel` `want_pmax` certainty guard.
+  - Verified Host & CUDA `sm_86` & Linux `sm_80+sm_86` `13/13` CTest PASS (`-DVX_WERROR=ON`, `PASS 45`), `gpu-kcheck 0 failure(s)`, `invariance 0 mismatch(es)`.
+
+---
+
 ## [0.3.2] - 2026-12-16
 
 ### Same-GPU `DMTP` Direct Zero-Copy Mode (+9–23% `T=0.7`), Bit-Exact Fast Grammar-Guided JSON (+10–16%) & Verified RTX 3090 24 GB (350 W) Benchmarks (#19)
