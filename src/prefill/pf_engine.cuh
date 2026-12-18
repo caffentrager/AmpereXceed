@@ -62,9 +62,10 @@ static bool pf_far_default_on() {
   const char* s = std::getenv("VX_PF_FAR");
   return s && *s && std::atoi(s) > 0;
 }
-static bool pf_lastdead_env() {
+static int pf_lastdead_env() {
   const char* s = std::getenv("VX_PF_LASTDEAD");
-  return s && *s && std::atoi(s) > 0;
+  if (!s || !*s) return -1;
+  return std::atoi(s) > 0 ? 1 : 0;
 }
 void register_prefill(Registry& reg) {
   kern::register_s4_prefill_entries(reg, kPfRmax, pf_far_default_on(), pf_hi_default_on());
@@ -145,6 +146,7 @@ struct PfPipe {
 struct PfTpEp {
   int world = 0;
   int logit_rows = 1;
+  bool allow_last_dead = false;
   std::mutex m;
   std::condition_variable cv;
   int arrived = 0;
@@ -193,6 +195,117 @@ struct Prefiller::Impl {
   int pp_k = -1;
   int pp_rank = 0;
   bool pp_is_sender = true;
+  // Persistent NUMA-local pinned host staging buffers for PP/Hybrid host_link hops (freed on release_resources()).
+  float* pp_h_stage[2] = {nullptr, nullptr};
+  size_t pp_h_stage_bytes[2] = {0, 0};
+  // Persistent NUMA-local pinned host staging buffers for TP+EP / Hybrid host_link collectives (freed on release_resources()).
+  struct TpEpHostStaging {
+    int world = 0;
+    int numa_dev = -1;
+    size_t y_cap = 0, h_cap = 0, tl_cap = 0, mc_cap = 0, mw_cap = 0, ms_cap = 0;
+    float* ybuf[kPfTpMaxWorld][2] = {};
+    float* red[2] = {};
+    int32_t* meta_ch[2] = {};
+    float* meta_wt[2] = {};
+    float* meta_sg[2] = {};
+    float* hyper = nullptr;
+    float* term_logits = nullptr;
+    void cleanup() {
+      for (int k = 0; k < kPfTpMaxWorld; ++k)
+        for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(ybuf[k][s]);
+      for (int s = 0; s < 2; ++s) {
+        (void)s7track::numa_pinned_free_t(red[s]);
+        (void)s7track::numa_pinned_free_t(meta_ch[s]);
+        (void)s7track::numa_pinned_free_t(meta_wt[s]);
+        (void)s7track::numa_pinned_free_t(meta_sg[s]);
+      }
+      (void)s7track::numa_pinned_free_t(hyper);
+      (void)s7track::numa_pinned_free_t(term_logits);
+      world = 0;
+      numa_dev = -1;
+      y_cap = h_cap = tl_cap = mc_cap = mw_cap = ms_cap = 0;
+    }
+    void detach() {
+      for (int k = 0; k < kPfTpMaxWorld; ++k)
+        for (int s = 0; s < 2; ++s) ybuf[k][s] = nullptr;
+      for (int s = 0; s < 2; ++s) {
+        red[s] = nullptr;
+        meta_ch[s] = nullptr;
+        meta_wt[s] = nullptr;
+        meta_sg[s] = nullptr;
+      }
+      hyper = nullptr;
+      term_logits = nullptr;
+      world = 0;
+      numa_dev = -1;
+      y_cap = h_cap = tl_cap = mc_cap = mw_cap = ms_cap = 0;
+    }
+    void ensure(int n_world, size_t y_elems, size_t h_elems, size_t tl_elems,
+                size_t mc_elems, size_t mw_elems, size_t ms_elems, int dev) {
+      if (numa_dev != -1 && numa_dev != dev) cleanup();
+      numa_dev = dev;
+      if (world != n_world || y_cap < y_elems) {
+        for (int k = 0; k < kPfTpMaxWorld; ++k)
+          for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(ybuf[k][s]);
+        for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(red[s]);
+        y_cap = 0;
+        world = n_world;
+        for (int k = 0; k < n_world; ++k) {
+          VX_CK(s7track::numa_pinned_alloc_t(&ybuf[k][0], y_elems, dev));
+          VX_CK(s7track::numa_pinned_alloc_t(&ybuf[k][1], y_elems, dev));
+        }
+        for (int s = 0; s < 2; ++s) VX_CK(s7track::numa_pinned_alloc_t(&red[s], y_elems, dev));
+        y_cap = y_elems;
+      }
+      if (mc_cap < mc_elems) {
+        for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(meta_ch[s]);
+        mc_cap = 0;
+        for (int s = 0; s < 2; ++s) VX_CK(s7track::numa_pinned_alloc_t(&meta_ch[s], mc_elems, dev));
+        mc_cap = mc_elems;
+      }
+      if (mw_cap < mw_elems) {
+        for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(meta_wt[s]);
+        mw_cap = 0;
+        for (int s = 0; s < 2; ++s) VX_CK(s7track::numa_pinned_alloc_t(&meta_wt[s], mw_elems, dev));
+        mw_cap = mw_elems;
+      }
+      if (ms_cap < ms_elems) {
+        for (int s = 0; s < 2; ++s) (void)s7track::numa_pinned_free_t(meta_sg[s]);
+        ms_cap = 0;
+        for (int s = 0; s < 2; ++s) VX_CK(s7track::numa_pinned_alloc_t(&meta_sg[s], ms_elems, dev));
+        ms_cap = ms_elems;
+      }
+      if (h_elems > 0 && (!hyper || h_cap < h_elems)) {
+        (void)s7track::numa_pinned_free_t(hyper);
+        h_cap = 0;
+        VX_CK(s7track::numa_pinned_alloc_t(&hyper, h_elems, dev));
+        h_cap = h_elems;
+      }
+      if (tl_elems > 0 && (!term_logits || tl_cap < tl_elems)) {
+        (void)s7track::numa_pinned_free_t(term_logits);
+        tl_cap = 0;
+        VX_CK(s7track::numa_pinned_alloc_t(&term_logits, tl_elems, dev));
+        tl_cap = tl_elems;
+      }
+    }
+  };
+  TpEpHostStaging tpep_h_stage;
+  float* ensure_pp_h_stage(int idx, size_t need_bytes) {
+    if (idx < 0 || idx > 1 || need_bytes == 0) return nullptr;
+    if (pp_h_stage[idx] && pp_h_stage_bytes[idx] >= need_bytes) return pp_h_stage[idx];
+    if (pp_h_stage[idx]) {
+      (void)s7track::numa_pinned_free_t(pp_h_stage[idx]);
+      pp_h_stage_bytes[idx] = 0;
+    }
+    const size_t n_floats = (need_bytes + sizeof(float) - 1) / sizeof(float);
+    VX_CK(s7track::numa_pinned_alloc_t(&pp_h_stage[idx], n_floats, I.cfg.device));
+    pp_h_stage_bytes[idx] = n_floats * sizeof(float);
+    return pp_h_stage[idx];
+  }
+  void detach_pp_h_stage() {
+    pp_h_stage[0] = pp_h_stage[1] = nullptr;
+    pp_h_stage_bytes[0] = pp_h_stage_bytes[1] = 0;
+  }
   PfTpEp* tpep = nullptr;  // TP+EP lockstep prefill coordinator (non-null during run_hch_prefill_tpep)
   PfTpEpView tpep_view{};
   uint64_t tpep_seq = 0, tpep_lseq = 0;
@@ -262,7 +375,7 @@ struct Prefiller::Impl {
   float *qn = nullptr, *tlo = nullptr, *samp = nullptr;
   int samp_stride = 0;
   int32_t *icnt = nullptr, *ineed = nullptr;
-  uint4* cand = nullptr;
+  int2* cand = nullptr;
   unsigned* iflag = nullptr;
   std::vector<int> conv;  // [request slot][QSA layer] blocks already in the fp16 store (this run)
   // MoE plan
@@ -629,6 +742,11 @@ struct Prefiller::Impl {
       if (ptr) (void)cudaFreeHost(ptr);
       ptr = nullptr;
     }
+    for (int k = 0; k < 2; ++k) {
+      if (pp_h_stage[k]) (void)s7track::numa_pinned_free_t(pp_h_stage[k]);
+      pp_h_stage_bytes[k] = 0;
+    }
+    tpep_h_stage.cleanup();
     try { kern::release_qsa_select_scratch(I.cfg.device, cs); } catch (...) {}
     if (cs) (void)cudaStreamDestroy(cs);
     if (ks) (void)cudaStreamDestroy(ks);
@@ -703,6 +821,29 @@ struct Prefiller::Impl {
     else
       pf_qsa_scores_kernel<16><<<dim3((nb + 15) / 16, (nr + 15) / 16), 256, pf_score_smem(16), cs>>>(
           rb, nr, I.d_slots, I.P, ql, iqr, d_qsa, scores, D.max_blocks, need);
+  }
+  void launch_pf_idx_certified(const exec::Row* rb, int n_rows, int nb_max, int ql, const float* iqr, const Dims& D_qsa) {
+    pf_idx_q16_kernel<<<n_rows, 128, 0, cs>>>(iqr, n_rows, D_qsa, q16, qn, iflag);
+    VX_CK(cudaMemsetAsync(icnt, 0, sizeof(int32_t) * static_cast<size_t>(n_rows), cs));
+    const int ns = (nb_max + kIdxStride - 1) / kIdxStride;
+    const int eff_rank = idx_eff_rank(D_qsa.ix_top_blocks);
+    const unsigned gx = static_cast<unsigned>((n_rows + 63) / 64);
+    if (ns >= eff_rank) {
+      const int ts = (ns + 31) / 32;
+      pf_idx_gemm_kernel<true><<<dim3(gx, static_cast<unsigned>(std::min(ts, 160))), 256, 0, cs>>>(
+          rb, n_rows, I.d_slots, ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, ts);
+    }
+    pf_idx_thresh_kernel<<<n_rows, 256, 0, cs>>>(rb, n_rows, samp, samp_stride, tlo, D_qsa.ix_top_blocks, iflag + 1);
+    const int tm = (nb_max + 31) / 32;
+    pf_idx_gemm_kernel<false><<<dim3(gx, static_cast<unsigned>(std::min(tm, 160))), 256, 0, cs>>>(
+        rb, n_rows, I.d_slots, ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, tm);
+    pf_idx_select_kernel<<<n_rows, 256, 0, cs>>>(rb, n_rows, I.d_slots, I.P, ql, ist, qn, iqr, tlo, icnt, cand, iflag,
+                                                 D_qsa, sel, n_sel, I.sel_stride, ineed, iflag + 1);
+    const unsigned fb_gy = static_cast<unsigned>(std::clamp((nb_max + 31) / 32, 1, 8));
+    pf_idx_scores_fb_kernel<<<dim3(static_cast<unsigned>(n_rows), fb_gy), 256, 0, cs>>>(
+        rb, n_rows, I.d_slots, I.P, ql, iqr, D_qsa, scores, D.max_blocks, ineed, iflag + 1);
+    pf_idx_select_fb_kernel<<<n_rows, 1024, 0, cs>>>(rb, n_rows, scores, ineed, D_qsa, sel, n_sel, I.sel_stride, iflag + 1);
+    VX_CK(cudaGetLastError());
   }
   void check_registry() {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
@@ -1168,8 +1309,8 @@ struct Prefiller::Impl {
       samp = alloc<float>(static_cast<size_t>(cfg.sel_rows) * samp_stride);
       icnt = alloc<int32_t>(cfg.sel_rows);
       ineed = alloc<int32_t>(cfg.sel_rows);
-      cand = alloc<uint4>(static_cast<size_t>(cfg.sel_rows) * kIdxCap);
-      iflag = alloc<unsigned>(1);
+      cand = alloc<int2>(static_cast<size_t>(cfg.sel_rows) * kIdxCap);
+      iflag = alloc<unsigned>(2);
     }
     // MoE plan
     cnt = alloc<int32_t>(D.n_expert);
@@ -1811,7 +1952,7 @@ struct Prefiller::Impl {
     VX_CK(cudaMemsetAsync(d_flags, 0, 8, cs));
     if (cfg.idx_tc) {
       conv.assign(I.reqs.size() * static_cast<size_t>(I.n_qsa), 0);
-      VX_CK(cudaMemsetAsync(iflag, 0, 4, cs));
+      VX_CK(cudaMemsetAsync(iflag, 0, 8, cs));
     }
     for (auto& r : reqs) {
       r.logits.clear();
@@ -2202,9 +2343,11 @@ struct Prefiller::Impl {
       }
     }
     const int cfg_ld = (cfg.last_dead >= 0) ? cfg.last_dead : I.cfg.sel.pf_lastdead;
-    const bool want_last_dead = (cfg_ld >= 0) ? (cfg_ld != 0) : (pf_lastdead_env() || I.cfg.sel.fast_preset);
+    const int env_ld = pf_lastdead_env();
+    const bool want_last_dead = (cfg_ld >= 0) ? (cfg_ld != 0) : (env_ld >= 0 ? (env_ld != 0) : true);
+    const bool stage_term_ok = tpep ? tpep->allow_last_dead : I.last_stage;
     R.last_dead_opt = want_last_dead && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
-                      I.last_stage && !tpep && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl &&
+                      stage_term_ok && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl &&
                       !R.any_d2_taps;
     for (auto& sb : R.subs) {
       if (R.last_dead_opt) {
@@ -2215,7 +2358,7 @@ struct Prefiller::Impl {
           const auto& pc = ps[k];
           const auto& rq = (*R.reqs)[pc.ri];
           int hch_first_tok = static_cast<int>(rq.tokens.size());
-          if (rq.hch.consume) {
+          if (rq.hch.consume || rq.hch.mtp_batch) {
             if (rq.hch.mtp_batch && rq.hch.mtp_batch->pools) {
               const auto& mp = *static_cast<const Pools*>(rq.hch.mtp_batch->pools);
               const int mtp_win_tok = mp.window_blocks > 0 ? (mp.window_blocks * D.ix_ratio) : 0;
@@ -2519,7 +2662,8 @@ struct Prefiller::Impl {
       uint64_t ar_seq = 0;
       int ar_slot = 0;
       const bool host_attn_fp16 = tpep && (tpep_view.host_mode != 0) && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
-      if (tpep) {
+      const bool qsa_kv_only = (w.kind != model::LayerKind::GDN) && R.last_dead_opt && (l == R.NL - 1) && (sb.ffn_n <= 0);
+      if (tpep && !qsa_kv_only) {
         ar_seq = ++tpep_seq;
         ar_slot = static_cast<int>(ar_seq & 1ull);
         attn_y = host_attn_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
@@ -2536,8 +2680,16 @@ struct Prefiller::Impl {
         prep_dense(mixed, D.H, D.H, n, PA, gdn_in_w, gdn_in_native, gdn_in_cublas, keep_mix_xhi);
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
-        gemm(w.alpha, PA, n, ab_a, D.v_heads);
-        gemm(w.beta, PA, n, ab_b, D.v_heads);
+        const bool ab_f32_pair = !pf_repro_or_exact() && !eff_hilo() &&
+                                 w.alpha.type == T_F32 && w.beta.type == T_F32 &&
+                                 !w.alpha.hc_q8s && !w.beta.hc_q8s &&
+                                 w.alpha.nrows == D.v_heads && w.beta.nrows == D.v_heads;
+        if (!ab_f32_pair ||
+            !pf_tpep_f32_pair_f16x(I.cfg.device, w.alpha.d, w.alpha.row_bytes, w.beta.d, w.beta.row_bytes,
+                                   PA.raw_x, PA.raw_ldx, n, D.v_heads, D.H, ab_a, D.v_heads, ab_b, D.v_heads, cs)) {
+          gemm(w.alpha, PA, n, ab_a, D.v_heads);
+          gemm(w.beta, PA, n, ab_b, D.v_heads);
+        }
         if (n >= 16 && pf_tpep_try_gdn_conv_ampere(I.cfg.device, I.cfg.card.cc_major, hk, rk, gk, I.d_slots, I.P, w.gl,
                                                    qkvb, w.conv_w, D, n, conv_out, cs)) {
           // Stage A4 Ampere fast GDN conv launched
@@ -2663,7 +2815,6 @@ struct Prefiller::Impl {
         gemm(w.out, PA, n, attn_y, D.H);
       } else {
         const int qq = D.q_heads * D.hd;
-        const bool qsa_kv_only = R.last_dead_opt && (l == R.NL - 1) && (sb.ffn_n <= 0);
         const int ffp32 = fast_fp32_math();
         const bool qsa_in_native = w_native_dense_ok(w.q) && w_native_dense_ok(w.k) &&
                                    w_native_dense_ok(w.v) && w_native_dense_ok(w.iq) &&
@@ -2681,6 +2832,7 @@ struct Prefiller::Impl {
           launch_pf_qsa_prep<true>(dim3(D.kv_heads + 1, n), cs, hk, rk, gk, I.d_slots, I.P, w.ql, qg, kb, vb, iqb, rkb, w.q_norm, w.k_norm, w.iq_norm, w.ik_norm, I.d_inv_freq, D, q_out, iq_out, ffp32);
           pf_qsa_ring_kernel<<<sb.ng, 128, 0, cs>>>(grk, I.d_slots, I.P, w.ql, rkb, D);
           VX_CK(cudaGetLastError());
+          if (k < static_cast<int>(R.sp_dirty.size())) R.sp_dirty[k] = 0;
           stamp(R.stamp_i);
           stamp(R.stamp_i);
           stamp(R.stamp_i);
@@ -2748,24 +2900,7 @@ struct Prefiller::Impl {
               pf_idx_p16_kernel<<<((bk.nb - cv) * 32 + 255) / 256, 256, 0, cs>>>(I.d_slots, bk.req, I.P, w.ql, cv, bk.nb, D, ist, iflag);
               cv = bk.nb;
             }
-            pf_idx_q16_kernel<<<bk.n, 128, 0, cs>>>(iqr, bk.n, D, q16, qn, iflag);
-            VX_CK(cudaMemsetAsync(icnt, 0, sizeof(int32_t) * bk.n, cs));
-            const int ns = (bk.nb + kIdxStride - 1) / kIdxStride;
-            const unsigned gx = static_cast<unsigned>((bk.n + 63) / 64);
-            if (ns >= kIdxRank) {
-              const int ts = (ns + 31) / 32;
-              pf_idx_gemm_kernel<true><<<dim3(gx, static_cast<unsigned>(std::min(ts, 160))), 256, 0, cs>>>(
-                  rb, bk.n, I.d_slots, w.ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, ts);
-            }
-            pf_idx_thresh_kernel<<<bk.n, 256, 0, cs>>>(rb, bk.n, samp, samp_stride, tlo);
-            const int tm = (bk.nb + 31) / 32;
-            pf_idx_gemm_kernel<false><<<dim3(gx, static_cast<unsigned>(std::min(tm, 160))), 256, 0, cs>>>(
-                rb, bk.n, I.d_slots, w.ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, tm);
-            pf_idx_select_kernel<<<bk.n, 512, 0, cs>>>(rb, bk.n, I.d_slots, I.P, w.ql, iqr, tlo, icnt, cand, iflag, D_qsa, sel, n_sel,
-                                                       I.sel_stride, ineed);
-            launch_qsa_scores(rb, bk.n, bk.nb, w.ql, iqr, D_qsa, ineed);
-            pf_idx_select_fb_kernel<<<bk.n, 1024, 0, cs>>>(rb, bk.n, scores, ineed, D_qsa, sel, n_sel, I.sel_stride);
-            VX_CK(cudaGetLastError());
+            launch_pf_idx_certified(rb, bk.n, bk.nb, w.ql, iqr, D_qsa);
           } else {  // v1: S1's exact scores for the block's rows, S1's selection (or bit-identical 16-part split-select on >= 16K ctx)
             if (bk.nb > D_qsa.ix_top_blocks) {
               launch_qsa_scores(rb, bk.n, bk.nb, w.ql, iqr, D_qsa);
@@ -2845,6 +2980,7 @@ struct Prefiller::Impl {
       stamp(R.stamp_i);
       const bool term_dead = R.last_dead_opt && (l == R.NL - 1);
       if (term_dead && sb.ffn_n <= 0) {
+        if (k < static_cast<int>(R.sp_dirty.size())) R.sp_dirty[k] = 0;
         stamp(R.stamp_i);
         stamp(R.stamp_i);
         stamp(R.stamp_i);
@@ -4760,22 +4896,13 @@ struct Prefiller::Impl {
     VX_CK(cudaMemcpy(n1.data(), n_sel, R * 4, cudaMemcpyDeviceToHost));
     VX_CK(cudaMemsetAsync(sel, 0xff, s1.size() * 4, cs));
     // v2
-    VX_CK(cudaMemsetAsync(iflag, 0, 4, cs));
+    VX_CK(cudaMemsetAsync(iflag, 0, 8, cs));
     cudaEvent_t e3;
     VX_CK(cudaEventCreate(&e3));
     VX_CK(cudaEventRecord(e2, cs));
     pf_idx_p16_kernel<<<(nbk * 32 + 255) / 256, 256, 0, cs>>>(I.d_slots, req, I.P, ql, 0, nbk, D, ist, iflag);
     VX_CK(cudaEventRecord(e3, cs));
-    pf_idx_q16_kernel<<<R, 128, 0, cs>>>(diq, R, D, q16, qn, iflag);
-    VX_CK(cudaMemsetAsync(icnt, 0, R * 4, cs));
-    const int ns = (nbmax + kIdxStride - 1) / kIdxStride, ts = (ns + 31) / 32, tm = (nbmax + 31) / 32;
-    const unsigned gx = static_cast<unsigned>((R + 63) / 64);
-    pf_idx_gemm_kernel<true><<<dim3(gx, std::min(ts, 160)), 256, 0, cs>>>(drw, R, I.d_slots, ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, ts);
-    pf_idx_thresh_kernel<<<R, 256, 0, cs>>>(drw, R, samp, samp_stride, tlo);
-    pf_idx_gemm_kernel<false><<<dim3(gx, std::min(tm, 160)), 256, 0, cs>>>(drw, R, I.d_slots, ql, ist, q16, qn, tlo, samp, samp_stride, icnt, cand, tm);
-    pf_idx_select_kernel<<<R, 512, 0, cs>>>(drw, R, I.d_slots, I.P, ql, diq, tlo, icnt, cand, iflag, D, sel, n_sel, I.sel_stride, ineed);
-    launch_qsa_scores(drw, R, nbmax, ql, diq, D, ineed);
-    pf_idx_select_fb_kernel<<<R, 1024, 0, cs>>>(drw, R, scores, ineed, D, sel, n_sel, I.sel_stride);
+    launch_pf_idx_certified(drw, R, nbmax, ql, diq, D);
     cudaEvent_t e4;
     VX_CK(cudaEventCreate(&e4));
     VX_CK(cudaEventRecord(e4, cs));

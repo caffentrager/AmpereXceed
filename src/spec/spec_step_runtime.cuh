@@ -2276,7 +2276,8 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_runtime_ok = sc.allow_dflash2 && E && E->cfg.sel.mode == kern::Mode::Default &&
+    const bool d2_runtime_ok = sc.allow_dflash2 && E &&
+                               (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) &&
                                !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
     const bool d2_dmtp_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
     const bool d2_dmtp_batch_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
@@ -5189,7 +5190,8 @@
 
 inline void SpecEngine::Impl::dflash2_alloc_tap() {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
-  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
     return;
@@ -5204,7 +5206,8 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
 
 inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
-  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
     return;
@@ -5550,7 +5553,8 @@ struct PipelineCaller {
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
     if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
-        cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+        (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
+        !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       // Populate terminal TP+EP world, device set, and per-rank model footprint BEFORE MultiEngine attaches `E`
       // so 2x/4x TP+EP ranks (e.g. 2x CMP 170HX) never fall back to unsharded ep_world=1 sizing.
       const auto& term_grp = groups.back();
@@ -5778,7 +5782,7 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
 bool SpecEngine::has_dflash2() const {
   impl_->require_open();
   return impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
-         impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
+         impl_->E && (impl_->E->cfg.sel.mode == kern::Mode::Default || impl_->E->cfg.sel.lossless_preset) &&
          !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
 }
 bool SpecEngine::has_dflash2_session() const {

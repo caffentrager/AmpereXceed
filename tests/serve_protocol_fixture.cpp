@@ -1019,11 +1019,12 @@ void test_mode_presets_and_selection_opts() {
     check(rr == 0.0f && rp == -1.0f, "fast mode with --no-relax disables relax cleanly");
   }
 
-  // 3. --mode lossless: Mode::Exact + lossless_preset=true (admits kcheck_compat lossless formats on Ampere!)
+  // 3. --mode lossless: Mode::Exact + lossless_preset=true (admits kcheck_compat lossless formats & dense2 on Ampere!)
   {
     const std::map<std::string, std::string> opts = {{"mode", "lossless"}};
     const Selection s = build_serve_selection(opts);
-    check(s.mode == Mode::Exact && s.lossless_preset && !s.fast_preset, "lossless mode sets Exact + lossless_preset");
+    check(s.mode == Mode::Exact && s.lossless_preset && !s.fast_preset && !s.has_disable("*/dense2", false),
+          "lossless mode sets Exact + lossless_preset and preserves lossless dense2");
     float rr = -1.f, rp = -1.f;
     resolve_serve_relax_defaults(opts, s, rr, rp);
     check(rr == 0.0f, "lossless mode keeps relax=0");

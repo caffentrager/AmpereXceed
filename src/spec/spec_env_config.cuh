@@ -609,7 +609,8 @@ struct SpecEngine::Impl {
   dflash2::TapConfig dflash2_tap_cfg;
   bool standalone_dflash2_active() const {
     return !mtp && sc.allow_dflash2 && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
-           E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
+           E && (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) &&
+           !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
   }
   uint32_t* d_lang_ban_bits = nullptr;
   uint32_t* d_lang_soft_bits = nullptr;

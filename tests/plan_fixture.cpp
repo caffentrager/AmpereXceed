@@ -1,5 +1,6 @@
 // Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
@@ -3967,28 +3968,92 @@ int main(int argc, char** argv) {
             bpe_encode_bytes("\xE5\x8D"),              // 5: incomplete CJK lead 0xE5 -> ban
             bpe_encode_bytes("\xED\x95"),              // 6: incomplete Hangul lead 0xED -> keep
             "<|im_end|>",                              // 7: control token -> keep
+            bpe_encode_bytes("\xE3\x80\x90"),          // 8: CJK fullwidth punct '【' -> ban output, do NOT disarm auto
         };
-        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3};
-        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 8);
+        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3, 1};
+        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 9);
         check(!m.is_banned(0) && !m.is_banned(1) && !m.is_banned(6) && !m.is_banned(7),
               "PASS 35.3: lang_guard must keep ASCII, Hangul, Hangul lead fragments, and control tokens");
-        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.n_banned == 4,
-              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, and incomplete CJK lead fragments");
+        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.is_banned(8) && m.n_banned == 5,
+              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, incomplete CJK lead fragments, and CJK fullwidth punct");
+        check(!m.is_trigger_banned(8) && m.is_trigger_banned(2),
+              "PASS 35.3: CJK fullwidth punctuation stays banned in output without triggering Auto disarm");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Off, m, {0, 1}),
               "PASS 35.3: off mode never enables guard");
         check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m, {0, 2}),
               "PASS 35.3: force mode always enables guard");
-        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7}),
-              "PASS 35.3: auto mode enables guard on Korean/English prompt");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7, 8}),
+              "PASS 35.3: auto mode enables guard on Korean/English prompt even with fullwidth punctuation");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 2}),
               "PASS 35.3: auto mode disables guard when prompt contains CJK/foreign tokens");
-        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f};
+        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f, 5.f};
         vx::spec::apply_lang_guard_logits(z.data(), z.size(), m.ban_bits);
         check(z[0] == 1.f && z[1] == 2.f && z[6] == 3.f && z[7] == 4.f,
               "PASS 35.3: apply_lang_guard_logits must preserve allowed token logits");
         check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
-                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
+                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f &&
+                  std::isinf(z[8]) && z[8] < 0.f,
               "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+        // Multi-profile lang-guard (`en`, `latin`, `ko-only`) & shorthand parsing
+        {
+          vx::spec::LangGuardMode pm = vx::spec::LangGuardMode::Off;
+          vx::spec::LangGuardProfile pp = vx::spec::LangGuardProfile::KoEn;
+          vx::spec::parse_lang_guard_spec("auto-en", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::En,
+                "PASS 35.3: parse_lang_guard_spec auto-en");
+          vx::spec::parse_lang_guard_spec("force-latin", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::Latin,
+                "PASS 35.3: parse_lang_guard_spec force-latin");
+          vx::spec::parse_lang_guard_spec("auto-en", "latin", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::Latin,
+                "PASS 35.3: explicit --lang-profile overrides shorthand");
+
+          std::vector<std::string> en_toks = toks;
+          en_toks.push_back(bpe_encode_bytes("\xC3\xA9"));  // 9: 'é' (U+00E9, European accented Latin)
+          en_toks.push_back(bpe_encode_bytes("\xC3\x97"));  // 10: '×' (U+00D7, math multiplication)
+          std::vector<int32_t> en_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_en = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::En);
+          check(!m_en.is_banned(0) && !m_en.is_banned(7) && !m_en.is_banned(10),
+                "PASS 35.3: En profile keeps ASCII, control tokens, and math ×");
+          check(m_en.is_banned(1) && m_en.is_banned(6) && m_en.is_banned(9) && m_en.is_banned(2),
+                "PASS 35.3: En profile bans Hangul, Hangul lead fragments, accented Latin, and CJK");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 7, 10}),
+                "PASS 35.3: En auto activates on English prompt");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 1}),
+                "PASS 35.3: En auto disarms on Korean prompt");
+
+          const auto m_lat = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::Latin);
+          check(!m_lat.is_banned(0) && !m_lat.is_banned(9) && !m_lat.is_banned(10),
+                "PASS 35.3: Latin profile keeps ASCII and European accented Latin");
+          check(m_lat.is_banned(1) && m_lat.is_banned(6) && m_lat.is_banned(2),
+                "PASS 35.3: Latin profile bans Hangul and CJK");
+
+          vx::spec::parse_lang_guard_spec("auto-ko-only", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: parse_lang_guard_spec auto-ko-only");
+          vx::spec::parse_lang_guard_spec("force", "ko", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: explicit --lang-profile ko resolves to KoOnly");
+          std::vector<std::string> ko_toks = en_toks;
+          ko_toks.push_back("<|im_start|>");                // 11: control
+          ko_toks.push_back(bpe_encode_bytes("user"));      // 12: chat role header
+          ko_toks.push_back(bpe_encode_bytes("assistant")); // 13: chat role header
+          ko_toks.push_back(bpe_encode_bytes("123"));       // 14: digits -> keep
+          std::vector<int32_t> ko_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_ko = vx::spec::build_lang_guard_mask_from_tokens(ko_toks, ko_types, 15, vx::spec::LangGuardProfile::KoOnly);
+          check(!m_ko.is_banned(1) && !m_ko.is_banned(6) && !m_ko.is_banned(7) && !m_ko.is_banned(11) && !m_ko.is_banned(14),
+                "PASS 35.3: KoOnly profile keeps Hangul, Hangul lead fragments, digits, and control tokens");
+          check(m_ko.is_banned(0) && m_ko.is_banned(2) && m_ko.is_banned(9) && m_ko.is_banned(12),
+                "PASS 35.3: KoOnly profile bans ASCII English letters, accented Latin, and CJK in output");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto activates on pure-Korean chat prompt despite <|im_start|>user/assistant role headers");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto steps aside when user prompt contains English/code words");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto requires at least one Hangul token in prompt");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m_ko, {11, 12, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly force always enforces pure Korean output");
+        }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
           bool threw_all_toks = false;
@@ -6740,6 +6805,83 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 55 auto RAM-KV rebalance and separated FITQ/E2 CPU INT8 activation gate verified");
+    }
+
+    // PASS 56: VoltaXceed backport contracts — EN-DFlash2 vocab auto-discovery, --mode lossless compat, VX_PF_LASTDEAD=1 & VX_LANG_PROFILE registry parity
+    {
+      bool found_lastdead_on = false;
+      bool found_lang_profile = false;
+      for (const auto& ev : vx::kPublicEnvVars) {
+        if (ev.name == "VX_PF_LASTDEAD") found_lastdead_on = (ev.default_val == "1");
+        if (ev.name == "VX_LANG_PROFILE") found_lang_profile = (ev.default_val == "ko-en");
+      }
+      check(found_lastdead_on, "PASS 56.1: vx::kPublicEnvVars VX_PF_LASTDEAD default_val must be '1'");
+      check(found_lang_profile, "PASS 56.1: vx::kPublicEnvVars VX_LANG_PROFILE default_val must be 'ko-en'");
+
+      // 56.2: --mode lossless compat_allowed admits batch-invariant default_mode_only lossless entries (e.g. dense2), while plain Exact/Reproducible reject them
+      {
+        vx::kern::Entry ent;
+        ent.op = "gemv";
+        ent.impl = "dense2";
+        ent.format = vx::kern::kAnyFormat;
+        ent.kcheck_compat = true;
+        ent.batch_invariant = true;
+        ent.default_mode_only = true;
+        ent.r_min = 1;
+        ent.r_max = 64;
+
+        vx::kern::Selection sel_lossless;
+        sel_lossless.mode = vx::kern::Mode::Exact;
+        sel_lossless.lossless_preset = true;
+        check(ent.compat_allowed(sel_lossless, 1),
+              "PASS 56.2: --mode lossless must admit batch-invariant default_mode_only lossless compat entries");
+
+        vx::kern::Selection sel_exact;
+        sel_exact.mode = vx::kern::Mode::Exact;
+        sel_exact.lossless_preset = false;
+        check(!ent.compat_allowed(sel_exact, 1),
+              "PASS 56.2: plain --mode exact must reject unverified compat entries");
+
+        vx::kern::Selection sel_lossless_repro = sel_lossless;
+        sel_lossless_repro.require_batch_invariance = true;
+        check(!ent.compat_allowed(sel_lossless_repro, 1),
+              "PASS 56.2: --mode lossless + require_batch_invariance must still enforce default_mode_only");
+      }
+
+      // 56.3: EN-DFlash2 vocab discovery (co-located vocab64k_en.txt highest priority + prefer_en_override picking *_en_vocab64k_ids.txt before 128K)
+      {
+        const auto tmp_root = std::filesystem::temp_directory_path() / "vx_pass56_en_vocab";
+        std::error_code ec_rm;
+        std::filesystem::remove_all(tmp_root, ec_rm);
+        std::filesystem::create_directories(tmp_root / "drafter_en");
+        std::filesystem::create_directories(tmp_root / "drafter_plain");
+        std::filesystem::create_directories(tmp_root / "gguf_dir");
+        auto touch_v = [](const std::filesystem::path& fp) {
+          std::ofstream f(fp, std::ios::binary | std::ios::trunc);
+          f << "0\n1\n2\n3\n";
+        };
+        touch_v(tmp_root / "drafter_en" / "vocab64k_en.txt");
+        touch_v(tmp_root / "gguf_dir" / "qwen4_enko_vocab128k_ids.txt");
+        touch_v(tmp_root / "gguf_dir" / "qwen4_en_vocab64k_ids.txt");
+        const std::string got_coloc = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_en"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
+        check(got_coloc.find("vocab64k_en.txt") != std::string::npos,
+              "PASS 56.3: co-located drafter_en/vocab64k_en.txt must take highest priority over 128K");
+        const std::string got_en_ov = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/true);
+        check(got_en_ov.find("qwen4_en_vocab64k_ids.txt") != std::string::npos,
+              "PASS 56.3: prefer_en_override=true must prefer qwen4_en_vocab64k_ids.txt over 128K");
+        const std::string got_ko_def = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
+        check(got_ko_def.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+              "PASS 56.3: default prefer_en_override=false must still select qwen4_enko_vocab128k_ids.txt");
+        std::filesystem::remove_all(tmp_root, ec_rm);
+      }
+
+      std::puts("PASS 56 EN-DFlash2 vocab discovery, --mode lossless compat, and VX_PF_LASTDEAD=1/VX_LANG_PROFILE registry parity verified");
     }
 
 #if defined(VX_HAVE_CUDA)

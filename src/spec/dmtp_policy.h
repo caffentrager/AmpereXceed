@@ -75,6 +75,7 @@ struct DraftPlanOverride {
   bool host_cb = false;
   int q4_mode = 0;
   bool prefer_128k = true;
+  bool prefer_en_vocab = false;
 };
 
 // Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
@@ -545,7 +546,8 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
 // Returns UTF-8 path of the selected compact vocab file, or "" when full vocabulary is used.
 inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                            int hidden_size, int active_vocab, bool prefer_128k,
-                                           const std::filesystem::path& exe_dir_in = {}) {
+                                           const std::filesystem::path& exe_dir_in = {},
+                                           bool prefer_en_override = false) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
@@ -581,14 +583,41 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   }
   dirs.push_back(std::filesystem::path("assets"));
   const bool is_fn = (hidden_size == 2560);
+  const bool want_en_vocab = prefer_en_override || [&]() {
+    if (const char* lp = std::getenv("VX_LANG_PROFILE"); lp && *lp) {
+      std::string s_lp(lp);
+      for (char& ch : s_lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s_lp == "en" || s_lp == "en-only" || s_lp == "english" || s_lp == "latin" || s_lp == "global") return true;
+    }
+    if (const char* lg = std::getenv("VX_LANG_GUARD"); lg && *lg) {
+      std::string s_lg(lg);
+      for (char& ch : s_lg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s_lg == "auto-en" || s_lg == "force-en" || s_lg == "auto-latin" || s_lg == "force-latin") return true;
+    }
+    return false;
+  }();
   std::vector<std::filesystem::path> cands;
-  if (prefer_128k) {
+  // Explicit vocab64k_en.txt co-located in an EN-distilled drafter directory takes highest priority.
+  if (!mdir.empty()) {
+    cands.push_back(mdir / "vocab64k_en.txt");
+  }
+  if (want_en_vocab) {
     for (const auto& d : dirs) {
+      if (d.empty()) continue;
+      cands.push_back(d / "vocab64k_en.txt");
+      if (is_fn) cands.push_back(d / "qwen38fn_en_vocab64k_ids.txt");
+      cands.push_back(d / "qwen4_en_vocab64k_ids.txt");
+    }
+  }
+  if (prefer_128k && !want_en_vocab) {
+    for (const auto& d : dirs) {
+      if (d.empty()) continue;
       if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
       cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
     }
   }
   for (const auto& d : dirs) {
+    if (d.empty()) continue;
     if (is_fn) {
       cands.push_back(d / "vocab64k_ko_en.txt");
       cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
