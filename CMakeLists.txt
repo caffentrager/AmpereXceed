@@ -549,6 +549,8 @@ add_library(vxhost STATIC
   src/quant/dequant.cpp
   src/gguf/gguf.cpp
   src/model/qwen4exp.cpp
+  src/nemochonk/nemochonk_ref.cpp
+  src/nemochonk/nemochonk_cpu_moe.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
   src/plan/vram_budget.cpp
@@ -599,6 +601,8 @@ if(VX_CUDA)
     src/gpu/engine_pf_gemm.cu
     src/prefill/tpep_pf_ops.cu
     src/vision/vision_cuda.cu
+    src/nemochonk/nemochonk_engine.cu
+    src/nemochonk/nemochonk_backend.cpp
     ${_CX_DFLASH2_SRC})
   string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
@@ -684,6 +688,15 @@ if(VX_CUDA)
 endif()
 add_test(NAME vx-vision-fixture COMMAND vx-vision-fixture)
 
+add_executable(vx-nemochonk-fixture tests/nemochonk_fixture.cpp)
+target_include_directories(vx-nemochonk-fixture PRIVATE src)
+target_link_libraries(vx-nemochonk-fixture PRIVATE vxhost vxserve vxspec)
+if(VX_CUDA)
+  target_compile_definitions(vx-nemochonk-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-nemochonk-fixture PRIVATE vxcuda)
+endif()
+add_test(NAME vx-nemochonk-fixture COMMAND vx-nemochonk-fixture)
+
 add_executable(vx-serve-protocol-fixture tests/serve_protocol_fixture.cpp)
 target_include_directories(vx-serve-protocol-fixture PRIVATE src)
 target_link_libraries(vx-serve-protocol-fixture PRIVATE vxhost vxserve vxspec)
@@ -727,6 +740,7 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-vision-fixture
+  vx-nemochonk-fixture
   vx-serve-protocol-fixture
   vx-solo-fixture
   vx-spec-selftest

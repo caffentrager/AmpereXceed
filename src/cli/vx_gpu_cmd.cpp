@@ -40,6 +40,7 @@
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "model/qwen4exp.h"
+#include "nemochonk/nemochonk_engine.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
@@ -838,6 +839,135 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   if (seqs.empty()) fail("run: no prompt files provided");
   const int gen = parse_strict_int(get(o, "gen", "32"), "--gen");
   if (gen < 0) fail("--gen must be >= 0, got {}", gen);
+  if (mb.hp.is_nemochonk()) {
+    if (has(o, "verify") || has(o, "kl-ref") || has(o, "check-invariance") || has(o, "bench")) {
+      fail("vx run: --verify, --kl-ref, --check-invariance, and --bench are not yet wired for nemochonk (use vx-nemochonk-fixture or vx ref for parity)");
+    }
+    nemochonk::EngineConfig nc;
+    if (has(o, "mode")) {
+      const std::string md = get(o, "mode");
+      if (md == "exact") {
+        nc.trunk_q8 = 0;
+        nc.kv_fp32 = true;
+        nc.mtp_draft_k = 0;
+      } else if (md != "default") {
+        fail("vx run: unsupported --mode '{}' for nemochonk (supported: default, exact)", md);
+      }
+    }
+    nc.device = parse_strict_int(get(o, "device", "0"), "--device");
+    size_t longest_p = 0;
+    for (const auto& s : seqs) longest_p = std::max(longest_p, s.prompt.size());
+    const int def_ctx = static_cast<int>(longest_p + static_cast<size_t>(gen) + 64);
+    nc.max_context = parse_strict_int(get(o, "max-context", std::to_string(def_ctx)), "--max-context");
+    nc.max_slots = 1;
+    if (has(o, "kv") && get(o, "kv") == "f32") nc.kv_fp32 = true;
+    if (has(o, "expert-vram-gb")) {
+      nc.expert_vram_bytes = static_cast<int64_t>(std::stod(get(o, "expert-vram-gb")) * 1024.0 * 1024.0 * 1024.0);
+    }
+    if (has(o, "vram-margin-gb")) {
+      nc.vram_margin_bytes = static_cast<uint64_t>(std::stod(get(o, "vram-margin-gb")) * 1024.0 * 1024.0 * 1024.0);
+    }
+    if (has(o, "no-drafter")) nc.mtp_draft_k = 0;
+    else if (has(o, "draft")) nc.mtp_draft_k = std::clamp(parse_strict_int(get(o, "draft"), "--draft"), 0, 4);
+    if (has(o, "draft-conf")) nc.mtp_p_min = static_cast<float>(std::clamp(std::stod(get(o, "draft-conf")), 0.0, 1.0));
+    const auto t_load0 = std::chrono::steady_clock::now();
+    nemochonk::Engine eng(mf, mb, nc);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    const auto es0 = eng.stats();
+    const std::string mtp_desc =
+        es0.mtp_active ? std::format("blk.{}(k={},p>={:.2f})", mb.hp.n_layer, eng.config().mtp_draft_k, eng.config().mtp_p_min)
+                       : std::string("off");
+    std::printf("NemoChonk load %.2f s  trunk=%s (%.2f GiB)  state=%.2f GiB  exp_cache=%d slots (%.2f GiB)  mtp=%s (%.2f GiB)  output=%s\n",
+                load_s, es0.trunk_quantized_q8 ? "Q8_0-dp4a" : "native",
+                static_cast<double>(es0.dense_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(es0.state_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                es0.expert_cache_slots,
+                static_cast<double>(es0.expert_cache_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                mtp_desc.c_str(),
+                static_cast<double>(es0.mtp_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                es0.output_on_host ? "host" : "vram");
+    const int slot = eng.open_slot();
+    auto argmax = [](const std::vector<float>& z) -> int32_t {
+      int32_t best = 0;
+      float bv = -std::numeric_limits<float>::infinity();
+      for (int32_t i = 0; i < static_cast<int32_t>(z.size()); ++i) {
+        if (z[static_cast<size_t>(i)] > bv) {
+          bv = z[static_cast<size_t>(i)];
+          best = i;
+        }
+      }
+      return best;
+    };
+    const bool want_logits_dump = has(o, "logits-out");
+    for (size_t si = 0; si < seqs.size(); ++si) {
+      eng.reset_slot(slot);
+      const auto& sq = seqs[si];
+      const auto es_before = eng.stats();
+      const auto tp0 = std::chrono::steady_clock::now();
+      std::vector<float> logits = eng.prefill(slot, sq.prompt, true);
+      const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+      std::vector<int32_t> out_toks;
+      out_toks.reserve(static_cast<size_t>(gen));
+      const auto td0 = std::chrono::steady_clock::now();
+      int32_t tok = argmax(logits);
+      while (static_cast<int>(out_toks.size()) < gen) {
+        out_toks.push_back(tok);
+        if (!lim.stops.empty() && std::find(lim.stops.begin(), lim.stops.end(), tok) != lim.stops.end()) break;
+        const int rem = gen - static_cast<int>(out_toks.size());
+        if (rem <= 0) break;
+        if (!want_logits_dump && eng.has_mtp() && rem > 1) {
+          const int max_d = std::min(eng.config().mtp_draft_k, rem - 1);
+          const auto step_toks = eng.decode_spec_greedy(slot, tok, max_d);
+          bool hit_stop = false;
+          for (size_t j = 0; j + 1 < step_toks.size(); ++j) {
+            out_toks.push_back(step_toks[j]);
+            if (!lim.stops.empty() && std::find(lim.stops.begin(), lim.stops.end(), step_toks[j]) != lim.stops.end()) {
+              hit_stop = true;
+              break;
+            }
+          }
+          if (hit_stop) break;
+          tok = step_toks.back();
+        } else if (!want_logits_dump) {
+          tok = eng.decode_one_argmax(slot, tok);
+        } else {
+          logits = eng.decode_one(slot, tok);
+          tok = argmax(logits);
+        }
+      }
+      const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+      const int dec_steps = std::max(0, static_cast<int>(out_toks.size()) - 1);
+      const auto es = eng.stats();
+      const uint64_t exp_tot = es.expert_hits + es.expert_misses;
+      const double hit_pct = exp_tot > 0 ? (100.0 * static_cast<double>(es.expert_hits) / static_cast<double>(exp_tot)) : 0.0;
+      const uint64_t md = es.mtp_drafted - es_before.mtp_drafted;
+      const uint64_t ma = es.mtp_accepted - es_before.mtp_accepted;
+      const uint64_t ms = es.mtp_steps - es_before.mtp_steps;
+      std::string mtp_str;
+      if (ms > 0) {
+        mtp_str = std::format("  mtp_acc={:.1f}% ({}/{}, {:.2f} tok/step)",
+                              md > 0 ? (100.0 * static_cast<double>(ma) / static_cast<double>(md)) : 0.0,
+                              ma, md, static_cast<double>(ma + ms) / static_cast<double>(ms));
+      }
+      std::printf("seq %zu (%s): prompt=%zu (%.1f tok/s, %.3fs)  gen=%zu (%.2f tok/s, %.3fs)  exp_hit=%.1f%% (%llu/%llu)%s\n  tokens:",
+                  si, sq.name.c_str(), sq.prompt.size(),
+                  pf_s > 0 ? static_cast<double>(sq.prompt.size()) / pf_s : 0.0, pf_s,
+                  out_toks.size(),
+                  (dec_s > 0 && dec_steps > 0) ? static_cast<double>(dec_steps) / dec_s : 0.0, dec_s,
+                  hit_pct, static_cast<unsigned long long>(es.expert_hits), static_cast<unsigned long long>(exp_tot),
+                  mtp_str.c_str());
+      for (int32_t t : out_toks) std::printf(" %d", t);
+      std::printf("\n");
+      if (has(o, "logits-out")) {
+        const std::string pfx = get(o, "logits-out");
+        const std::string lpath = seqs.size() == 1 ? pfx : std::format("{}_{}.f32", pfx, si);
+        std::ofstream lf(platform::utf8_path(lpath), std::ios::binary);
+        lf.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
+      }
+    }
+    eng.close_slot(slot);
+    return 0;
+  }
   size_t longest = 0;
   for (const auto& s : seqs) longest = std::max(longest, s.prompt.size());
   const size_t slots = lim.max_active != SIZE_MAX ? lim.max_active : std::max<size_t>(2, seqs.size());  // a queue needs max_active slots

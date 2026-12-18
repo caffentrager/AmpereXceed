@@ -43,6 +43,7 @@
 #include "kern/registry.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
+#include "nemochonk/nemochonk_ref.h"
 #include "vision/vision_model.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -324,11 +325,17 @@ int cmd_inspect(const Args& a) {
   const auto mb = model::bind_qwen4exp(mf);
   const auto& hp = mb.hp;
   std::printf("Model  %s: %d layers, hidden %d, vocab %d, context %d\n", hp.arch.c_str(), hp.n_layer, hp.n_embd, hp.n_vocab, hp.ctx_train);
-  std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d\n", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
-  std::printf("  QSA: %d q heads, %d kv heads, head dim %d/%d, indexer %d x %d top-%d\n", hp.n_head, hp.n_head_kv, hp.key_length,
+  std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
+  if (hp.is_nemochonk()) std::printf(", latent %d, relu_clamp %.1f, scale %.3f", hp.moe_latent_size, hp.relu_clamp, hp.expert_weights_scale);
+  std::printf("\n");
+  std::printf("  %s: %d q heads, %d kv heads, head dim %d/%d, indexer %d x %d top-%d\n",
+              hp.is_nemochonk() ? "MQA+DSA" : "QSA", hp.n_head, hp.n_head_kv, hp.key_length,
               hp.value_length, hp.indexer_heads, hp.indexer_key_length, hp.indexer_top_k);
-  std::printf("  GDN: inner %d, state %d, groups %d, dt rank %d, conv %d;  HC %d streams, rank %d\n", hp.ssm_inner, hp.ssm_state,
-              hp.ssm_group, hp.ssm_dt_rank, hp.ssm_conv_kernel, hp.hc_count, hp.hc_low_rank);
+  std::printf("  %s: inner %d, state %d, groups %d, dt rank %d, conv %d",
+              hp.is_nemochonk() ? "GDP" : "GDN", hp.ssm_inner, hp.ssm_state,
+              hp.ssm_group, hp.ssm_dt_rank, hp.ssm_conv_kernel);
+  if (hp.is_nemochonk()) std::printf(", r=%d", hp.ssm_householder_count);
+  std::printf(";  HC %d streams, rank %d\n", hp.hc_count, hp.hc_low_rank);
   std::string pattern;
   for (auto k : mb.kinds) pattern += k == model::LayerKind::QSA ? 'Q' : 'G';
   std::printf("  layers: %s  (G = GDN, Q = QSA)\n", pattern.c_str());
@@ -719,6 +726,61 @@ int cmd_ref(const Args& a) {
   const int top = parse_strict_int(a.get("top", "5"), "--top");
   if (gen < 0) fail("--gen must be >= 0, got {}", gen);
   if (top < 1) fail("--top must be >= 1, got {}", top);
+  if (mb.hp.is_nemochonk()) {
+    nemochonk::RefModel rm(mf, mb, o.threads);
+    std::vector<float> logits;
+    std::vector<float> all_logits;
+    const bool save_logits = a.has("logits-out");
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      logits = rm.step(prompt[i]);
+      if (save_logits) all_logits.insert(all_logits.end(), logits.begin(), logits.end());
+    }
+    auto print_top = [&](int step_idx, const std::vector<float>& z) -> int32_t {
+      std::vector<std::pair<float, int32_t>> best;
+      best.reserve(static_cast<size_t>(top));
+      for (int32_t id = 0; id < static_cast<int32_t>(z.size()); ++id) {
+        if (static_cast<int>(best.size()) < top) {
+          best.emplace_back(z[static_cast<size_t>(id)], id);
+          if (static_cast<int>(best.size()) == top) {
+            std::sort(best.begin(), best.end(), [](const auto& x, const auto& y) {
+              return x.first != y.first ? x.first > y.first : x.second < y.second;
+            });
+          }
+        } else if (z[static_cast<size_t>(id)] > best.back().first) {
+          best.back() = {z[static_cast<size_t>(id)], id};
+          std::sort(best.begin(), best.end(), [](const auto& x, const auto& y) {
+            return x.first != y.first ? x.first > y.first : x.second < y.second;
+          });
+        }
+      }
+      std::sort(best.begin(), best.end(), [](const auto& x, const auto& y) {
+        return x.first != y.first ? x.first > y.first : x.second < y.second;
+      });
+      std::printf("step %3d  top:", step_idx);
+      for (const auto& [v, id] : best) std::printf(" %d(%.4f)", id, v);
+      std::printf("\n");
+      return best.empty() ? 0 : best.front().second;
+    };
+    int32_t next_tok = print_top(0, logits);
+    std::vector<int32_t> generated;
+    for (int g = 0; g < gen; ++g) {
+      generated.push_back(next_tok);
+      if (g + 1 == gen) break;
+      logits = rm.step(next_tok);
+      if (save_logits) all_logits.insert(all_logits.end(), logits.begin(), logits.end());
+      next_tok = print_top(g + 1, logits);
+    }
+    std::printf("generated:");
+    for (int32_t t : generated) std::printf(" %d", t);
+    std::printf("\n");
+    if (save_logits) {
+      std::ofstream f(utf8_path(a.get("logits-out")), std::ios::binary);
+      if (!f) fail("cannot open --logits-out '{}'", a.get("logits-out"));
+      f.write(reinterpret_cast<const char*>(all_logits.data()),
+              static_cast<std::streamsize>(all_logits.size() * sizeof(float)));
+    }
+    return 0;
+  }
   const uint64_t need_ctx = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(gen) + 8ULL;
   if (need_ctx > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
     fail("prompt length + --gen exceeds max int context");

@@ -66,11 +66,16 @@ StateShape state_shape(const model::ModelBinding& mb) {
   s.ix_dim = hp.indexer_key_length;
   for (int r : hp.compress_ratios)
     if (r > 0) s.ix_ratio = r;
+  if (hp.is_nemochonk()) s.ix_ratio = 1;
   s.k_heads = hp.ssm_group;
   s.v_heads = hp.ssm_dt_rank;
   s.kd = hp.ssm_state;
   s.vd = s.v_heads ? hp.ssm_inner / s.v_heads : 0;
-  s.conv_dim = 2 * s.k_heads * s.kd + s.v_heads * s.vd;
+  if (hp.is_nemochonk()) {
+    s.conv_dim = s.k_heads * s.kd + hp.ssm_householder_count * (s.k_heads * s.kd + s.v_heads * s.vd);
+  } else {
+    s.conv_dim = 2 * s.k_heads * s.kd + s.v_heads * s.vd;
+  }
   s.conv_hist = hp.ssm_conv_kernel > 0 ? hp.ssm_conv_kernel - 1 : 3;
   s.hch = hp.n_embd * hp.hc_count;
   s.ple_slots = hp.ple_layers.empty() ? 0 : 9;  // (kernel - 1) x ngram history slots of the PLE conv

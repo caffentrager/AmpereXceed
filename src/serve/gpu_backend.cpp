@@ -40,6 +40,7 @@
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "model/qwen4exp.h"
+#include "nemochonk/nemochonk_backend.h"
 #include "offload/ssd_regime.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -3492,6 +3493,7 @@ class GpuBackend final : public Backend {
 };
 
 std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  if (mb.hp.is_nemochonk()) return nemochonk::make_nemochonk_backend(mf, mb, o, notes);
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 

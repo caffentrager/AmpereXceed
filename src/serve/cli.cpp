@@ -617,8 +617,8 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 
 std::vector<int32_t> end_tokens(const Tokenizer& t) {
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>"})
-    if (int32_t id = t.find(s); id >= 0) e.push_back(id);
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
+    if (int32_t id = t.find(s); id >= 0 && std::find(e.begin(), e.end(), id) == e.end()) e.push_back(id);
   if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
   return e;
 }
@@ -1156,7 +1156,10 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   std::string def_model_id = c.model_id;
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
-    if (hp.n_embd == 2048 && hp.n_layer == 40) {
+    if (hp.is_nemochonk()) {
+      def_model_id = "nemochonk-nano-95b-a7b";
+      c.model_meta.parameter_size = "95B";
+    } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
     } else if (hp.n_embd == 2560 && hp.n_layer == 48) {
