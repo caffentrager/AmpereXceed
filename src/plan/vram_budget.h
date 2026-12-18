@@ -36,9 +36,11 @@ struct VramBudgetInput {
   uint64_t head_rq_eligible_bytes = 0;   // Q8_0 lm_head bytes eligible for VX_HEAD_RQ
   uint64_t routed_expert_bytes = 0;      // total routed MoE expert bytes for this rank/stage (0 for dense)
   uint64_t kv_fp16_bytes = 0;            // total KV + indexer bytes for (slots x ctx) at FP16
+  uint64_t kv_k16v8_bytes = 0;           // total KV + indexer bytes for (slots x ctx) at K16V8 (0 = fallback estimate)
   uint64_t kv_k32_bytes = 0;             // total KV + indexer bytes for (slots x ctx) at K32V16 (0 = fallback estimate)
   uint64_t kv_f32_bytes = 0;             // total KV + indexer bytes for (slots x ctx) at F32 (0 = 2x FP16)
   uint64_t kv_int8_bytes = 0;            // total KV + indexer bytes for (slots x ctx) at INT8
+  uint64_t kv_k8v4_bytes = 0;            // total KV + indexer bytes for (slots x ctx) at K8V4 (0 = fallback estimate)
   uint64_t kv_q4_bytes = 0;              // total KV + indexer bytes for (slots x ctx) at Q4 (NVFP4+Hadamard)
   uint64_t gdn_state_fp32_bytes = 0;     // total GDN recurrent state for slots at FP32
   uint64_t gdn_state_fp16_bytes = 0;     // total GDN recurrent state for slots at FP16
@@ -129,7 +131,7 @@ struct RqEligibleBytes {
   uint64_t dense = 0;
   uint64_t head = 0;
 };
-RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf);
+RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf, int n_main_layers = -1);
 
 // Shared prefill buffer env resolver matching pf_engine.cuh / engine_impl.cuh (VX_PF_BUFS & VX_PF_AUTO_1BUF).
 struct PfBufEnv {

@@ -6315,6 +6315,148 @@ int main(int argc, char** argv) {
       std::puts("PASS 52 Pack C2 Active Sparse QSA KvTier::Ram KvPagePool invariants verified");
     }
 
+    // PASS 53: v0.5.1 GitHub Issues #28, #29, #30 regressions (Q4 QJL env gating, K16V8/K8V4 VramBudgetInput,
+    //          Q4 QJL state_bytes, MTP exclusion in count_rq_eligible_bytes, DFlash2 prefill tap in pf_workspace_bytes,
+    //          and compact 1-buf 960 MB S4 prefill step-down on 8 GB 128K)
+    {
+      // 53.1 (#28): kv_qjl_env_enabled() defaults true and honors VX_KV_QJL=0/1 dynamically
+      {
+        ScopedEnv e_unset("VX_KV_QJL", nullptr);
+        check(vx::kv_qjl_env_enabled(), "PASS 53.1: kv_qjl_env_enabled defaults true when VX_KV_QJL is unset");
+        ScopedEnv e_off("VX_KV_QJL", "0");
+        check(!vx::kv_qjl_env_enabled(), "PASS 53.1: VX_KV_QJL=0 disables QJL");
+        ScopedEnv e_on("VX_KV_QJL", "1");
+        check(vx::kv_qjl_env_enabled(), "PASS 53.1: VX_KV_QJL=1 enables QJL");
+      }
+
+      // 53.2 (#29a): compute_vram_budget_plan must use kv_k8v4_bytes & kv_k16v8_bytes instead of falling back to FP16
+      {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = 7'000'000'000ULL;  // 8 GB card usable VRAM where 128K K8V4 keeps >=1.5 GB expert cache, while 128K FP16 overflows
+        in.dense_bytes = 2'650'000'000ULL;
+        in.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        in.head_rq_eligible_bytes = 320'000'000ULL;
+        in.routed_expert_bytes = 10'000'000'000ULL;
+        in.kv_fp16_bytes = 3'422'552'064ULL;    // 128K FP16 (~3.42 GB) -> overflows and triggers lossy Rung 5b
+        in.kv_k16v8_bytes = 2'600'000'000ULL;
+        in.kv_int8_bytes = 1'790'000'000ULL;
+        in.kv_k8v4_bytes = 1'237'319'680ULL;    // 128K K8V4 (~1.24 GB) -> fits cleanly with >=1.5 GB base expert cache
+        in.kv_q4_bytes = 1'017'118'720ULL;
+        in.gdn_state_fp32_bytes = 118'100'000ULL;
+        in.gdn_state_fp16_bytes = 59'050'000ULL;
+        in.runtime_fixed_bytes = 650'000'000ULL;
+        in.pf_2buf_bytes = 1'150'000'000ULL;
+        in.pf_1buf_bytes = 880'000'000ULL;
+        in.slots = 1;
+        in.ctx = 131072;
+        in.kv_explicit = true;
+        in.explicit_kv_mode = vx::KvMode::K8V4;
+
+        const VramBudgetPlan p_k8v4 = compute_vram_budget_plan(in);
+        VramBudgetInput in_f16_cmp = in;
+        in_f16_cmp.explicit_kv_mode = vx::KvMode::F16;
+        const VramBudgetPlan p_f16_cmp = compute_vram_budget_plan(in_f16_cmp);
+        check(p_k8v4.kv_mode == vx::KvMode::K8V4 &&
+                  p_k8v4.dense_rq == DenseRqAuto::None &&
+                  p_k8v4.head_rq == DenseRqAuto::None &&
+                  p_f16_cmp.dense_rq != DenseRqAuto::None &&
+                  p_k8v4.planned_non_expert_bytes < in.vram_avail_bytes,
+              "PASS 53.2: explicit K8V4 128K must use kv_k8v4_bytes and avoid spurious Rung 5b dense_rq/head_rq");
+
+        VramBudgetInput in_k16 = in;
+        in_k16.vram_avail_bytes = 9'000'000'000ULL;
+        in_k16.explicit_kv_mode = vx::KvMode::K16V8;
+        const VramBudgetPlan p_k16 = compute_vram_budget_plan(in_k16);
+        VramBudgetInput in_f16 = in_k16;
+        in_f16.explicit_kv_mode = vx::KvMode::F16;
+        const VramBudgetPlan p_f16 = compute_vram_budget_plan(in_f16);
+        check(p_k16.kv_mode == vx::KvMode::K16V8 &&
+                  p_k16.planned_non_expert_bytes < p_f16.planned_non_expert_bytes &&
+                  (p_f16.planned_non_expert_bytes - p_k16.planned_non_expert_bytes) >= 700'000'000ULL,
+              "PASS 53.2: explicit K16V8 must use kv_k16v8_bytes instead of kv_fp16_bytes");
+      }
+
+      // 53.3 (#29b): state_bytes(KvMode::Q4) includes exact TurboQuant QJL sidecar (720 B/tok on Qwen4) when enabled
+      {
+        StateShape ss{};
+        ss.n_qsa = 10; ss.kv_heads = 2; ss.key_len = 256; ss.value_len = 256; ss.ix_dim = 128; ss.ix_ratio = 4;
+        StateConfig sc{};
+        sc.ctx = 131072; sc.requests = 1; sc.set_kv(vx::KvMode::Q4);
+        ScopedEnv e_on("VX_KV_QJL", "1");
+        const StateBytes sb_on = state_bytes(ss, sc);
+        ScopedEnv e_off("VX_KV_QJL", "0");
+        const StateBytes sb_off = state_bytes(ss, sc);
+        check(sb_on.kv_per_token - sb_off.kv_per_token == 720ULL &&
+                  sb_on.kv_per_request - sb_off.kv_per_request == 720ULL * 131072ULL,
+              "PASS 53.3: state_bytes(Q4) must add exact 720 B/tok (90 MiB @ 128K) QJL sidecar when VX_KV_QJL != 0");
+      }
+
+      // 53.4 (#29c): count_rq_eligible_bytes(mf, n_main_layers) must exclude embedded MTP tensors (blk.<n_layer>.* / mtp.*)
+      {
+        ScopedTempFile tmp("vx_test_rq_mtp.gguf");
+        // Q8_0: 34 bytes / 32 elements -> [256, 256] = 272 * 256 = 69,632 bytes per tensor.
+        constexpr uint64_t kQ8MatBytes = 272ULL * 256ULL;
+        const std::vector<TestTensorSpec> specs = {
+            {"blk.0.attn_q.weight", {256, 256}, 8u /*Q8_0*/, 0ULL},
+            {"blk.39.attn_q.weight", {256, 256}, 8u /*Q8_0*/, kQ8MatBytes},
+            {"blk.40.attn_q.weight", {256, 256}, 8u /*Q8_0*/, 2ULL * kQ8MatBytes},
+            {"blk.40.ffn_gate_shexp.weight", {256, 256}, 8u /*Q8_0*/, 3ULL * kQ8MatBytes},
+            {"mtp.proj.weight", {256, 256}, 8u /*Q8_0*/, 4ULL * kQ8MatBytes},
+            {"output.weight", {256, 256}, 8u /*Q8_0*/, 5ULL * kQ8MatBytes},
+        };
+        write_test_gguf(tmp.path, {TestKv::str("general.architecture", "qwen4exp")}, specs,
+                        static_cast<size_t>(6ULL * kQ8MatBytes));
+        const auto mf = vx::gguf::ModelFiles::open(tmp.path);
+        const RqEligibleBytes rq = count_rq_eligible_bytes(mf, /*n_main_layers=*/40);
+        check(rq.dense == 2ULL * kQ8MatBytes && rq.head == kQ8MatBytes,
+              "PASS 53.4: count_rq_eligible_bytes must exclude embedded MTP layer blk.40.* and mtp.* tensors");
+      }
+
+      // 53.5 (#30a): pf_workspace_bytes must account for DFlash2 d2_pf_tap [C, 5, H] fp16 when dflash2_tap=true
+      {
+        vx::model::ModelBinding mb{};
+        mb.hp.n_layer = 40; mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.hc_low_rank = 64;
+        mb.hp.n_head = 16; mb.hp.n_head_kv = 2; mb.hp.key_length = 256;
+        mb.hp.indexer_heads = 4; mb.hp.indexer_key_length = 128;
+        mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_group = 16; mb.hp.ssm_dt_rank = 32;
+        mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.expert_ff = 512; mb.hp.shared_ff = 512;
+        mb.hp.n_vocab = 248320;
+        mb.hp.compress_ratios.assign(40, 0);
+        for (int i = 3; i < 40; i += 4) mb.hp.compress_ratios[static_cast<size_t>(i)] = 4;
+        mb.bytes.routed_expert_per_layer.assign(40, 268'000'000ULL);
+        vx::gpu::PfConfig pf53{};
+        pf53.chunk = 16384; pf53.sub = 2048; pf53.bufs = 1; pf53.hilo = false;
+        const double ws_no_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 16384, 1, -1.0, 8, 6, false, "80,86", false);
+        const double ws_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 16384, 1, -1.0, 8, 6, false, "80,86", true);
+        const double exp_delta = 16384.0 * 5.0 * 2048.0 * 2.0 + 4096.0;  // +320 MiB + 4 KiB
+        check(std::fabs((ws_tap - ws_no_tap) - exp_delta) < 1.0,
+              "PASS 53.5: pf_workspace_bytes(dflash2_tap=true) must add exact C*5*H*2+4096 bytes (+320 MiB @ C=16384)");
+        pf53.chunk = 4096; pf53.sub = 1024;
+        const double ws4_no = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 131072, 1, -1.0, 8, 6, false, "80,86", false);
+        const double ws4_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 131072, 1, -1.0, 8, 6, false, "80,86", true);
+        const double exp4_delta = 4096.0 * 5.0 * 2048.0 * 2.0 + 4096.0;  // +80 MiB + 4 KiB
+        check(std::fabs((ws4_tap - ws4_no) - exp4_delta) < 1.0,
+              "PASS 53.5: pf_workspace_bytes(dflash2_tap=true) must scale with C (+80 MiB @ C=4096)");
+      }
+
+      // 53.6 (#30b): compact 1-buf 960 MB S4 prefill floor rescues S4 on 6.34 GB 8 GB WDDM @ 128K K8V4
+      {
+        const uint64_t vram_3070 = 6'340'000'000ULL;
+        const uint64_t stg_dense = 3'450'000'000ULL;
+        const uint64_t rt_fixed = 500'000'000ULL;
+        const uint64_t kv_k8v4_tok = 9440ULL;  // Qwen4 K8V4 (10*2*(256+128+8+16) + 1280)
+        const uint64_t state_slot = 118'100'000ULL;
+        const auto fit_1100 = resolve_kv_budget(vram_3070, stg_dense, 1'100'000'000ULL, rt_fixed, 0ULL,
+                                                kv_k8v4_tok, state_slot, 1, 131072, true, true, false);
+        const auto fit_960 = resolve_kv_budget(vram_3070, stg_dense, 960'000'000ULL, rt_fixed, 0ULL,
+                                               kv_k8v4_tok, state_slot, 1, 131072, true, true, false);
+        check(fit_1100.disable_s4_prefill && !fit_960.disable_s4_prefill,
+              "PASS 53.6: compact 960 MB 1-buf S4 floor must keep S4 enabled on 6.34 GB @ 128K K8V4 where 1.10 GB failed");
+      }
+
+      std::puts("PASS 53 v0.5.1 GitHub Issues #28/#29/#30 regressions verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

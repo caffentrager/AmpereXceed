@@ -2327,12 +2327,12 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   s->dmtp_multi_bypass = false;
   // Always drain previous window's early D2H/D2D copy before target overwrites d_tap_buf, even on disarm early returns.
   wait_prev_early_copy(s);
-  drain_slow_ingest(s);
   if (!s->early_l45_on || !s->h_l45_armed || !d_tap_buf || n_rows <= 0 || n_rows > 16 ||
       !row_tokens || !row_positions) {
     disarm_l45_only(s);
     return;
   }
+  drain_slow_ingest(s);
   const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
   if (!s->slot_valid(req) || base_pos < 0 || base_pos > s->slot_kv_end[static_cast<size_t>(req)] ||
       base_pos + n_rows > s->max_ctx) {

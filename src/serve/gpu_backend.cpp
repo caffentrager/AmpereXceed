@@ -755,7 +755,8 @@ class GpuBackend final : public Backend {
                                           card_hbm_gbs, pin_slots, pin_ctx, bgt_extra_fixed, bgt_tier_vram_outer,
                                           tp_ep_cliff, d2_kv_curve);
         tp_ep_all_resident_est_outer = planned_tp_ep && (kv_bgt.fv_with_budget >= 0.9999);
-        single_high_res_est_outer = !has_multi_stages && (kv_bgt.fv_with_budget >= 0.95);
+        single_high_res_est_outer = !has_multi_stages &&
+                                    (kv_bgt.fv_with_budget >= 0.85 || kv_bgt.delta_miss_ms <= 0.1);
         if (!pin_slots) {
           slots = kv_bgt.slots;
           c.max_requests = slots;
@@ -1555,9 +1556,22 @@ class GpuBackend final : public Backend {
             fit_d2_curve = make_dflash2_kv_curve_for_devs(planned_stage_devs, fit_vram, slots, c.max_context, d2_req_auto_mtp, stage_d2_hint, vram_d2_plan);
           }
         }
-        const auto fit = plan::resolve_kv_budget(fit_vram, stg_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
-                                                 kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill || has_multi_stages, fit_d2_curve);
+        auto fit = plan::resolve_kv_budget(fit_vram, stg_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
+                                           kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                                           pin_slots, pin_ctx, pin_prefill || has_multi_stages, fit_d2_curve);
+        if (fit.disable_s4_prefill && s4_active_fit && c.prefill_workspace_bytes < 0 && !pin_prefill && !has_multi_stages) {
+          constexpr uint64_t kS4Compact1BufMinBytes = 960'000'000ULL;
+          if (s4_min_b > kS4Compact1BufMinBytes) {
+            const auto fit_1buf = plan::resolve_kv_budget(
+                fit_vram, stg_dense, kS4Compact1BufMinBytes, rt_fixed_b, auto_mtp_b,
+                kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                pin_slots, pin_ctx, false, fit_d2_curve);
+            if (!fit_1buf.disable_s4_prefill) {
+              fit = fit_1buf;
+              c.auto_prefill_bufs = 1;
+            }
+          }
+        }
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           std::fprintf(stderr,
                        "[vx serve] note: disabling auto-discovered MTP drafter on %.2f GB VRAM budget to fit model dense + prefill workspace (pass --drafter <path.vxd> to force)\n",
@@ -1597,7 +1611,7 @@ class GpuBackend final : public Backend {
           }
           if (!explicit_rows) {
             c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots,
-                                                              single_high_res_est_outer));
+                                                              false, single_high_res_est_outer));
           }
         }
       }
@@ -1825,7 +1839,7 @@ class GpuBackend final : public Backend {
         }
       }
       if (!explicit_rows) {
-        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
+        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots, false, single_high_res_est_outer));
         if (!o.count("max-rows") && !o.count("rows")) {
           sc.max_rows = align_bucket((fb_tier_vram > 0 && plan::is_small_vram_card(fb_tier_vram))
                                          ? std::max(8, c.max_rows)
@@ -1885,9 +1899,22 @@ class GpuBackend final : public Backend {
               {c.device}, fb_eff_vram, slots, c.max_context, d2_is_dmtp_dir && drafter_was_auto,
               sc.dflash2_model_hint, sc.dflash2_plan);
         }
-        const auto fit = plan::resolve_kv_budget(fb_eff_vram, fb_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
-                                                 kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill, fb_d2_curve);
+        auto fit = plan::resolve_kv_budget(fb_eff_vram, fb_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
+                                           kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                                           pin_slots, pin_ctx, pin_prefill, fb_d2_curve);
+        if (fit.disable_s4_prefill && s4_active_fb && c.prefill_workspace_bytes < 0 && !pin_prefill) {
+          constexpr uint64_t kS4Compact1BufMinBytes = 960'000'000ULL;
+          if (s4_min_b > kS4Compact1BufMinBytes) {
+            const auto fit_1buf = plan::resolve_kv_budget(
+                fb_eff_vram, fb_dense, kS4Compact1BufMinBytes, rt_fixed_b, auto_mtp_b,
+                kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                pin_slots, pin_ctx, false, fb_d2_curve);
+            if (!fit_1buf.disable_s4_prefill) {
+              fit = fit_1buf;
+              c.auto_prefill_bufs = 1;
+            }
+          }
+        }
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           sc.drafter.clear();
           sc.draft_vocab.clear();
@@ -1913,7 +1940,7 @@ class GpuBackend final : public Backend {
           }
           if (!explicit_rows) {
             c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots,
-                                                              single_high_res_est_outer));
+                                                              false, single_high_res_est_outer));
           }
         }
       }

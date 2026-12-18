@@ -1021,7 +1021,7 @@ struct Prefiller::Impl {
         ext_q8_ws.base = PA.h;
         ext_q8_ws.bytes = pa_h_bytes;
       } else {
-        const size_t alloc_b = std::max(q8_x_bytes, align256(s * kmax * sizeof(__half)) + 4096ull);
+        const size_t alloc_b = std::max<size_t>(q8_x_bytes, align256(s * kmax * sizeof(__half)) + size_t{4096});
         q8_imma_ws = alloc<uint8_t>(alloc_b);
         ext_q8_ws.base = q8_imma_ws;
         ext_q8_ws.bytes = alloc_b;
@@ -5227,6 +5227,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
         cfg.sel_rows = std::min(cfg.sel_rows, 64);
       }
+      const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn_idx = [&](int c, int s, bool idx_tc_on) {
         PfConfig tc = cfg;
         tc.chunk = c;
@@ -5234,7 +5235,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.idx_tc = idx_tc_on;
         return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
                                            e.cfg.card.cc_major, e.cfg.card.cc_minor,
-                                           e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device));
+                                           e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device),
+                                           pf_host::kPfCompiledCudaArchs, d2_tap);
       };
       auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
@@ -5440,10 +5442,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double live_cap = static_cast<double>(cur_free - (144ULL << 20));
       if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
     }
+    const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
     while (has_live_budget &&
            pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
                                        e.cfg.card.cc_major, e.cfg.card.cc_minor,
-                                       e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device)) > reserve_budget_b) {
+                                       e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device),
+                                       pf_host::kPfCompiledCudaArchs, d2_tap) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }

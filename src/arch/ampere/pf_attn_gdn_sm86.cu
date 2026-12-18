@@ -60,10 +60,63 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_
   const int src_bytes = pred ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
 }
+__device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* gmem_ptr, bool pred) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  const int src_bytes = pred ? 8 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+}
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+// In-place zero-extra-SMEM unpack of staged [32][256] int8 codes (0..8191 B) + [32][4] fp16 scales (8192..8447 B)
+// into XOR-swizzled [32][256] __half dst (16,384 B) for 128-thread (4-warp) CTAs.
+__device__ __forceinline__ void unpack_i8_32_128t(__half* dst, int w, int sg, int sl) {
+  const int8_t* raw_c = reinterpret_cast<const int8_t*>(dst);
+  const __half* raw_s = reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(dst) + 8192);
+  uint4 c0[2], c1[2];
+  __half s0[2], s1[2];
+  const int g_lo = sl >> 2;
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 16 + w * 4 + sg;
+    c0[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + sl * 16);
+    c1[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + 128 + sl * 16);
+    s0[pass] = raw_s[tok_local * 4 + g_lo];
+    s1[pass] = raw_s[tok_local * 4 + 2 + g_lo];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 16 + w * 4 + sg;
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16)) =
+        vx::kern::kvq8_u2_to_half8(c0[pass].x, c0[pass].y, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16 + 8)) =
+        vx::kern::kvq8_u2_to_half8(c0[pass].z, c0[pass].w, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16)) =
+        vx::kern::kvq8_u2_to_half8(c1[pass].x, c1[pass].y, s1[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16 + 8)) =
+        vx::kern::kvq8_u2_to_half8(c1[pass].z, c1[pass].w, s1[pass]);
+  }
+  __syncthreads();
+}
+// Same in-place unpack for 256-thread (8-warp) CTAs handling 32 tokens (1 pass/thread).
+__device__ __forceinline__ void unpack_i8_32_256t(__half* dst, int w_glob, int sg, int sl) {
+  const int8_t* raw_c = reinterpret_cast<const int8_t*>(dst);
+  const __half* raw_s = reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(dst) + 8192);
+  const int tok_local = w_glob * 4 + sg;
+  const int g_lo = sl >> 2;
+  const uint4 c0 = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + sl * 16);
+  const uint4 c1 = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + 128 + sl * 16);
+  const __half s0 = raw_s[tok_local * 4 + g_lo];
+  const __half s1 = raw_s[tok_local * 4 + 2 + g_lo];
+  __syncthreads();
+  *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16)) = vx::kern::kvq8_u2_to_half8(c0.x, c0.y, s0);
+  *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16 + 8)) = vx::kern::kvq8_u2_to_half8(c0.z, c0.w, s0);
+  *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16)) = vx::kern::kvq8_u2_to_half8(c1.x, c1.y, s1);
+  *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16 + 8)) = vx::kern::kvq8_u2_to_half8(c1.z, c1.w, s1);
+  __syncthreads();
 }
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                             const void* smem_ptr) {
@@ -212,7 +265,43 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
   const bool p2 = (qp.page > 0) && ((qp.page & pmask) == 0);
   const int pshift = p2 ? (__ffs(qp.page) - 1) : 0;
 
+  const bool has_ram = (qp.k_ram != nullptr);
+  constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
+  constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
+  constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
+  constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
+  constexpr bool k_is_f16 = (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8);
+  constexpr bool v_is_f16 = (KM == vx::KvMode::F16);
+
   auto issue_kv = [&](int c0, bool is_v) {
+    const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
+    const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
+    if (cur_i8 && !has_ram) {
+      int8_t* raw_c = reinterpret_cast<int8_t*>(sm.kv);
+      __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(sm.kv) + 8192);
+      const int8_t* base_c = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
+      const __half* base_s = is_v ? qp.v_scale : qp.k_scale;
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int tok_local = pass * 16 + w * 4 + sg;
+        const int ti = c0 + tok_local;
+        const bool valid = (ti <= max_pos);
+        long long row_base = 0;
+        if (sl == 0 && valid) {
+          const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
+          const int rem = p2 ? (ti & pmask) : (ti % qp.page);
+          const int page_id = page_of(bt[pg]);
+          row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+        }
+        row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+        cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+        cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+        if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+      }
+      cp_async_commit();
+      return;
+    }
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int tok_local = pass * 16 + w * 4 + sg;
@@ -223,18 +312,13 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
         const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
         const int rem = p2 ? (ti & pmask) : (ti % qp.page);
         const int page_id = page_of(bt[pg]);
-        row_base = kv_row_enc(qp, page_id, rem, sstep);
+        row_base = has_ram ? kv_row_enc(qp, page_id, rem, sstep)
+                           : (static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep));
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+      const bool is_ram = has_ram && (row_base < 0);
       const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
       const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
-      constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
-      constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
-      constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
-      constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
-      const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
-      const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
       if (cur_i8) {
         const int64_t e0 = bo + rb_dec + sl * 8;
         const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
@@ -274,7 +358,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
         }
       }
     }
-    if ((!is_v && (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8)) || (is_v && KM == vx::KvMode::F16)) cp_async_commit();
+    if (((!is_v && k_is_f16) || (is_v && v_is_f16)) && !has_ram) cp_async_commit();
   };
 
   float O[32][4];
@@ -301,8 +385,20 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
 
   for (int c0 = 0; c0 <= max_pos; c0 += BC) {
     issue_kv(c0, false);
-    if constexpr (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8) cp_async_wait<0>();
-    __syncthreads();
+    if constexpr (k_is_f16) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (k_is_i8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_32_128t(sm.kv, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }
 
     // Q * K^T via full-rate HMMA.16816.F16 (2 halves of 128 dims folded into FP32!)
     float Sh[4][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
@@ -390,8 +486,20 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
     l0 = fmaf(l0, alpha0, sum0 * beta0);
     l1 = fmaf(l1, alpha1, sum1 * beta1);
 
-    if constexpr (KM == vx::KvMode::F16) cp_async_wait<0>();
-    __syncthreads();  // V[32][256] ready
+    if constexpr (v_is_f16) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (v_is_i8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_32_128t(sm.kv, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }  // V[32][256] ready
 
     // O = O * alpha + (P_tile * V) * beta via full-rate HMMA.16816.F16 (processed per np so only 4 live half2 regs!)
 #pragma unroll
@@ -588,8 +696,44 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
       }
     };
 
+    const bool has_ram = (qp.k_ram != nullptr);
+    constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
+    constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
+    constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
+    constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
+    constexpr bool k_is_f16 = (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8);
+    constexpr bool v_is_f16 = (KM == vx::KvMode::F16);
+
     auto issue_load_kv = [&](int slot, __half* dst, bool is_v) {
       const int cnt = sm.u_cnt[slot];
+      const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
+      const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
+      if (cur_i8 && !has_ram) {
+        int8_t* raw_c = reinterpret_cast<int8_t*>(dst);
+        __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(dst) + 8192);
+        const int8_t* base_c = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
+        const __half* base_s = is_v ? qp.v_scale : qp.k_scale;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+          const int tok_local = pass * 16 + w * 4 + sg;
+          const bool valid = (tok_local < cnt);
+          long long row_base = 0;
+          if (sl == 0 && valid) {
+            const int ti = sm.u_tok[slot][tok_local];
+            const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
+            const int rem = p2 ? (ti & pmask) : (ti % qp.page);
+            const int page_id = page_of(bt[pg]);
+            row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+          }
+          row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+          const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+          cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+          cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+          if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+        }
+        cp_async_commit();
+        return;
+      }
 #pragma unroll
       for (int pass = 0; pass < 2; ++pass) {
         const int tok_local = pass * 16 + w * 4 + sg;
@@ -600,18 +744,13 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
           const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
           const int rem = p2 ? (ti & pmask) : (ti % qp.page);
           const int page_id = page_of(bt[pg]);
-          row_base = kv_row_enc(qp, page_id, rem, sstep);
+          row_base = has_ram ? kv_row_enc(qp, page_id, rem, sstep)
+                             : (static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep));
         }
         row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-        const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+        const bool is_ram = has_ram && (row_base < 0);
         const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
         const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
-        constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
-        constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
-        constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
-        constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
-        const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
-        const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
         if (cur_i8) {
           const int64_t e0 = bo + rb_dec + sl * 8;
           const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
@@ -651,7 +790,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
           }
         }
       }
-      if ((!is_v && (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8)) || (is_v && KM == vx::KvMode::F16)) cp_async_commit();
+      if (((!is_v && k_is_f16) || (is_v && v_is_f16)) && !has_ram) cp_async_commit();
     };
 
     if (w == 0) {
@@ -731,8 +870,20 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
       const int nh = sm.u_cnt[cur];
       if (nh <= 0) break;
 
-      if constexpr (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8) cp_async_wait<0>();
-      __syncthreads();
+      if constexpr (k_is_f16) {
+        if (!has_ram) cp_async_wait<0>();
+        __syncthreads();
+      } else if constexpr (k_is_i8) {
+        if (!has_ram) {
+          cp_async_wait<0>();
+          __syncthreads();
+          unpack_i8_32_128t(sm.k, w, sg, sl);
+        } else {
+          __syncthreads();
+        }
+      } else {
+        __syncthreads();
+      }
 
       issue_load_kv(cur, sm.v, true);
 
@@ -816,8 +967,20 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
 
       if (w == 0) emit_union_chunk_w0(nxt);
 
-      if constexpr (KM == vx::KvMode::F16) cp_async_wait<0>();
-      __syncthreads();
+      if constexpr (v_is_f16) {
+        if (!has_ram) cp_async_wait<0>();
+        __syncthreads();
+      } else if constexpr (v_is_i8) {
+        if (!has_ram) {
+          cp_async_wait<0>();
+          __syncthreads();
+          unpack_i8_32_128t(sm.v, w, sg, sl);
+        } else {
+          __syncthreads();
+        }
+      } else {
+        __syncthreads();
+      }
 
       if (tid < 16) {
         const float mo = sm.mrow[tid];
@@ -1073,29 +1236,55 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
       if (lane == 0) sm.u_cnt[slot] = cnt;
     };
 
+    const bool has_ram = (qp.k_ram != nullptr);
+    constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
+    constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
+    constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
+    constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
+    constexpr bool k_is_f16 = (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8);
+    constexpr bool v_is_f16 = (KM == vx::KvMode::F16);
+
     // All 256 threads (8 warps x 4 subwarps = 32 tokens) load K or V in a SINGLE pass!
     auto issue_load_kv = [&](int slot, __half* dst, bool is_v) {
       const int cnt = sm.u_cnt[slot];
       const int tok_local = w_glob * 4 + sg;  // 0..31 (1 subwarp per KV token!)
       const bool valid = (tok_local < cnt);
+      const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
+      const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
+      if (cur_i8 && !has_ram) {
+        int8_t* raw_c = reinterpret_cast<int8_t*>(dst);
+        __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(dst) + 8192);
+        const int8_t* base_c = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
+        const __half* base_s = is_v ? qp.v_scale : qp.k_scale;
+        long long row_base = 0;
+        if (sl == 0 && valid) {
+          const int ti = sm.u_tok[slot][tok_local];
+          const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
+          const int rem = p2 ? (ti & pmask) : (ti % qp.page);
+          const int page_id = page_of(bt[pg]);
+          row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+        }
+        row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+        cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+        cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+        if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+        cp_async_commit();
+        return;
+      }
       long long row_base = 0;
       if (sl == 0 && valid) {
         const int ti = sm.u_tok[slot][tok_local];
         const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
         const int rem = p2 ? (ti & pmask) : (ti % qp.page);
         const int page_id = page_of(bt[pg]);
-        row_base = kv_row_enc(qp, page_id, rem, sstep);
+        row_base = has_ram ? kv_row_enc(qp, page_id, rem, sstep)
+                           : (static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep));
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+      const bool is_ram = has_ram && (row_base < 0);
       const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
       const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
-      constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
-      constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
-      constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
-      constexpr bool v_is_q4 = (KM == vx::KvMode::Q4 || KM == vx::KvMode::K8V4);
-      const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
-      const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
       if (cur_i8) {
         const int64_t e0 = bo + rb_dec + sl * 8;
         const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
@@ -1133,7 +1322,7 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
             cp_async_cg_16(dst + sw256_e(tok_local, col), src + 64 * u, valid);
           }
         }
-        cp_async_commit();
+        if (((!is_v && k_is_f16) || (is_v && v_is_f16)) && !has_ram) cp_async_commit();
       }
     };
 
@@ -1226,8 +1415,20 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
       const int nh = sm.u_cnt[cur];
       if (nh <= 0) break;
 
-      if constexpr (KM == vx::KvMode::F16 || KM == vx::KvMode::K16V8) cp_async_wait<0>();
-      __syncthreads();
+      if constexpr (k_is_f16) {
+        if (!has_ram) cp_async_wait<0>();
+        __syncthreads();
+      } else if constexpr (k_is_i8) {
+        if (!has_ram) {
+          cp_async_wait<0>();
+          __syncthreads();
+          unpack_i8_32_256t(sm.k, w_glob, sg, sl);
+        } else {
+          __syncthreads();
+        }
+      } else {
+        __syncthreads();
+      }
 
       issue_load_kv(cur, sm.v, true);
 
@@ -1312,8 +1513,20 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
 
       if (w_glob == 0) emit_union4_w0(nxt);
 
-      if constexpr (KM == vx::KvMode::F16) cp_async_wait<0>();
-      __syncthreads();
+      if constexpr (v_is_f16) {
+        if (!has_ram) cp_async_wait<0>();
+        __syncthreads();
+      } else if constexpr (v_is_i8) {
+        if (!has_ram) {
+          cp_async_wait<0>();
+          __syncthreads();
+          unpack_i8_32_256t(sm.v, w_glob, sg, sl);
+        } else {
+          __syncthreads();
+        }
+      } else {
+        __syncthreads();
+      }
 
       if (tid < 32) {
         const int hc = tid >> 4;

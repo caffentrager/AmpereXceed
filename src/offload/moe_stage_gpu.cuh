@@ -1559,10 +1559,11 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       s_ptr[e] = 0ull;
     }
   }
-  {
+  if (s_m > 0) {
     // Demand pull (grade 0): 2-phase allocation prioritizes multi-row experts (ncl[e] >= 2) into VRAM victims/staging
     // before single-row misses so speculative verify overflow never amplifies zero-copy PCIe reads 2-4x, and tracks
     // staging slot consumption independently via s_stage_used so victim landings never waste staging slots.
+    // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
     (void)mi;
     const bool link_miss = miss && !(cpu_ok && ce < k);
     for (int pass = 0; pass < 2; ++pass) {

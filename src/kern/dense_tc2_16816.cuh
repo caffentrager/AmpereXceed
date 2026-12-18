@@ -1060,21 +1060,23 @@ __global__ void __launch_bounds__(256) tc2_prep_xf16_kernel(
   }
 }
 
-template <int F, int NP, class EP, bool HI_ONLY = false>
+template <int F, int NP, class EP, bool HI_ONLY = false, bool FUSED_AM = false>
 __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
     tc2_16816_kernel(const GemvArgs a, const EP ep, int S, int slot, [[maybe_unused]] int fp4_mode = 1,
-                     bool prepped_x = false, float* __restrict__ am_v = nullptr, int32_t* __restrict__ am_i = nullptr) {
+                     [[maybe_unused]] bool prepped_x = false, [[maybe_unused]] float* __restrict__ am_v = nullptr,
+                     [[maybe_unused]] int32_t* __restrict__ am_i = nullptr) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
   using D = Fmt16816<F>;
   using Io = typename D::Io;
   constexpr int kToksPerP = HI_ONLY ? 8 : 4;
   constexpr int kRowCap = kToksPerP * NP;
+  constexpr bool kFusedAm = FUSED_AM && std::is_same_v<EP, EpStore>;
   extern __shared__ __align__(16) uint8_t tc2_sm[];
   __shared__ float tc2_red[kWarps][kRowCap];
   __shared__ float tc2_scl[kRowCap], tc2_inv[kRowCap];
   __shared__ float xsum32[D::HAS_MIN ? kRowCap : 1][(F == T_Q2_K) ? 16 : 8];
-  __shared__ float s_amv[std::is_same_v<EP, EpStore> ? kWarps : 1][std::is_same_v<EP, EpStore> ? kRowCap : 1];
-  __shared__ int32_t s_ami[std::is_same_v<EP, EpStore> ? kWarps : 1][std::is_same_v<EP, EpStore> ? kRowCap : 1];
+  __shared__ float s_amv[kFusedAm ? kWarps : 1][kFusedAm ? kRowCap : 1];
+  __shared__ int32_t s_ami[kFusedAm ? kWarps : 1][kFusedAm ? kRowCap : 1];
 #if VX_ARCH_HAS_MMA_SM120_FP4
   __shared__ uint8_t sfb_sm[(F == T_MXFP4 || F == T_NVFP4) ? (8 * NP) : 1][16];
 #endif
@@ -1094,7 +1096,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int group_id = lane >> 2, t4 = lane & 3;
   const int n = active_rows(a.hdr, a.rows, kRowCap);
-  if constexpr (std::is_same_v<EP, EpStore>) {
+  if constexpr (kFusedAm) {
     if (am_v && lane < kRowCap) {
       s_amv[warp][lane] = -INFINITY;
       s_ami[warp][lane] = 0x7fffffff;
@@ -1143,7 +1145,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
       tc2_inv[threadIdx.x] = 1.f;
     }
     __syncthreads();
-  } else if (HI_ONLY && !D::HAS_MIN && prepped_x) {
+  } else if (kFusedAm && HI_ONLY && !D::HAS_MIN && prepped_x) {
     if (threadIdx.x < kRowCap) {
       tc2_scl[threadIdx.x] = (static_cast<int>(threadIdx.x) < n) ? g_tc2_xscl[slot][threadIdx.x] : 0.f;
       tc2_inv[threadIdx.x] = 1.f;
@@ -1208,7 +1210,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
         const int k4_128 = threadIdx.x & 31;
         const int t_q = threadIdx.x >> 5;
         if constexpr (HI_ONLY) {
-          if constexpr (!D::HAS_MIN) {
+          if constexpr (kFusedAm && !D::HAS_MIN) {
             if (prepped_x) {
               const __half* xh_sb = g_tc2_xf16[slot] + static_cast<int64_t>(csb) * D::QK;
 #pragma unroll
@@ -1354,7 +1356,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
 #endif
         {
           if constexpr (HI_ONLY) {
-            if constexpr (!D::HAS_MIN) {
+            if constexpr (kFusedAm && !D::HAS_MIN) {
               if (prepped_x) {
                 const __half* xh_sb = g_tc2_xf16[slot] + static_cast<int64_t>(csb) * D::QK;
 #pragma unroll
@@ -1934,7 +1936,94 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
     }
 
     const int row0 = ct * kRows + warp * 16;
-    if (HI_ONLY || t4 < 2) {
+    if constexpr (kFusedAm) {
+      auto am_upd = [](float& bv, int32_t& bi, float v, int32_t idx) {
+        if (isfinite(v) && (v > bv || (v == bv && idx < bi))) {
+          bv = v;
+          bi = idx;
+        }
+      };
+      const int r0 = row0 + group_id;
+      const int r2 = r0 + 8;
+      const bool active_t = HI_ONLY || (t4 < 2);
+      const bool do_am = (am_v != nullptr && S == 1);
+#pragma unroll
+      for (int p = 0; p < NP; ++p) {
+        const int tok0 = kToksPerP * p + 2 * t4;
+        const int tok1 = tok0 + 1;
+        float bv0 = -INFINITY, bv1 = -INFINITY;
+        int32_t bi0 = 0x7fffffff, bi1 = 0x7fffffff;
+        if (active_t) {
+          if (tok0 < n) {
+            if (r0 < a.total_rows) {
+              float v = __fmul_rn(acc[p][0], tc2_scl[tok0]);
+              if constexpr (D::HAS_MIN) v -= min_acc[p][0];
+              if (S == 1) {
+                int sg = 0, lo = 0;
+                seg_of(a, r0, sg, lo);
+                ep.store(a, sg, lo, tok0, v);
+              } else {
+                ws[(static_cast<int64_t>(s) * kRowCap + tok0) * a.total_rows + r0] = v;
+              }
+              if (do_am) am_upd(bv0, bi0, v, r0);
+            }
+            if (r2 < a.total_rows) {
+              float v = __fmul_rn(acc[p][2], tc2_scl[tok0]);
+              if constexpr (D::HAS_MIN) v -= min_acc[p][2];
+              if (S == 1) {
+                int sg = 0, lo = 0;
+                seg_of(a, r2, sg, lo);
+                ep.store(a, sg, lo, tok0, v);
+              } else {
+                ws[(static_cast<int64_t>(s) * kRowCap + tok0) * a.total_rows + r2] = v;
+              }
+              if (do_am) am_upd(bv0, bi0, v, r2);
+            }
+          }
+          if (tok1 < n) {
+            if (r0 < a.total_rows) {
+              float v = __fmul_rn(acc[p][1], tc2_scl[tok1]);
+              if constexpr (D::HAS_MIN) v -= min_acc[p][1];
+              if (S == 1) {
+                int sg = 0, lo = 0;
+                seg_of(a, r0, sg, lo);
+                ep.store(a, sg, lo, tok1, v);
+              } else {
+                ws[(static_cast<int64_t>(s) * kRowCap + tok1) * a.total_rows + r0] = v;
+              }
+              if (do_am) am_upd(bv1, bi1, v, r0);
+            }
+            if (r2 < a.total_rows) {
+              float v = __fmul_rn(acc[p][3], tc2_scl[tok1]);
+              if constexpr (D::HAS_MIN) v -= min_acc[p][3];
+              if (S == 1) {
+                int sg = 0, lo = 0;
+                seg_of(a, r2, sg, lo);
+                ep.store(a, sg, lo, tok1, v);
+              } else {
+                ws[(static_cast<int64_t>(s) * kRowCap + tok1) * a.total_rows + r2] = v;
+              }
+              if (do_am) am_upd(bv1, bi1, v, r2);
+            }
+          }
+        }
+        if (do_am) {
+#pragma unroll
+          for (int o = 4; o <= 16; o <<= 1) {
+            const float ov0 = __shfl_xor_sync(0xffffffffu, bv0, o);
+            const int32_t oi0 = __shfl_xor_sync(0xffffffffu, bi0, o);
+            am_upd(bv0, bi0, ov0, oi0);
+            const float ov1 = __shfl_xor_sync(0xffffffffu, bv1, o);
+            const int32_t oi1 = __shfl_xor_sync(0xffffffffu, bi1, o);
+            am_upd(bv1, bi1, ov1, oi1);
+          }
+          if (group_id == 0 && active_t) {
+            if (tok0 < n) am_upd(s_amv[warp][tok0], s_ami[warp][tok0], bv0, bi0);
+            if (tok1 < n) am_upd(s_amv[warp][tok1], s_ami[warp][tok1], bv1, bi1);
+          }
+        }
+      }
+    } else if (HI_ONLY || t4 < 2) {
       if constexpr (std::is_same_v<EP, EpCombine>) {
         float out_v[NP][4];
 #pragma unroll
@@ -1986,65 +2075,6 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
         }
       }
     }
-    if constexpr (std::is_same_v<EP, EpStore>) {
-      if (am_v && S == 1) {
-        auto am_upd = [](float& bv, int32_t& bi, float v, int32_t idx) {
-          if (isfinite(v) && (v > bv || (v == bv && idx < bi))) {
-            bv = v;
-            bi = idx;
-          }
-        };
-        const int r0 = row0 + group_id;
-        const int r2 = r0 + 8;
-        const bool active_t = HI_ONLY || (t4 < 2);
-#pragma unroll
-        for (int p = 0; p < NP; ++p) {
-          const int tok0 = kToksPerP * p + 2 * t4;
-          const int tok1 = tok0 + 1;
-          float bv0 = -INFINITY, bv1 = -INFINITY;
-          int32_t bi0 = 0x7fffffff, bi1 = 0x7fffffff;
-          if (active_t) {
-            if (tok0 < n) {
-              if (r0 < a.total_rows) {
-                float v = __fmul_rn(acc[p][0], tc2_scl[tok0]);
-                if constexpr (D::HAS_MIN) v -= min_acc[p][0];
-                am_upd(bv0, bi0, v, r0);
-              }
-              if (r2 < a.total_rows) {
-                float v = __fmul_rn(acc[p][2], tc2_scl[tok0]);
-                if constexpr (D::HAS_MIN) v -= min_acc[p][2];
-                am_upd(bv0, bi0, v, r2);
-              }
-            }
-            if (tok1 < n) {
-              if (r0 < a.total_rows) {
-                float v = __fmul_rn(acc[p][1], tc2_scl[tok1]);
-                if constexpr (D::HAS_MIN) v -= min_acc[p][1];
-                am_upd(bv1, bi1, v, r0);
-              }
-              if (r2 < a.total_rows) {
-                float v = __fmul_rn(acc[p][3], tc2_scl[tok1]);
-                if constexpr (D::HAS_MIN) v -= min_acc[p][3];
-                am_upd(bv1, bi1, v, r2);
-              }
-            }
-          }
-#pragma unroll
-          for (int o = 4; o <= 16; o <<= 1) {
-            const float ov0 = __shfl_xor_sync(0xffffffffu, bv0, o);
-            const int32_t oi0 = __shfl_xor_sync(0xffffffffu, bi0, o);
-            am_upd(bv0, bi0, ov0, oi0);
-            const float ov1 = __shfl_xor_sync(0xffffffffu, bv1, o);
-            const int32_t oi1 = __shfl_xor_sync(0xffffffffu, bi1, o);
-            am_upd(bv1, bi1, ov1, oi1);
-          }
-          if (group_id == 0 && active_t) {
-            if (tok0 < n) am_upd(s_amv[warp][tok0], s_ami[warp][tok0], bv0, bi0);
-            if (tok1 < n) am_upd(s_amv[warp][tok1], s_ami[warp][tok1], bv1, bi1);
-          }
-        }
-      }
-    }
 
     if (S > 1) {
       __syncthreads();
@@ -2072,7 +2102,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
     ct += tstep;
     if (ct < ntiles) cg = grp(ct);
   }
-  if constexpr (std::is_same_v<EP, EpStore>) {
+  if constexpr (kFusedAm) {
     if (am_v && S == 1) {
       __syncthreads();
       if (threadIdx.x < kRowCap) {
@@ -2228,7 +2258,7 @@ bool supported(int type, const GemvArgs& a, int R) {
                     static_cast<int64_t>(S) * row_cap * a.total_rows <= tc2v3::kTc2WsFloats);
 }
 
-template <int F, int NP, class EP, bool HI_ONLY = false>
+template <int F, int NP, class EP, bool HI_ONLY = false, bool FUSED_AM = false>
 inline int prepare_f(size_t smem) {
   struct Rec {
     size_t smem;
@@ -2247,17 +2277,17 @@ inline int prepare_f(size_t smem) {
     }
   }
   if (smem > 48 * 1024 && smem > opt) {
-    VX_CK(cudaFuncSetAttribute(tc2_16816_kernel<F, NP, EP, HI_ONLY>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    VX_CK(cudaFuncSetAttribute(tc2_16816_kernel<F, NP, EP, HI_ONLY, FUSED_AM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(smem)));
   }
   int bps = 0;
-  VX_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, tc2_16816_kernel<F, NP, EP, HI_ONLY>, kThreads, smem));
+  VX_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, tc2_16816_kernel<F, NP, EP, HI_ONLY, FUSED_AM>, kThreads, smem));
   bps = std::max(bps, 1);
   recs.push_back({dev, {smem, bps}});
   return bps;
 }
 
-template <int F, class EP = EpStore>
+template <int F, class EP = EpStore, bool FUSED_AM = false>
 inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}, int s_override = 0,
                              int fp4_mode_override = -1, float* am_v = nullptr, int32_t* am_i = nullptr,
                              int max_parts = 0) {
@@ -2297,14 +2327,14 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
         const int row_cap = 8 * np;
         const int S = s_override > 0 ? s_override : splits(a.ncols, a.total_rows, Fmt16816<F>::QK, row_cap, np);
         const int ntiles = (a.total_rows + kRows - 1) / kRows;
-        const bool do_prep_x = (!Fmt16816<F>::HAS_MIN) && (F != T_MXFP4 && F != T_NVFP4) &&
-                               (S == 1) && (ntiles >= 256) && (a.ncols <= kPrepXMaxK) && (row_cap <= kPrepXMaxR);
+        const bool do_prep_x = FUSED_AM && (!Fmt16816<F>::HAS_MIN) && (F != T_MXFP4 && F != T_NVFP4) &&
+                               (S == 1) && (ntiles >= 512) && (a.ncols <= kPrepXMaxK) && (row_cap <= kPrepXMaxR);
         const int slot = (S > 1 || do_prep_x) ? ::vx::kern::dense::tc2_slot(st) : 0;
         if (S > 1 && (ntiles > tc2v3::kTc2MaxTiles ||
                       static_cast<int64_t>(S) * row_cap * a.total_rows > tc2v3::kTc2WsFloats))
           ::vx::fail("tc2_16816: split scratch too small ({} tiles, S {}, rows {}, cap {})", ntiles, S, a.total_rows, row_cap);
         const size_t smem = smem_bytes<F>(np);
-        const int bps = (np == 1) ? prepare_f<F, 1, EP, true>(smem) : prepare_f<F, 2, EP, true>(smem);
+        const int bps = (np == 1) ? prepare_f<F, 1, EP, true, FUSED_AM>(smem) : prepare_f<F, 2, EP, true, FUSED_AM>(smem);
         const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
                                 ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
@@ -2322,8 +2352,8 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
         const int fp4_mode = (fp4_mode_override >= 0) ? fp4_mode_override : sm120_fp4_tc_mode();
         float* const pass_amv = (S == 1) ? am_v : nullptr;
         int32_t* const pass_ami = (S == 1) ? am_i : nullptr;
-        if (np == 1) tc2_16816_kernel<F, 1, EP, true><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
-        else tc2_16816_kernel<F, 2, EP, true><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
+        if (np == 1) tc2_16816_kernel<F, 1, EP, true, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
+        else tc2_16816_kernel<F, 2, EP, true, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
         return grid;
       }
     }
@@ -2337,9 +2367,9 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
       ::vx::fail("tc2_16816: split scratch too small ({} tiles, S {}, rows {}, cap {})", ntiles, S, a.total_rows, row_cap);
     const size_t smem = smem_bytes<F>(np);
     int bps = 1;
-    if (np == 1) bps = prepare_f<F, 1, EP>(smem);
-    else if (np == 2) bps = prepare_f<F, 2, EP>(smem);
-    else if constexpr (Ok16816R16<F>::value) bps = prepare_f<F, 4, EP>(smem);
+    if (np == 1) bps = prepare_f<F, 1, EP, false, FUSED_AM>(smem);
+    else if (np == 2) bps = prepare_f<F, 2, EP, false, FUSED_AM>(smem);
+    else if constexpr (Ok16816R16<F>::value) bps = prepare_f<F, 4, EP, false, FUSED_AM>(smem);
     const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
                             ? ::vx::kern::dense::tc2_bps_cap_tls()
                             : bps;
@@ -2356,9 +2386,9 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
     const int fp4_mode = (fp4_mode_override >= 0) ? fp4_mode_override : sm120_fp4_tc_mode();
     float* const pass_amv = (S == 1) ? am_v : nullptr;
     int32_t* const pass_ami = (S == 1) ? am_i : nullptr;
-    if (np == 1) tc2_16816_kernel<F, 1, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
-    else if (np == 2) tc2_16816_kernel<F, 2, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
-    else if constexpr (Ok16816R16<F>::value) tc2_16816_kernel<F, 4, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    if (np == 1) tc2_16816_kernel<F, 1, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    else if (np == 2) tc2_16816_kernel<F, 2, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    else if constexpr (Ok16816R16<F>::value) tc2_16816_kernel<F, 4, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
     return grid;
   }
   return 0;
@@ -2488,15 +2518,15 @@ inline bool try_launch_head_argmax_tpl(int type, const GemvArgs& a, int R, float
   }
   int grid = 0;
   if (type == T_Q8_0 && effective_qk(type, a.ncols) == 128) {
-    grid = launch_f_ret_grid<kFmtQ8_0_128, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts);
+    grid = launch_f_ret_grid<kFmtQ8_0_128, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts);
   } else {
     switch (type) {
-      case T_Q6_K: grid = launch_f_ret_grid<T_Q6_K, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
-      case T_Q5_K: grid = launch_f_ret_grid<T_Q5_K, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
-      case T_Q4_K: grid = launch_f_ret_grid<T_Q4_K, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
-      case T_Q8_0: grid = launch_f_ret_grid<T_Q8_0, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
-      case T_BF16: grid = launch_f_ret_grid<T_BF16, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
-      case T_F16: grid = launch_f_ret_grid<T_F16, EpStore>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_Q6_K: grid = launch_f_ret_grid<T_Q6_K, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_Q5_K: grid = launch_f_ret_grid<T_Q5_K, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_Q4_K: grid = launch_f_ret_grid<T_Q4_K, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_Q8_0: grid = launch_f_ret_grid<T_Q8_0, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_BF16: grid = launch_f_ret_grid<T_BF16, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
+      case T_F16: grid = launch_f_ret_grid<T_F16, EpStore, true>(a, R, st, EpStore{}, 1, -1, am_v, am_i, max_parts); break;
       default: return false;
     }
   }

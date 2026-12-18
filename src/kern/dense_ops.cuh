@@ -52,12 +52,17 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const RequestSlot rs = slots[rows[r].req];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride + t0;
+  const bool has_ram = (p.n_ram_pages > 0);
   if (tid < nt) {
     const int ti = tok[tid];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
-    bool is_ram = false;
-    const int64_t off = kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram);
-    koff[tid] = kv_encode_off(off, is_ram);
+    if (has_ram) {
+      bool is_ram = false;
+      const int64_t off = kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram);
+      koff[tid] = kv_encode_off(off, is_ram);
+    } else {
+      koff[tid] = kv_index(d, p, ql, page_id, ti % d.page, j);
+    }
   }
   // this lane's 8 dims of the QG query heads (always exact FP32 Q even for Int8/Q4 KV, avoiding Q-INT8 double-quant drift)
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
@@ -77,8 +82,8 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
   for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
     const int t2 = t + 8 < nt ? t + 8 : t;
     bool r1 = false, r2 = false;
-    const int64_t o1 = kv_decode_off(p, koff[t], r1);
-    const int64_t o2 = kv_decode_off(p, koff[t2], r2);
+    const int64_t o1 = has_ram ? kv_decode_off(p, koff[t], r1) : koff[t];
+    const int64_t o2 = has_ram ? kv_decode_off(p, koff[t2], r2) : koff[t2];
     float kf[8], kg[8];
     if constexpr (KvTypes<KM>::k_is_int8) {
       kvq8_load8(p.k_tier_as<const int8_t>(r1), p.k_scale_tier(r1), o1 + 8 * lane, kf);
@@ -88,8 +93,13 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       kvq4_load8(p.k_tier_as<const uint8_t>(r2), p.k_scale_u8_tier(r2), o2 + 8 * lane, kg);
     } else {
       using KT = typename KvTypes<KM>::k_t;
-      kv_load8(p.k_tier_as<const KT>(r1) + o1 + 8 * lane, kf);
-      kv_load8(p.k_tier_as<const KT>(r2) + o2 + 8 * lane, kg);
+      if (!has_ram) {
+        kv_load8(p.k_as<const KT>() + o1 + 8 * lane, kf);
+        kv_load8(p.k_as<const KT>() + o2 + 8 * lane, kg);
+      } else {
+        kv_load8(p.k_tier_as<const KT>(r1) + o1 + 8 * lane, kf);
+        kv_load8(p.k_tier_as<const KT>(r2) + o2 + 8 * lane, kg);
+      }
     }
 #pragma unroll
     for (int h = 0; h < QG; ++h) {
@@ -138,7 +148,7 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       for (int u = 0; u < 8; ++u) {
         if (t0 + u < nt) {
           bool rm = false;
-          const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
+          const int64_t vo = (has_ram ? kv_decode_off(p, koff[t0 + u], rm) : koff[t0 + u]) + tid;
           v[u] = kvq8_get(p.v_tier_as<const int8_t>(rm), p.v_scale_tier(rm), vo);
         } else {
           v[u] = 0.f;
@@ -149,7 +159,7 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       for (int u = 0; u < 8; ++u) {
         if (t0 + u < nt) {
           bool rm = false;
-          const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
+          const int64_t vo = (has_ram ? kv_decode_off(p, koff[t0 + u], rm) : koff[t0 + u]) + tid;
           v[u] = kvq4_get(p.v_tier_as<const uint8_t>(rm), p.v_scale_u8_tier(rm), vo);
         } else {
           v[u] = 0.f;
@@ -157,18 +167,30 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       }
     } else {
       using VT = typename KvTypes<KM>::v_t;
+      if (!has_ram) {
+        const VT* vp = p.v_as<const VT>();
 #pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        if (t0 + u < nt) {
-          bool rm = false;
-          const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
+        for (int u = 0; u < 8; ++u) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 700)
-          v[u] = kv_get(__ldg(p.v_tier_as<const VT>(rm) + vo));
+          v[u] = t0 + u < nt ? kv_get(__ldg(vp + koff[t0 + u] + tid)) : 0.f;
 #else
-          v[u] = kv_get(p.v_tier_as<const VT>(rm)[vo]);
+          v[u] = t0 + u < nt ? kv_get(vp[koff[t0 + u] + tid]) : 0.f;
 #endif
-        } else {
-          v[u] = 0.f;
+        }
+      } else {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+          if (t0 + u < nt) {
+            bool rm = false;
+            const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 700)
+            v[u] = kv_get(__ldg(p.v_tier_as<const VT>(rm) + vo));
+#else
+            v[u] = kv_get(p.v_tier_as<const VT>(rm)[vo]);
+#endif
+          } else {
+            v[u] = 0.f;
+          }
         }
       }
     }

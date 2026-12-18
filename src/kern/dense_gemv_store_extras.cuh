@@ -121,11 +121,12 @@ inline int shgu_slot(cudaStream_t st) {
   return slot;
 }
 
-// 0 = off, 1 = R=2..16, 2 (default) = R=9..16 only (where rn_kernel does not exist; R=2..8 keeps fast single-pass rn_kernel).
+// 0 (default) = off (R=2..8 uses fast single-pass rn_kernel; R=9..16 uses 1-pass tc2_16816 without split-K),
+// 1 = R=2..16 IMMA, 2 = R=9..16 IMMA only (opt-in via VX_SHGU_IMMA).
 inline int shgu_imma_mode() {
   static const int mode = [] {
     const char* e = std::getenv("VX_SHGU_IMMA");
-    if (!e || !*e) return 2;
+    if (!e || !*e) return 0;
     const int v = std::atoi(e);
     return (v <= 0) ? 0 : (v == 1 ? 1 : 2);
   }();

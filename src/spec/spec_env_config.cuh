@@ -1540,7 +1540,10 @@ struct SpecEngine::Impl {
                 (qg_n == 12 || qg_n == 8 || qg_n == 6 || qg_n == 4 || qg_n == 3 || qg_n == 2) &&
                 E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
       }
-      if (mtp && !m_head_own) m_head = E->head;
+      if (mtp) {
+        if (!m_head_own) m_head = E->head;
+        for (int i = 0; i < 3; ++i) mp.mrope_sec[i] = E->P.mrope_sec[i];
+      }
       // per-layer GDN parameter pointers for the commit replay
       {
         std::vector<const float*> a, dt;
@@ -1774,6 +1777,9 @@ struct SpecEngine::Impl {
       attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n &&
               (qg_n == 12 || qg_n == 8 || qg_n == 6 || qg_n == 4 || qg_n == 3 || qg_n == 2) &&
               e.need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
+    }
+    if (mtp) {
+      for (int i = 0; i < 3; ++i) mp.mrope_sec[i] = e.P.mrope_sec[i];
     }
     if (mtp && m_pph && e.tp_dense_active)
       fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
@@ -2340,7 +2346,7 @@ struct SpecEngine::Impl {
     if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, n_kv)); vsb > 0) {
       scr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
     }
-    if (E && E->P.k_qjl && kv_mode == KvMode::Q4) {
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
       if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, n_kv)); qjlb > 0) {
         scr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
       }
@@ -3344,7 +3350,7 @@ struct SpecEngine::Impl {
     if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, mp_elems)); vsb > 0) {
       mp.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
     }
-    if (this->E && this->E->P.k_qjl && kv_mode == KvMode::Q4) {
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
       if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, mp_elems)); qjlb > 0) {
         mp.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
       }
@@ -3382,7 +3388,7 @@ struct SpecEngine::Impl {
     if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, ms_elems)); vsb > 0) {
       mscr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
     }
-    if (mp.k_qjl && kv_mode == KvMode::Q4) {
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
       if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, ms_elems)); qjlb > 0) {
         mscr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
       }

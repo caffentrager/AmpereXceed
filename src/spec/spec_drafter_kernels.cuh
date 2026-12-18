@@ -871,7 +871,7 @@
             d_hdr, d_trow, w.gl, scr.n_slots, D, gdn_gx_bounce, gdn_gkv_bounce, scr_gx_f16, scr_gkv_f16);
         ck();
       }
-    } else if ([] { static const bool on = [] { const char* ev = std::getenv("VX_P14A_CONV16"); return !ev || !*ev || std::atoi(ev) != 0; }(); return on; }() &&
+    } else if ([] { static const bool on = [] { const char* ev = std::getenv("VX_P14A_CONV16"); return ev && *ev && std::atoi(ev) != 0; }(); return on; }() &&
                (fuse_chain_mask() & 1) != 0 && R >= 9 && R <= 16) {
       const int gx = D.conv_dim / 128;
       sd::tree_gdn_conv_hist_16_kernel<<<gx, 1024, 0, st>>>(d_hdr, d_thdr, d_treq, d_rows, E->d_slots, d_trow, d_anc, E->P, w.gl, qkvb, w.conv_w, D, conv_out, sc_conv);
@@ -1106,8 +1106,12 @@
     if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
+    static const bool fused_head_am_on = [] {
+      const char* ev = std::getenv("VX_FUSED_HEAD_ARGMAX");
+      return !ev || !*ev || std::atoi(ev) != 0;
+    }();
     int fused_am_parts = 0;
-    if (!has_lang_guard_dev() && R >= 2 && R <= 16 && sc.diag_s1 == 0 && E &&
+    if (fused_head_am_on && !has_lang_guard_dev() && R >= 2 && R <= 16 && sc.diag_s1 == 0 && E &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
       GemvArgs ha{};
       ha.nseg = 1;

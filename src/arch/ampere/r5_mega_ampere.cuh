@@ -2430,20 +2430,31 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
       }
       __syncthreads();
 
+      const bool has_ram = (p->P.n_ram_pages > 0);
       // Q*K: 4 warps cooperatively stage 4 K tokens (100% coalesced uint4 loads, 1 single HBM read for all QG heads!)
       for (int tb = 0; tb < nt; tb += 4) {
         if (tb + warp < nt) {
           bool is_ram = false;
-          const int64_t ko = vx::kern::kv_decode_off(p->P, sm->attn.koff[tb + warp], is_ram);
+          const int64_t raw_ko = sm->attn.koff[tb + warp];
+          const int64_t ko = has_ram ? vx::kern::kv_decode_off(p->P, raw_ko, is_ram) : raw_ko;
           float kf[8];
           if constexpr (vx::kern::KvTypes<KM>::k_is_int8) {
-            r5_qsa_kvq8_load8(p->P.k_tier_as<const int8_t>(is_ram), p->P.k_scale_tier(is_ram), ko + 8 * lane, kf);
+            const int8_t* kp = has_ram ? p->P.k_tier_as<const int8_t>(is_ram) : p->P.k_as<const int8_t>();
+            const __half* ks = has_ram ? p->P.k_scale_tier(is_ram) : p->P.k_scale;
+            r5_qsa_kvq8_load8(kp, ks, ko + 8 * lane, kf);
           } else if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
-            vx::kern::kvq4_load8(p->P.k_tier_as<const uint8_t>(is_ram), p->P.k_scale_u8_tier(is_ram), ko + 8 * lane, kf);
+            const uint8_t* kp = has_ram ? p->P.k_tier_as<const uint8_t>(is_ram) : p->P.k_as<const uint8_t>();
+            const uint8_t* ks = has_ram ? p->P.k_scale_u8_tier(is_ram) : p->P.k_scale_u8();
+            vx::kern::kvq4_load8(kp, ks, ko + 8 * lane, kf);
           } else {
             using KT = typename vx::kern::KvTypes<KM>::k_t;
-            if constexpr (sizeof(KT) == 2) r5_qsa_kv_load8_h(p->P.k_tier_as<const __half>(is_ram) + ko + 8 * lane, kf);
-            else r5_qsa_kv_load8_f(p->P.k_tier_as<const float>(is_ram) + ko + 8 * lane, kf);
+            if constexpr (sizeof(KT) == 2) {
+              const __half* kp = has_ram ? p->P.k_tier_as<const __half>(is_ram) : p->P.k_as<const __half>();
+              r5_qsa_kv_load8_h(kp + ko + 8 * lane, kf);
+            } else {
+              const float* kp = has_ram ? p->P.k_tier_as<const float>(is_ram) : p->P.k_as<const float>();
+              r5_qsa_kv_load8_f(kp + ko + 8 * lane, kf);
+            }
           }
 #pragma unroll
           for (int k = 0; k < 8; ++k) sm->attn.kv[warp][8 * lane + k] = kf[k];
@@ -2455,7 +2466,8 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
 #pragma unroll
           for (int k = 0; k < 8; ++k) kf[k] = sm->attn.kv[u][8 * lane + k];
           bool u_ram = false;
-          const int64_t u_off = vx::kern::kv_decode_off(p->P, sm->attn.koff[tb + u], u_ram);
+          const int64_t raw_uo = sm->attn.koff[tb + u];
+          const int64_t u_off = has_ram ? vx::kern::kv_decode_off(p->P, raw_uo, u_ram) : raw_uo;
 #pragma unroll
           for (int hi = 0; hi < 3; ++hi) {
             const int h = warp + 4 * hi;
@@ -2464,7 +2476,7 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
 #pragma unroll
               for (int k = 1; k < 8; ++k) s = fmaf(qv[hi][k], kf[k], s);
               if constexpr (vx::kern::KvTypes<KM>::k_is_q4) {
-                if (const uint32_t* qjl_p = p->P.k_qjl_tier(u_ram))
+                if (const uint32_t* qjl_p = (has_ram ? p->P.k_qjl_tier(u_ram) : p->P.k_qjl))
                   s += vx::kern::kvq4_dot_qjl_warp8(qjl_p, u_off >> 8, qjl[hi], lane);
               }
               s = vx::kern::group_sum<32>(s);
@@ -2499,22 +2511,33 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
       p->part_ml[(pb * qg_n + tid) * 2] = sm->attn.mx[tid];
       p->part_ml[(pb * qg_n + tid) * 2 + 1] = sm->attn.sm[tid];
     }
+    const bool has_ram_v = (p->P.n_ram_pages > 0);
     for (int h_off = 0; h_off < qg_n; h_off += 4) {
       float o0[4] = {0.f, 0.f, 0.f, 0.f};
       float o1[4] = {0.f, 0.f, 0.f, 0.f};
       for (int tb = 0; tb < nt; tb += 4) {
         if (tb + warp < nt) {
           bool is_ram = false;
-          const int64_t vo = vx::kern::kv_decode_off(p->P, sm->attn.koff[tb + warp], is_ram);
+          const int64_t raw_vo = sm->attn.koff[tb + warp];
+          const int64_t vo = has_ram_v ? vx::kern::kv_decode_off(p->P, raw_vo, is_ram) : raw_vo;
           float vf[8];
           if constexpr (vx::kern::KvTypes<KM>::v_is_int8) {
-            r5_qsa_kvq8_load8(p->P.v_tier_as<const int8_t>(is_ram), p->P.v_scale_tier(is_ram), vo + 8 * lane, vf);
+            const int8_t* vp = has_ram_v ? p->P.v_tier_as<const int8_t>(is_ram) : p->P.v_as<const int8_t>();
+            const __half* vs = has_ram_v ? p->P.v_scale_tier(is_ram) : p->P.v_scale;
+            r5_qsa_kvq8_load8(vp, vs, vo + 8 * lane, vf);
           } else if constexpr (vx::kern::KvTypes<KM>::v_is_q4) {
-            vx::kern::kvq4_load8(p->P.v_tier_as<const uint8_t>(is_ram), p->P.v_scale_u8_tier(is_ram), vo + 8 * lane, vf);
+            const uint8_t* vp = has_ram_v ? p->P.v_tier_as<const uint8_t>(is_ram) : p->P.v_as<const uint8_t>();
+            const uint8_t* vs = has_ram_v ? p->P.v_scale_u8_tier(is_ram) : p->P.v_scale_u8();
+            vx::kern::kvq4_load8(vp, vs, vo + 8 * lane, vf);
           } else {
             using VT = typename vx::kern::KvTypes<KM>::v_t;
-            if constexpr (sizeof(VT) == 2) r5_qsa_kv_load8_h(p->P.v_tier_as<const __half>(is_ram) + vo + 8 * lane, vf);
-            else r5_qsa_kv_load8_f(p->P.v_tier_as<const float>(is_ram) + vo + 8 * lane, vf);
+            if constexpr (sizeof(VT) == 2) {
+              const __half* vp = has_ram_v ? p->P.v_tier_as<const __half>(is_ram) : p->P.v_as<const __half>();
+              r5_qsa_kv_load8_h(vp + vo + 8 * lane, vf);
+            } else {
+              const float* vp = has_ram_v ? p->P.v_tier_as<const float>(is_ram) : p->P.v_as<const float>();
+              r5_qsa_kv_load8_f(vp + vo + 8 * lane, vf);
+            }
           }
 #pragma unroll
           for (int k = 0; k < 8; ++k) sm->attn.kv[warp][8 * lane + k] = vf[k];

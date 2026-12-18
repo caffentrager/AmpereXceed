@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(256, 4) pf_imma_cast_x_f16_kernel(
   }
 }
 
-__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+[[maybe_unused]] __device__ __forceinline__ void mma_m16n8k16_f16_f16(
     uint32_t& d0, uint32_t& d1,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
@@ -4857,7 +4857,9 @@ __half* acquire_x_f16(int dev, const float* raw_x, int64_t raw_ldx, int n_tok, i
     s_dev_cc[dev].store(cc, std::memory_order_relaxed);
   }
   const bool pref_f16_acc = vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
-  if (env_q8_kernel_mode(pref_f16_acc) != 1) return nullptr;  // INT8 / FWHT-IMMA modes use D.ext_base for INT8 X + W
+  const int qm = env_q8_kernel_mode(pref_f16_acc);
+  // INT8 / FWHT-IMMA modes use D.ext_base for INT8 X + W when n_tok >= 256; short prompts fall through to HMMA FP16.
+  if (qm != 1 && (qm != 4 || n_tok >= 256)) return nullptr;
   auto& D = dev_state(dev);
   std::lock_guard<std::mutex> lk(D.mu);
   const size_t need_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
@@ -4960,7 +4962,9 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
   std::lock_guard<std::mutex> lk(D.mu);
   ensure_smem_carveout(dev);
   const int qm = env_q8_kernel_mode(pref_f16_acc);
-  if (qm == 4 && a.n_tok >= 64 && (a.K & 127) == 0 && a.K <= 8192) {
+  // B128 FWHT-128 WS IMMA writes+reads converted w_i8 via HBM (3x weight traffic); only beats 1-pass Q8->FP16 HMMA
+  // once compute-bound (n_tok >= 256), avoiding +3..5ms short-prompt TTFT regression while keeping full 4K-32K gains.
+  if (qm == 4 && a.n_tok >= 256 && (a.K & 127) == 0 && a.K <= 8192) {
     // Stage A5.2: 1-pass zero-SMEM Per-128 Block-Scaled FWHT-128 INT8 + Warp-Spec mbarrier IMMA (full FP32 acc!)
     if (try_launch_q8_fwht_b128_imma_locked(D, a, w_base, s, !capturing)) {
       clear_if_aliased_locked(D, a.y);

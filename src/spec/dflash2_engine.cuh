@@ -2665,14 +2665,11 @@ __device__ __forceinline__ uint32_t d2_code2_i8_sc(uint32_t qv_xor80, uint32_t s
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// On GeForce/Workstation sm_86/89/120, f16-accumulate HMMA runs at 2x throughput of f32-accumulate HMMA.
-// Folding per 64-K tile into FP32 prevents FP16 accumulation drift while keeping sm_80/90/100 on full-rate f32-acc.
+// DFlash2/DMTP draft GEMMs (M<=32) are strictly memory-bandwidth-bound on all Ampere+ GPUs (16 FLOPs/B vs
+// >=84 FLOPs/B f32-acc HMMA ridge on RTX 3090). Keep exact FP32 accumulation to avoid per-64K fold overhead
+// and FP16 outlier rounding drift that perturbs speculative acceptance E[tau].
 __device__ __forceinline__ constexpr bool d2_use_f16_acc_mma() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  return vx::gpu::device_arch_traits().prefer_imma_over_hmma_f32;
-#else
   return false;
-#endif
 }
 
 __device__ __forceinline__ void d2_fold_h2_to_f32(float (&acc)[4], uint32_t h0, uint32_t h1) {

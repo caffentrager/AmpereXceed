@@ -86,6 +86,12 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
 }
 
+__device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* gmem_ptr, bool pred) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  const int src_bytes = pred ? 8 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+}
+
 __device__ __forceinline__ void cp_async_commit() {
   asm volatile("cp.async.commit_group;\n");
 }
@@ -93,6 +99,69 @@ __device__ __forceinline__ void cp_async_commit() {
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+// In-place zero-extra-SMEM unpack of staged [32][256] int8 codes (0..8191 B) + [32][4] fp16 scales (8192..8447 B)
+// into XOR-swizzled [32][256] __half dst (16,384 B) for 128-thread CTAs.
+__device__ __forceinline__ void unpack_i8_32_128t(__half* dst, int w, int sg, int sl) {
+  const int8_t* raw_c = reinterpret_cast<const int8_t*>(dst);
+  const __half* raw_s = reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(dst) + 8192);
+  uint4 c0[2], c1[2];
+  __half s0[2], s1[2];
+  const int g_lo = sl >> 2;
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 16 + w * 4 + sg;
+    c0[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + sl * 16);
+    c1[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + 128 + sl * 16);
+    s0[pass] = raw_s[tok_local * 4 + g_lo];
+    s1[pass] = raw_s[tok_local * 4 + 2 + g_lo];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 16 + w * 4 + sg;
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16)) =
+        kvq8_u2_to_half8(c0[pass].x, c0[pass].y, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16 + 8)) =
+        kvq8_u2_to_half8(c0[pass].z, c0[pass].w, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16)) =
+        kvq8_u2_to_half8(c1[pass].x, c1[pass].y, s1[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16 + 8)) =
+        kvq8_u2_to_half8(c1[pass].z, c1[pass].w, s1[pass]);
+  }
+  __syncthreads();
+}
+
+// Same in-place unpack for 256-thread CTAs handling BC=64 tokens (raw_c: 0..16383 B, raw_s: 16384..16895 B).
+__device__ __forceinline__ void unpack_i8_64_256t(__half* dst, int w, int sg, int sl) {
+  const int8_t* raw_c = reinterpret_cast<const int8_t*>(dst);
+  const __half* raw_s = reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(dst) + 16384);
+  uint4 c0[2], c1[2];
+  __half s0[2], s1[2];
+  const int g_lo = sl >> 2;
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 32 + w * 4 + sg;
+    c0[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + sl * 16);
+    c1[pass] = *reinterpret_cast<const uint4*>(raw_c + tok_local * 256 + 128 + sl * 16);
+    s0[pass] = raw_s[tok_local * 4 + g_lo];
+    s1[pass] = raw_s[tok_local * 4 + 2 + g_lo];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int tok_local = pass * 32 + w * 4 + sg;
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16)) =
+        kvq8_u2_to_half8(c0[pass].x, c0[pass].y, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, sl * 16 + 8)) =
+        kvq8_u2_to_half8(c0[pass].z, c0[pass].w, s0[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16)) =
+        kvq8_u2_to_half8(c1[pass].x, c1[pass].y, s1[pass]);
+    *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, 128 + sl * 16 + 8)) =
+        kvq8_u2_to_half8(c1[pass].z, c1[pass].w, s1[pass]);
+  }
+  __syncthreads();
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
@@ -901,8 +970,40 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
   const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
   const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
 
+  const bool has_ram = (p.k_ram != nullptr);
   const int sg = lane >> 3, sl = lane & 7;  // 4 subgroups of 8 lanes per warp -> 16 tokens/pass x 2 passes = 32 tokens
   auto stage_kv = [&](int c0, bool is_v) {
+    const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
+    const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
+    if (cur_i8 && !has_ram) {
+      int8_t* raw_c = reinterpret_cast<int8_t*>(sm.kv);
+      __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(sm.kv) + 8192);
+      const int8_t* base_c = is_v ? p.v_as<const int8_t>() : p.k_as<const int8_t>();
+      const __half* base_s = is_v ? p.v_scale : p.k_scale;
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int tok_local = pass * 16 + w * 4 + sg;
+        const int ti = c0 + tok_local;
+        const bool valid = (ti <= max_pos);
+        long long row_base = 0;
+        if (sl == 0 && valid) {
+          const int pg = p2 ? (ti >> pshift) : (ti / d.page);
+          const int rem = p2 ? (ti & pmask) : (ti % d.page);
+          const int page_id = page_of(bt[pg]);
+          row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+        }
+        row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+        cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+        cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+        if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+      }
+      cp_async_commit();
+      cp_async_wait<0>();
+      __syncthreads();
+      unpack_i8_32_128t(sm.kv, w, sg, sl);
+      return;
+    }
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int tok_local = pass * 16 + w * 4 + sg;
@@ -913,17 +1014,15 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
         const int pg = p2 ? (ti >> pshift) : (ti / d.page);
         const int rem = p2 ? (ti & pmask) : (ti % d.page);
         const int page_id = page_of(bt[pg]);
-        const bool rm = p.is_ram_page(page_id);
+        const bool rm = has_ram && p.is_ram_page(page_id);
         const int tier_pid = rm ? (page_id - static_cast<int>(p.vram_pages_stride())) : page_id;
         const long long rb = static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep);
         row_base = rm ? ~rb : rb;
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const bool is_ram = (p.k_ram != nullptr) && (row_base < 0);
+      const bool is_ram = has_ram && (row_base < 0);
       const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
       const int64_t bo = is_ram ? base_off_ram : base_off;
-      const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
-      const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
       if (cur_i8) {
         const int64_t e0 = bo + rb_dec + sl * 8;
         const int8_t* src = is_v ? p.v_tier_as<const int8_t>(is_ram) : p.k_tier_as<const int8_t>(is_ram);
@@ -963,7 +1062,7 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
         }
       }
     }
-    if ((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) {
+    if (((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) && !has_ram) {
       cp_async_commit();
       cp_async_wait<0>();
     }
@@ -1027,10 +1126,9 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
     }
     __syncthreads();  // all warps finished reading K; safe to overwrite sm.kv with V
 
-    // 3. Stage V[32][256] while preparing in-register softmax? Launch stage_kv(V), then compute softmax after or before!
-    //    For F16 cp.async (VRAM-only) we can issue cp.async BEFORE softmax so V loads overlap 100% with exp2f + O-rescale!
+    // 3. Stage V[32][256]: for F16 or Int8 (VRAM-only) issue cp.async BEFORE softmax so V overlaps 100% with exp2f + O-rescale!
     if constexpr (!KvTypes<KM>::v_is_quantized) {
-      if (!p.k_ram) {
+      if (!has_ram) {
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
           const int tok_local = pass * 16 + w * 4 + sg;
@@ -1050,6 +1148,34 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
             const int col = u * 64 + sl * 8;
             cp_async_cg_16(sm.kv + sw256_e(tok_local, col), src + 64 * u, valid);
           }
+        }
+        cp_async_commit();
+      } else {
+        stage_kv(c0, true);
+      }
+    } else if constexpr (KvTypes<KM>::v_is_int8) {
+      if (!has_ram) {
+        int8_t* raw_c = reinterpret_cast<int8_t*>(sm.kv);
+        __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(sm.kv) + 8192);
+        const int8_t* base_c = p.v_as<const int8_t>();
+        const __half* base_s = p.v_scale;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+          const int tok_local = pass * 16 + w * 4 + sg;
+          const int ti = c0 + tok_local;
+          const bool valid = (ti <= max_pos);
+          long long row_base = 0;
+          if (sl == 0 && valid) {
+            const int pg = p2 ? (ti >> pshift) : (ti / d.page);
+            const int rem = p2 ? (ti & pmask) : (ti % d.page);
+            const int page_id = page_of(bt[pg]);
+            row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+          }
+          row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+          const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+          cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+          cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+          if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
         }
         cp_async_commit();
       } else {
@@ -1134,8 +1260,20 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
     l0 = fmaf(l0, alpha0, sum0);
     l1 = fmaf(l1, alpha1, sum1);
 
-    if constexpr (!KvTypes<KM>::v_is_quantized) cp_async_wait<0>();
-    __syncthreads();  // V[32][256] ready in sm.kv
+    if constexpr (!KvTypes<KM>::v_is_quantized) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (KvTypes<KM>::v_is_int8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_32_128t(sm.kv, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }  // V[32][256] ready in sm.kv
 
     // 5. O += P * V via hardware ldmatrix.x4.trans directly on row-major V
 #pragma unroll
@@ -1246,7 +1384,37 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
   const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
   const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
 
+  const bool has_ram = (p.k_ram != nullptr);
   auto issue_load_kv = [&](int c0, __half* dst, bool is_v) {
+    const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
+    const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
+    if (cur_i8 && !has_ram) {
+      int8_t* raw_c = reinterpret_cast<int8_t*>(dst);
+      __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(dst) + 8192);
+      const int8_t* base_c = is_v ? p.v_as<const int8_t>() : p.k_as<const int8_t>();
+      const __half* base_s = is_v ? p.v_scale : p.k_scale;
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int tok_local = pass * 16 + w * 4 + sg;
+        const int ci = c0 + tok_local;
+        const bool valid = (ci < n);
+        long long row_base = 0;
+        if (sl == 0 && valid) {
+          const int ti = tok[ci];
+          const int pg = p2 ? (ti >> pshift) : (ti / d.page);
+          const int rem = p2 ? (ti & pmask) : (ti % d.page);
+          const int page_id = page_of(bt[pg]);
+          row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+        }
+        row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+        cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+        cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+        if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+      }
+      cp_async_commit();
+      return;
+    }
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int tok_local = pass * 16 + w * 4 + sg;
@@ -1258,17 +1426,15 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
         const int pg = p2 ? (ti >> pshift) : (ti / d.page);
         const int rem = p2 ? (ti & pmask) : (ti % d.page);
         const int page_id = page_of(bt[pg]);
-        const bool rm = p.is_ram_page(page_id);
+        const bool rm = has_ram && p.is_ram_page(page_id);
         const int tier_pid = rm ? (page_id - static_cast<int>(p.vram_pages_stride())) : page_id;
         const long long rb = static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep);
         row_base = rm ? ~rb : rb;
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const bool is_ram = (p.k_ram != nullptr) && (row_base < 0);
+      const bool is_ram = has_ram && (row_base < 0);
       const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
       const int64_t bo = is_ram ? base_off_ram : base_off;
-      const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
-      const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
       if (cur_i8) {
         const int64_t e0 = bo + rb_dec + sl * 8;
         const int8_t* src = is_v ? p.v_tier_as<const int8_t>(is_ram) : p.k_tier_as<const int8_t>(is_ram);
@@ -1308,7 +1474,7 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
         }
       }
     }
-    if ((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) cp_async_commit();
+    if (((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) && !has_ram) cp_async_commit();
   };
 
   // Prefetch chunk 0 K while staging Q
@@ -1374,8 +1540,20 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
 
   for (int c0 = 0; c0 < n; c0 += BC) {
     const int nh = min(BC, n - c0);
-    if constexpr (!KvTypes<KM>::k_is_quantized) cp_async_wait<0>();
-    __syncthreads();  // K[c0] ready & previous P*V done with V
+    if constexpr (!KvTypes<KM>::k_is_quantized) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (KvTypes<KM>::k_is_int8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_32_128t(sm.k, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }  // K[c0] ready & previous P*V done with V
 
     // Prefetch V[c0] in background while computing Q*K^T + softmax
     issue_load_kv(c0, sm.v, true);
@@ -1455,8 +1633,20 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
     const float a0 = (m_old0 == -INFINITY) ? 0.f : exp2f(m_old0 - m_new0);
     const float a1 = (m_old1 == -INFINITY) ? 0.f : exp2f(m_old1 - m_new1);
 
-    if constexpr (!KvTypes<KM>::v_is_quantized) cp_async_wait<0>();
-    __syncthreads();  // V[c0], sm.ph, sm.l_w all ready; all warps done reading K[c0]
+    if constexpr (!KvTypes<KM>::v_is_quantized) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (KvTypes<KM>::v_is_int8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_32_128t(sm.v, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }  // V[c0], sm.ph, sm.l_w all ready; all warps done reading K[c0]
 
     // Update running mrow, lsum (warp 0 lanes 0..15; consumed next chunk after top __syncthreads())
     if (tid < 16) {
@@ -1565,7 +1755,37 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
   const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
   const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
 
+  const bool has_ram = (p.k_ram != nullptr);
   auto issue_load_kv = [&](int c0, __half* dst, bool is_v) {
+    const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
+    const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
+    if (cur_i8 && !has_ram) {
+      int8_t* raw_c = reinterpret_cast<int8_t*>(dst);
+      __half* raw_s = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(dst) + 16384);
+      const int8_t* base_c = is_v ? p.v_as<const int8_t>() : p.k_as<const int8_t>();
+      const __half* base_s = is_v ? p.v_scale : p.k_scale;
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int tok_local = pass * 32 + w * 4 + sg;
+        const int ci = c0 + tok_local;
+        const bool valid = (ci < n);
+        long long row_base = 0;
+        if (sl == 0 && valid) {
+          const int ti = tok[ci];
+          const int pg = p2 ? (ti >> pshift) : (ti / d.page);
+          const int rem = p2 ? (ti & pmask) : (ti % d.page);
+          const int page_id = page_of(bt[pg]);
+          row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+        }
+        row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const int64_t e_row = base_off + (valid ? static_cast<int64_t>(row_base) : 0);
+        cp_async_cg_16(raw_c + tok_local * 256 + sl * 16, base_c + e_row + sl * 16, valid);
+        cp_async_cg_16(raw_c + tok_local * 256 + 128 + sl * 16, base_c + e_row + 128 + sl * 16, valid);
+        if (sl == 0) cp_async_ca_8(raw_s + tok_local * 4, base_s + (e_row >> 6), valid);
+      }
+      cp_async_commit();
+      return;
+    }
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int tok_local = pass * 32 + w * 4 + sg;
@@ -1577,17 +1797,15 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
         const int pg = p2 ? (ti >> pshift) : (ti / d.page);
         const int rem = p2 ? (ti & pmask) : (ti % d.page);
         const int page_id = page_of(bt[pg]);
-        const bool rm = p.is_ram_page(page_id);
+        const bool rm = has_ram && p.is_ram_page(page_id);
         const int tier_pid = rm ? (page_id - static_cast<int>(p.vram_pages_stride())) : page_id;
         const long long rb = static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep);
         row_base = rm ? ~rb : rb;
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const bool is_ram = (p.k_ram != nullptr) && (row_base < 0);
+      const bool is_ram = has_ram && (row_base < 0);
       const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
       const int64_t bo = is_ram ? base_off_ram : base_off;
-      const bool cur_i8 = is_v ? KvTypes<KM>::v_is_int8 : KvTypes<KM>::k_is_int8;
-      const bool cur_q4 = is_v ? KvTypes<KM>::v_is_q4 : KvTypes<KM>::k_is_q4;
       if (cur_i8) {
         const int64_t e0 = bo + rb_dec + sl * 8;
         const int8_t* src = is_v ? p.v_tier_as<const int8_t>(is_ram) : p.k_tier_as<const int8_t>(is_ram);
@@ -1627,7 +1845,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
         }
       }
     }
-    if ((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) cp_async_commit();
+    if (((!is_v && !KvTypes<KM>::k_is_quantized) || (is_v && !KvTypes<KM>::v_is_quantized)) && !has_ram) cp_async_commit();
   };
 
   if (n > 0) issue_load_kv(0, sm.k, false);
@@ -1682,8 +1900,20 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
 
   for (int c0 = 0; c0 < n; c0 += BC) {
     const int nh = min(BC, n - c0);
-    if constexpr (!KvTypes<KM>::k_is_quantized) cp_async_wait<0>();
-    __syncthreads();
+    if constexpr (!KvTypes<KM>::k_is_quantized) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (KvTypes<KM>::k_is_int8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_64_256t(sm.k, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }
 
     issue_load_kv(c0, sm.v, true);
 
@@ -1744,8 +1974,20 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
     const float a0 = (m_old0 == -INFINITY) ? 0.f : exp2f(m_old0 - m_new0);
     const float a1 = (m_old1 == -INFINITY) ? 0.f : exp2f(m_old1 - m_new1);
 
-    if constexpr (!KvTypes<KM>::v_is_quantized) cp_async_wait<0>();
-    __syncthreads();
+    if constexpr (!KvTypes<KM>::v_is_quantized) {
+      if (!has_ram) cp_async_wait<0>();
+      __syncthreads();
+    } else if constexpr (KvTypes<KM>::v_is_int8) {
+      if (!has_ram) {
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_i8_64_256t(sm.v, w, sg, sl);
+      } else {
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }
 
     if (tid < 16) {
       const float mo = sm.mrow[tid];
