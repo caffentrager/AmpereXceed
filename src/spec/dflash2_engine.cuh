@@ -1575,7 +1575,9 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
                                             __half* __restrict__ out_contig,
                                             __half* __restrict__ kv_cache_dst,
                                             int kv_cache_max_ctx,
-                                            int kv_ring_mask = 0) {
+                                            int kv_ring_mask = 0,
+                                            const int32_t* __restrict__ slots = nullptr,
+                                            int64_t kv_slot_stride = 0) {
   __shared__ float s_x[128];
   __shared__ float s_warp[4];
   const int h = static_cast<int>(blockIdx.x);
@@ -1612,8 +1614,11 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
   const __half yh = __float2half_rn(y);
   if (out_contig) out_contig[(static_cast<int64_t>(t) * n_heads + h) * 128 + tid] = yh;
   if (kv_cache_dst && pos >= 0 && pos < kv_cache_max_ctx) {
-    const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
-    kv_cache_dst[(static_cast<int64_t>(wpos) * n_heads + h) * 128 + tid] = yh;
+    const int sl = slots ? slots[t] : 0;
+    if (sl >= 0) {
+      const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
+      kv_cache_dst[static_cast<int64_t>(sl) * kv_slot_stride + (static_cast<int64_t>(wpos) * n_heads + h) * 128 + tid] = yh;
+    }
   }
 }
 
@@ -1621,15 +1626,19 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
 __global__ void d2_scatter_v_kernel(const float* __restrict__ v_f32, int row_stride, int col_offset,
                                     const int32_t* __restrict__ positions,
                                     int B, int n_kv, __half* __restrict__ v_cache, int max_ctx,
-                                    int kv_ring_mask = 0) {
+                                    int kv_ring_mask = 0,
+                                    const int32_t* __restrict__ slots = nullptr,
+                                    int64_t kv_slot_stride = 0) {
   const int t = static_cast<int>(blockIdx.y);
   const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   const int dim = n_kv * 128;
   if (t >= B || idx >= dim) return;
   const int pos = positions[t];
   if (pos < 0 || pos >= max_ctx) return;
+  const int sl = slots ? slots[t] : 0;
+  if (sl < 0) return;
   const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
-  v_cache[static_cast<int64_t>(wpos) * dim + idx] =
+  v_cache[static_cast<int64_t>(sl) * kv_slot_stride + static_cast<int64_t>(wpos) * dim + idx] =
       __float2half_rn(v_f32[static_cast<int64_t>(t) * row_stride + col_offset + idx]);
 }
 
@@ -5167,7 +5176,9 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
                                            __half* __restrict__ k_cache,
                                            __half* __restrict__ v_cache,
                                            int max_ctx,
-                                           int kv_ring_mask = 0) {
+                                           int kv_ring_mask = 0,
+                                           const int32_t* __restrict__ slots = nullptr,
+                                           int64_t kv_slot_stride = 0) {
   __shared__ float s_x[128];
   __shared__ float s_warp[4];
   const int h = static_cast<int>(blockIdx.x);   // 0 .. 2*kv_heads - 1
@@ -5176,6 +5187,9 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   if (h >= 2 * kv_heads || t >= B || tid >= 128) return;
   const int pos = positions[t];
   if (pos < 0 || pos >= max_ctx) return;
+  const int sl = slots ? slots[t] : 0;
+  if (sl < 0) return;
+  const int64_t slot_off = static_cast<int64_t>(sl) * kv_slot_stride;
   const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
 
   const int row_elems = 2 * kv_heads * 128;
@@ -5186,7 +5200,7 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   for (int s = 0; s < split_k; ++s) v += partials[static_cast<int64_t>(s) * stride + off];
 
   if (h >= kv_heads) {
-    v_cache[(static_cast<int64_t>(wpos) * kv_heads + (h - kv_heads)) * 128 + tid] = __float2half_rn(v);
+    v_cache[slot_off + (static_cast<int64_t>(wpos) * kv_heads + (h - kv_heads)) * 128 + tid] = __float2half_rn(v);
     return;
   }
   s_x[tid] = v;
@@ -5210,7 +5224,7 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   __sincosf(ang, &s, &c);
   const float x0 = s_x[j], x1 = s_x[j + 64];
   const float y = (tid < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
-  k_cache[(static_cast<int64_t>(wpos) * kv_heads + h) * 128 + tid] = __float2half_rn(y);
+  k_cache[slot_off + (static_cast<int64_t>(wpos) * kv_heads + h) * 128 + tid] = __float2half_rn(y);
 }
 
 // ---- Volta sm_70 Tile-Packed Q4_1 (Asymmetric 4-bit) WMMA (16x16x16 Tensor Core) + GPU Packer ------------------------
@@ -6358,6 +6372,9 @@ class DFlash2Engine {
   int32_t* d_pos_tmp = nullptr;
   int32_t* h_pos_tmp = nullptr;
   int32_t* h_pos_ring = nullptr;
+  int32_t* d_slot_tmp = nullptr;
+  int32_t* h_slot_tmp = nullptr;
+  int32_t* h_slot_ring = nullptr;
   int pos_ring_cursor = 0;
   int pos_ring_used = 0;
 
@@ -6480,7 +6497,7 @@ class DFlash2Engine {
     ban_words = 0;
     soft_words = 0;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_guard_on[sl] = 0;
-    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp);
+    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp); fdev(d_slot_tmp);
     fdev(d_ctrl); fdev(d_bctrl);
     fdev(d_blk_toks); fdev(d_hidden); fdev(d_norm_f32); fdev(d_norm_f16); fdev(d_dyn); fdev(d_conv_f16);
     fdev(d_qkv_f16); fdev(d_q_f16); fdev(d_k_f16); fdev(d_v_f16);
@@ -6493,6 +6510,8 @@ class DFlash2Engine {
     if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
     if (h_pos_tmp) { cudaFreeHost(h_pos_tmp); h_pos_tmp = nullptr; }
     if (h_pos_ring) { cudaFreeHost(h_pos_ring); h_pos_ring = nullptr; }
+    if (h_slot_tmp) { cudaFreeHost(h_slot_tmp); h_slot_tmp = nullptr; }
+    if (h_slot_ring) { cudaFreeHost(h_slot_ring); h_slot_ring = nullptr; }
     pos_ring_cursor = 0;
     pos_ring_used = 0;
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
@@ -7266,6 +7285,9 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_slot_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
     pos_ring_cursor = 0;
     pos_ring_used = 0;
 
@@ -7297,11 +7319,14 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(alloc_rows) * kTopK * sizeof(float)));
     D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(alloc_rows) * kTopK * sizeof(int32_t)));
     D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(alloc_rows) * kSelRank * sizeof(float)));
-    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA + all fused split-K Q8 dispatches for B<=16).
+    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA for up to kv_slots + fused split-K Q8 dispatches).
     const size_t sk_rows = compact_ws
         ? static_cast<size_t>(std::min(max_block, 16))
         : static_cast<size_t>(std::max(max_block, 64));
     size_t sk_need = compact_ws ? static_cast<size_t>(1500000ULL) : static_cast<size_t>(4ULL * 665600ULL);
+    if (!compact_ws && kv_slots > 1) {
+      sk_need = std::max<size_t>(sk_need, static_cast<size_t>(kv_slots) * 332800ULL);
+    }
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kQDim + 2 * kKVDim) * static_cast<size_t>(2));  // qkv_proj (SK=2)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(2 * kKVDim) * static_cast<size_t>(4));          // kv_proj  (SK=4)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kConvProj) * static_cast<size_t>(8));           // attn/mlp_kproj (SK=8)
@@ -7929,6 +7954,122 @@ class DFlash2Engine {
       done += chunk;
       if (done < count || chunk > kPosRingStride) {
         // Must wait for async H2D DMA from pinned `h_pos_tmp` before the next chunk/call overwrites it.
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+    }
+  }
+
+  void enqueue_ingest_batch_body(int chunk) {
+    if (chunk <= 16 && can_mma64(fc) && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
+      launch_mat_mma64<4, 256, false, 8>(fc, d_tap_in, chunk, d_splitk_buf, nullptr);
+      const int tot = chunk * fc.N;
+      d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
+    } else {
+      matmul_f32(fc, d_tap_in, chunk, d_ctx_f32);
+    }
+    d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
+    const int64_t slot_stride = static_cast<int64_t>(kv_slot_stride);
+    for (int l = 0; l < kLayers; ++l) {
+      const auto& L = layers[l];
+      __half* kc = d_k_cache[l];
+      __half* vc = d_v_cache[l];
+      if (chunk <= 16 && can_mma64(L.kv_proj) && (L.kv_proj.K % 256 == 0) &&
+          splitk_fits(chunk, L.kv_proj.N, 4)) {
+        launch_mat_mma64<4, 256, false, 4>(L.kv_proj, d_ctx_f16, chunk, d_splitk_buf, nullptr);
+        d2_splitk_kv_ingest_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
+            d_splitk_buf, 4, L.d_k_norm, d_pos_tmp, chunk, kKVHeads, kEps, rope_log2_step, kc, vc, max_ctx, kv_ring_mask,
+            d_slot_tmp, slot_stride);
+      } else {
+        matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
+        d2_head_rmsnorm_rope_kernel<<<dim3(kKVHeads, chunk), 128, 0, st>>>(
+            d_kv_tmp, 2 * kKVDim, 0, L.d_k_norm, d_pos_tmp, nullptr, 0, chunk, kKVHeads, kEps, kRopeTheta,
+            nullptr, kc, max_ctx, kv_ring_mask, d_slot_tmp, slot_stride);
+        d2_scatter_v_kernel<<<dim3((kKVDim + 255) / 256, chunk), 256, 0, st>>>(
+            d_kv_tmp, 2 * kKVDim, kKVDim, d_pos_tmp, chunk, kKVHeads, vc, max_ctx, kv_ring_mask, d_slot_tmp, slot_stride);
+      }
+    }
+  }
+
+  void stage_positions_and_slots_h2d(const int32_t* h_positions, const int32_t* h_slots, int chunk) {
+    if (h_pos_ring && h_slot_ring && chunk <= kPosRingStride) {
+      if (pos_ring_used >= kPosRingSlots) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      const size_t roff = static_cast<size_t>(pos_ring_cursor) * kPosRingStride;
+      int32_t* hp = h_pos_ring + roff;
+      int32_t* hs = h_slot_ring + roff;
+      pos_ring_cursor = (pos_ring_cursor + 1) & (kPosRingSlots - 1);
+      ++pos_ring_used;
+      std::memcpy(hp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      std::memcpy(hs, h_slots, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, hp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_slot_tmp, hs, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    } else {
+      if (pos_ring_used > 0) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      std::memcpy(h_pos_tmp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      std::memcpy(h_slot_tmp, h_slots, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_slot_tmp, h_slot_tmp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
+  }
+
+  // Batched multi-slot same-GPU Zero-Copy context ingest: coalesces N concurrent requests into ONE
+  // fc + rmsnorm + 5-layer kv_proj pass instead of N serial per-request weight sweeps!
+  void ingest_context_batch_device(const uint16_t* d_tap_src, const int* rows, int row_layers,
+                                   const int32_t* h_positions, const int32_t* h_slots, int total_count,
+                                   cudaStream_t target_st, cudaEvent_t ready_ev,
+                                   cudaEvent_t tap_copy_done_ev = nullptr) {
+    if (total_count <= 0 || !d_tap_src || !h_positions || !h_slots) return;
+    D2_CK(cudaSetDevice(dev));
+    if (ready_ev && target_st) {
+      D2_CK(cudaEventRecord(ready_ev, target_st));
+      D2_CK(cudaStreamWaitEvent(st, ready_ev, 0));
+    }
+    const size_t elems5 = static_cast<size_t>(5) * static_cast<size_t>(kH);
+    const size_t row_elems = static_cast<size_t>(row_layers) * static_cast<size_t>(kH);
+    const size_t bytes5 = elems5 * sizeof(uint16_t);
+    int done = 0;
+    while (done < total_count) {
+      const int chunk = std::min(total_count - done, max_ctx_batch);
+      // Coalesce contiguous runs of target rows into minimal D2D memcpy calls.
+      int j = 0;
+      while (j < chunk) {
+        const int r0 = rows ? rows[done + j] : (done + j);
+        int run = 1;
+        if (row_layers == 5) {
+          while (j + run < chunk) {
+            const int rnext = rows ? rows[done + j + run] : (done + j + run);
+            if (rnext != r0 + run) break;
+            ++run;
+          }
+        }
+        D2_CK(cudaMemcpyAsync(reinterpret_cast<uint16_t*>(d_tap_in) + static_cast<size_t>(j) * elems5,
+                              d_tap_src + static_cast<size_t>(r0) * row_elems,
+                              static_cast<size_t>(run) * bytes5,
+                              cudaMemcpyDeviceToDevice, st));
+        j += run;
+      }
+      if (tap_copy_done_ev && done + chunk >= total_count) {
+        D2_CK(cudaEventRecord(tap_copy_done_ev, st));
+      }
+      stage_positions_and_slots_h2d(h_positions + done, h_slots + done, chunk);
+      enqueue_ingest_batch_body(chunk);
+      for (int k = 0; k < chunk; ++k) {
+        const int sl = h_slots[done + k];
+        const int p = h_positions[done + k];
+        if (sl >= 0 && sl < kv_slots && sl < kMaxBatchReqs) {
+          if (p + 1 > slot_ctx_len[sl]) slot_ctx_len[sl] = p + 1;
+          if (p > slot_kv_written_max[sl]) slot_kv_written_max[sl] = p;
+          if (sl == 0) ctx_len = slot_ctx_len[0];
+        }
+      }
+      done += chunk;
+      if (done < total_count || chunk > kPosRingStride) {
         D2_CK(cudaStreamSynchronize(st));
         pos_ring_used = 0;
       }

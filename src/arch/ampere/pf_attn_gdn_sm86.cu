@@ -40,7 +40,18 @@ __device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<co
 __device__ __forceinline__ int page_of(int32_t e) { return static_cast<int>(vx::exec::kv_slot(static_cast<uint32_t>(e))); }
 
 __device__ __forceinline__ int64_t kv_base_off(const QsaSm86Params& qp, int j) {
-  return (((static_cast<int64_t>(qp.ql) * qp.n_pages_total) * qp.page) * qp.kv_heads + j) * qp.hd;
+  const int64_t np = qp.n_vram_pages > 0 ? qp.n_vram_pages : qp.n_pages_total;
+  return (((static_cast<int64_t>(qp.ql) * np) * qp.page) * qp.kv_heads + j) * qp.hd;
+}
+__device__ __forceinline__ int64_t kv_base_off_ram(const QsaSm86Params& qp, int j) {
+  return (((static_cast<int64_t>(qp.ql) * qp.n_ram_pages) * qp.page) * qp.kv_heads + j) * qp.hd;
+}
+__device__ __forceinline__ long long kv_row_enc(const QsaSm86Params& qp, int page_id, int rem, int64_t sstep) {
+  const int np_v = qp.n_vram_pages > 0 ? qp.n_vram_pages : qp.n_pages_total;
+  if (qp.k_ram != nullptr && qp.n_ram_pages > 0 && page_id >= np_v) {
+    return ~(static_cast<long long>((page_id - np_v) * qp.page + rem) * static_cast<long long>(sstep));
+  }
+  return static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -212,9 +223,12 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
         const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
         const int rem = p2 ? (ti & pmask) : (ti % qp.page);
         const int page_id = page_of(bt[pg]);
-        row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+        row_base = kv_row_enc(qp, page_id, rem, sstep);
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+      const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+      const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+      const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
       constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
       constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
       constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
@@ -222,9 +236,9 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
       const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
       const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
       if (cur_i8) {
-        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-        const int8_t* src = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
-        const __half* sc = is_v ? qp.v_scale : qp.k_scale;
+        const int64_t e0 = bo + rb_dec + sl * 8;
+        const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const __half* sc = is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale);
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
           const int col = u * 64 + sl * 8;
@@ -232,9 +246,9 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
           *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
         }
       } else if (cur_q4) {
-        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? qp.v : qp.k);
-        const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? qp.v_scale : qp.k_scale);
+        const int64_t e0 = bo + rb_dec + sl * 8;
+        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale));
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
           const int col = u * 64 + sl * 8;
@@ -242,12 +256,21 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
           *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
         }
       } else {
-        const __half* base_h = static_cast<const __half*>(is_v ? qp.v : qp.k);
-        const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
+        const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
+        if (is_ram) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-          const int col = u * 64 + sl * 8;
-          cp_async_cg_16(sm.kv + sw256_e(tok_local, col), src + 64 * u, valid);
+          for (int u = 0; u < 4; ++u) {
+            const int col = u * 64 + sl * 8;
+            const uint4 val = valid ? *reinterpret_cast<const uint4*>(src + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(sm.kv + sw256_e(tok_local, col)) = val;
+          }
+        } else {
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const int col = u * 64 + sl * 8;
+            cp_async_cg_16(sm.kv + sw256_e(tok_local, col), src + 64 * u, valid);
+          }
         }
       }
     }
@@ -577,9 +600,12 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
           const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
           const int rem = p2 ? (ti & pmask) : (ti % qp.page);
           const int page_id = page_of(bt[pg]);
-          row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+          row_base = kv_row_enc(qp, page_id, rem, sstep);
         }
         row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+        const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+        const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+        const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
         constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
         constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
         constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
@@ -587,9 +613,9 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
         const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
         const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
         if (cur_i8) {
-          const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-          const int8_t* src = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
-          const __half* sc = is_v ? qp.v_scale : qp.k_scale;
+          const int64_t e0 = bo + rb_dec + sl * 8;
+          const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+          const __half* sc = is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale);
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;
@@ -597,9 +623,9 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
             *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
           }
         } else if (cur_q4) {
-          const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-          const uint8_t* src = static_cast<const uint8_t*>(is_v ? qp.v : qp.k);
-          const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? qp.v_scale : qp.k_scale);
+          const int64_t e0 = bo + rb_dec + sl * 8;
+          const uint8_t* src = static_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+          const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale));
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;
@@ -607,12 +633,21 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
             *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
           }
         } else {
-          const __half* base_h = static_cast<const __half*>(is_v ? qp.v : qp.k);
-          const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
+          const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+          const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
+          if (is_ram) {
 #pragma unroll
-          for (int u = 0; u < 4; ++u) {
-            const int col = u * 64 + sl * 8;
-            cp_async_cg_16(dst + sw256_e(tok_local, col), src + 64 * u, valid);
+            for (int u = 0; u < 4; ++u) {
+              const int col = u * 64 + sl * 8;
+              const uint4 val = valid ? *reinterpret_cast<const uint4*>(src + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+              *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
+            }
+          } else {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              const int col = u * 64 + sl * 8;
+              cp_async_cg_16(dst + sw256_e(tok_local, col), src + 64 * u, valid);
+            }
           }
         }
       }
@@ -1049,9 +1084,12 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
         const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
         const int rem = p2 ? (ti & pmask) : (ti % qp.page);
         const int page_id = page_of(bt[pg]);
-        row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+        row_base = kv_row_enc(qp, page_id, rem, sstep);
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
+      const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+      const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+      const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
       constexpr bool k_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K8V4);
       constexpr bool v_is_i8 = (KM == vx::KvMode::Int8 || KM == vx::KvMode::K16V8);
       constexpr bool k_is_q4 = (KM == vx::KvMode::Q4);
@@ -1059,9 +1097,9 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
       const bool cur_i8 = is_v ? v_is_i8 : k_is_i8;
       const bool cur_q4 = is_v ? v_is_q4 : k_is_q4;
       if (cur_i8) {
-        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-        const int8_t* src = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
-        const __half* sc = is_v ? qp.v_scale : qp.k_scale;
+        const int64_t e0 = bo + rb_dec + sl * 8;
+        const int8_t* src = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const __half* sc = is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale);
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
           const int col = u * 64 + sl * 8;
@@ -1069,9 +1107,9 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
           *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
         }
       } else if (cur_q4) {
-        const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? qp.v : qp.k);
-        const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? qp.v_scale : qp.k_scale);
+        const int64_t e0 = bo + rb_dec + sl * 8;
+        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale));
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
           const int col = u * 64 + sl * 8;
@@ -1079,12 +1117,21 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
           *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
         }
       } else {
-        const __half* base_h = static_cast<const __half*>(is_v ? qp.v : qp.k);
-        const __half* src = base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0);
+        const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
+        if (is_ram) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-          const int col = u * 64 + sl * 8;
-          cp_async_cg_16(dst + sw256_e(tok_local, col), src + 64 * u, valid);
+          for (int u = 0; u < 4; ++u) {
+            const int col = u * 64 + sl * 8;
+            const uint4 val = valid ? *reinterpret_cast<const uint4*>(src + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst + sw256_e(tok_local, col)) = val;
+          }
+        } else {
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const int col = u * 64 + sl * 8;
+            cp_async_cg_16(dst + sw256_e(tok_local, col), src + 64 * u, valid);
+          }
         }
         cp_async_commit();
       }
@@ -1468,8 +1515,6 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_int8_sm86_kernel(QsaS
   const int pshift = p2 ? (__ffs(qp.page) - 1) : 0;
 
   auto issue_kv_i8 = [&](int c0, int8_t* dst, float (&sc_dst)[32][4], bool is_v) {
-    const int8_t* src_base = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
-    const __half* sc_base = is_v ? qp.v_scale : qp.k_scale;
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int tok_local = pass * 16 + w * 4 + sg;
@@ -1480,15 +1525,29 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_int8_sm86_kernel(QsaS
         const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
         const int rem = p2 ? (ti & pmask) : (ti % qp.page);
         const int page_id = page_of(bt[pg]);
-        row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+        row_base = kv_row_enc(qp, page_id, rem, sstep);
       }
       row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-      const int64_t e0 = base_off + static_cast<int64_t>(row_base);
+      const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+      const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+      const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
+      const int8_t* src_base = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+      const __half* sc_base = is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale);
+      const int64_t e0 = bo + rb_dec;
       const int8_t* src = src_base + (valid ? e0 : 0);
+      if (is_ram) {
 #pragma unroll
-      for (int u = 0; u < 2; ++u) {
-        const int col_b = u * 128 + sl * 16;
-        cp_async_cg_16(dst + sw256_b(tok_local, col_b), src + (valid ? col_b : 0), valid);
+        for (int u = 0; u < 2; ++u) {
+          const int col_b = u * 128 + sl * 16;
+          const uint4 val = valid ? *reinterpret_cast<const uint4*>(src + col_b) : make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(dst + sw256_b(tok_local, col_b)) = val;
+        }
+      } else {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          const int col_b = u * 128 + sl * 16;
+          cp_async_cg_16(dst + sw256_b(tok_local, col_b), src + (valid ? col_b : 0), valid);
+        }
       }
       if (sl < 4) {
         const float sv = valid ? __half2float(__ldg(sc_base + (e0 >> 6) + sl)) : 0.f;
@@ -1850,8 +1909,6 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_int8_sm86_kernel(Q
 
     auto issue_kv_i8 = [&](int slot, int8_t* dst, float (&sc_dst)[32][4], bool is_v) {
       const int cnt = sm.u_cnt[slot];
-      const int8_t* src_base = static_cast<const int8_t*>(is_v ? qp.v : qp.k);
-      const __half* sc_base = is_v ? qp.v_scale : qp.k_scale;
 #pragma unroll
       for (int pass = 0; pass < 2; ++pass) {
         const int tok_local = pass * 16 + w * 4 + sg;
@@ -1862,15 +1919,29 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_int8_sm86_kernel(Q
           const int pg = p2 ? (ti >> pshift) : (ti / qp.page);
           const int rem = p2 ? (ti & pmask) : (ti % qp.page);
           const int page_id = page_of(bt[pg]);
-          row_base = static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
+          row_base = kv_row_enc(qp, page_id, rem, sstep);
         }
         row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-        const int64_t e0 = base_off + static_cast<int64_t>(row_base);
+        const bool is_ram = (qp.k_ram != nullptr) && (row_base < 0);
+        const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+        const int64_t bo = is_ram ? kv_base_off_ram(qp, j) : base_off;
+        const int8_t* src_base = static_cast<const int8_t*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
+        const __half* sc_base = is_v ? (is_ram ? qp.v_scale_ram : qp.v_scale) : (is_ram ? qp.k_scale_ram : qp.k_scale);
+        const int64_t e0 = bo + rb_dec;
         const int8_t* src = src_base + (valid ? e0 : 0);
+        if (is_ram) {
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-          const int col_b = u * 128 + sl * 16;
-          cp_async_cg_16(dst + sw256_b(tok_local, col_b), src + (valid ? col_b : 0), valid);
+          for (int u = 0; u < 2; ++u) {
+            const int col_b = u * 128 + sl * 16;
+            const uint4 val = valid ? *reinterpret_cast<const uint4*>(src + col_b) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst + sw256_b(tok_local, col_b)) = val;
+          }
+        } else {
+#pragma unroll
+          for (int u = 0; u < 2; ++u) {
+            const int col_b = u * 128 + sl * 16;
+            cp_async_cg_16(dst + sw256_b(tok_local, col_b), src + (valid ? col_b : 0), valid);
+          }
         }
         if (sl < 4) {
           const float sv = valid ? __half2float(__ldg(sc_base + (e0 >> 6) + sl)) : 0.f;

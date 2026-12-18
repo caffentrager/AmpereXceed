@@ -36,6 +36,7 @@ void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
+void on_commit_batch(Session*, const void*, const CommitItem*, int, bool, cudaStream_t) {}
 void on_bonus_token(Session*, int, int, int32_t) {}
 
 bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*,

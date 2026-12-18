@@ -19,6 +19,7 @@
 #include "quant/nvfp4.h"
 #include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
+#include "gpu/kv_page_pool.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
@@ -6261,6 +6262,57 @@ int main(int argc, char** argv) {
             "PASS 51.4: scale=0 cleanly disables adapter without reloading");
 
       std::puts("PASS 51 v0.5.0 M6 HOBBIT mixed-precision offload & Runtime LoRA adapter math verified");
+    }
+
+    // PASS 52: Pack C2 Active Sparse QSA KvTier::Ram KvPagePool invariants (VRAM-first, RAM spill, KvTier tagging, COW, lent-tail isolation)
+    {
+      vx::gpu::KvPagePool kp;
+      constexpr int n_slots = 2, n_qsa = 2, max_pg = 6, pg_toks = 64;
+      constexpr int vram_usable = 2, vram_total = 3, sink_pg = 2, ram_base = 3, ram_pg = 4;
+      std::vector<int32_t> hbt(static_cast<size_t>(n_slots * n_qsa * max_pg), 0);
+      kp.init(n_slots, n_qsa, max_pg, pg_toks, vram_usable, vram_total + ram_pg, sink_pg, false, hbt.data(),
+              ram_base, ram_pg);
+      check(kp.total_usable_pages() == vram_usable + ram_pg && kp.free_page_count() == vram_usable + ram_pg &&
+                kp.free_vram_page_count() == vram_usable,
+            "PASS 52.1: KvPagePool VRAM+RAM initial capacity counts");
+      std::vector<std::pair<int32_t, int32_t>> copies;
+      int uploads = 0;
+      auto copy_fn = [&](int32_t d, int32_t s) { copies.push_back({d, s}); };
+      auto up_fn = [&](int) { ++uploads; };
+      // Request 0 needs 4 pages (256 tokens): pages 0,1 must be VRAM (0,1), pages 2,3 must spill to RAM (3,4).
+      kp.ensure_pages(0, 256, 0, copy_fn, up_fn);
+      const auto p0 = kp.get_slot_pages(0, 4);
+      check(p0.size() == 4 && p0[0] == 0 && p0[1] == 1 && p0[2] == 3 && p0[3] == 4,
+            "PASS 52.2: VRAM pages allocated first, overflow spills to RAM [3,4]");
+      check(!kp.is_ram_phys(p0[0]) && !kp.is_ram_phys(p0[1]) && kp.is_ram_phys(p0[2]) && kp.is_ram_phys(p0[3]),
+            "PASS 52.2: is_ram_phys classification exact");
+      check(kp.highest_used_page() == 1, "PASS 52.2: highest_used_page strictly tracks VRAM pages (< usable_pages)");
+      // Verify block-table entries encode KvTier::Vram for pages 0..1 and KvTier::Ram for pages 2..3 with unified phys ID.
+      for (int q = 0; q < n_qsa; ++q) {
+        const size_t base = static_cast<size_t>(q * max_pg);
+        const uint32_t e0 = static_cast<uint32_t>(hbt[base + 0]);
+        const uint32_t e2 = static_cast<uint32_t>(hbt[base + 2]);
+        const uint32_t e4 = static_cast<uint32_t>(hbt[base + 4]);
+        check(vx::exec::kv_tier(e0) == vx::exec::KvTier::Vram && vx::exec::kv_slot(e0) == 0u,
+              "PASS 52.3: VRAM page block-table entry");
+        check(vx::exec::kv_tier(e2) == vx::exec::KvTier::Ram && vx::exec::kv_slot(e2) == 3u,
+              "PASS 52.3: RAM page block-table entry carries KvTier::Ram + unified phys ID");
+        check(vx::exec::kv_tier(e4) == vx::exec::KvTier::Vram && vx::exec::kv_slot(e4) == static_cast<uint32_t>(sink_pg),
+              "PASS 52.3: unmapped page points to VRAM sink_page");
+      }
+      // Share slot 0 pages with slot 1, then trigger COW on RAM page 3 -> allocates fresh RAM page 5 and copies (5 <- 4).
+      kp.install_pages(1, p0, up_fn);
+      kp.ensure_pages(1, 256, 192, copy_fn, up_fn);
+      const auto p1 = kp.get_slot_pages(1, 4);
+      check(p1.size() == 4 && p1[2] == 3 && p1[3] == 5 && copies.size() == 1 && copies[0].first == 5 && copies[0].second == 4,
+            "PASS 52.4: COW on shared RAM page copies to fresh RAM page");
+      // Release both slots -> all VRAM and RAM pages return to their respective free lists.
+      kp.release_slot(0, 0, up_fn);
+      kp.release_slot(1, 0, up_fn);
+      check(kp.free_vram_page_count() == vram_usable && kp.free_page_count() == vram_usable + ram_pg &&
+                kp.highest_used_page() == -1,
+            "PASS 52.5: release_slot returns VRAM and RAM pages cleanly to separate pools");
+      std::puts("PASS 52 Pack C2 Active Sparse QSA KvTier::Ram KvPagePool invariants verified");
     }
 
 #if defined(VX_HAVE_CUDA)

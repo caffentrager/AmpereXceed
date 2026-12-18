@@ -355,35 +355,47 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
         fail("tier: paged KV slot {} logical page {} maps to invalid physical page {} (total {})", s, p, phys, P.n_pages_total);
     }
     for (int q = 0; q < e.n_qsa; ++q) {
-      const int64_t qbase = static_cast<int64_t>(q) * P.n_pages_total;
+      const int64_t qbase_pool = static_cast<int64_t>(q) * P.n_pages_total;
+      const int64_t qbase_v = static_cast<int64_t>(q) * P.vram_pages_stride();
+      const int64_t qbase_r = static_cast<int64_t>(q) * P.n_ram_pages;
+      auto tier_pidx = [&](int32_t phys, bool& rm) -> int64_t {
+        rm = P.is_ram_page(phys);
+        return rm ? (qbase_r + static_cast<int64_t>(phys) - P.vram_pages_stride())
+                  : (qbase_v + static_cast<int64_t>(phys));
+      };
       for (int64_t p = 0; p < np; ++p) {
-        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-        add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(pidx) * k_page_b, k_page_b);
+        bool rm = false;
+        const int64_t pidx = tier_pidx(pages[static_cast<size_t>(p)], rm);
+        add(P.k_tier_as<const uint8_t>(rm) + static_cast<size_t>(pidx) * k_page_b, k_page_b);
       }
       for (int64_t p = 0; p < np; ++p) {
-        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-        add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(pidx) * v_page_b, v_page_b);
+        bool rm = false;
+        const int64_t pidx = tier_pidx(pages[static_cast<size_t>(p)], rm);
+        add(P.v_tier_as<const uint8_t>(rm) + static_cast<size_t>(pidx) * v_page_b, v_page_b);
       }
       if (ksc_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
-          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(pidx) * ksc_page_b, ksc_page_b);
+          bool rm = false;
+          const int64_t pidx = tier_pidx(pages[static_cast<size_t>(p)], rm);
+          add(reinterpret_cast<const uint8_t*>(P.k_scale_tier(rm)) + static_cast<size_t>(pidx) * ksc_page_b, ksc_page_b);
         }
       }
       if (vsc_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
-          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(pidx) * vsc_page_b, vsc_page_b);
+          bool rm = false;
+          const int64_t pidx = tier_pidx(pages[static_cast<size_t>(p)], rm);
+          add(reinterpret_cast<const uint8_t*>(P.v_scale_tier(rm)) + static_cast<size_t>(pidx) * vsc_page_b, vsc_page_b);
         }
       }
       if (qjl_page_b > 0) {
         for (int64_t p = 0; p < np; ++p) {
-          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
-          add(reinterpret_cast<const uint8_t*>(P.k_qjl) + static_cast<size_t>(pidx) * qjl_page_b, qjl_page_b);
+          bool rm = false;
+          const int64_t pidx = tier_pidx(pages[static_cast<size_t>(p)], rm);
+          add(reinterpret_cast<const uint8_t*>(P.k_qjl_tier(rm)) + static_cast<size_t>(pidx) * qjl_page_b, qjl_page_b);
         }
       }
       for (int64_t p = 0; p < np; ++p) {
-        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+        const int64_t pidx = qbase_pool + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
         add(P.pooled + pidx * per_pool, static_cast<uint64_t>(per_pool) * 4);
       }
     }
@@ -479,7 +491,7 @@ StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesyst
   } sync_guard{e.st};
   uint64_t at = 0;
   for (const Seg& s : segs) {
-    VX_CK(cudaMemcpyAsync(h + at, s.dev, s.bytes, cudaMemcpyDeviceToHost, e.st));
+    VX_CK(cudaMemcpyAsync(h + at, s.dev, s.bytes, cudaMemcpyDefault, e.st));
     sync_guard.armed = true;
     at += s.bytes;
   }
@@ -535,7 +547,7 @@ int state_in(gpu::Engine& eng, const StateImage& img, double* in_s) {
   uint64_t at = 0;
   for (const Seg& g : segs) {
     if (g.bytes > img.bytes - at) fail("tier: state_in segment exceeds image bytes");
-    VX_CK(cudaMemcpyAsync(g.dev, buf.get() + at, g.bytes, cudaMemcpyHostToDevice, e.st));
+    VX_CK(cudaMemcpyAsync(g.dev, buf.get() + at, g.bytes, cudaMemcpyDefault, e.st));
     sync_guard.armed = true;
     at += g.bytes;
   }

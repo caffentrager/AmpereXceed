@@ -4890,6 +4890,40 @@ bool ensure_x_ws(int dev, int n_tok, int K) {
   return ensure_ws_locked(D, n_tok, K, true, qs, sc);
 }
 
+void prewarm_capture_ws(int dev, int n_tok, int K) {
+  if (dev < 0 || dev >= 64 || n_tok <= 0 || K <= 0 || (K & 31) != 0) return;
+  auto& D = dev_state(dev);
+  std::lock_guard<std::mutex> lk(D.mu);
+  ensure_smem_carveout(dev);
+  int32_t* qs = nullptr;
+  float* sc = nullptr;
+  (void)ensure_ws_locked(D, n_tok, K, true, qs, sc);
+  if (!D.ext_base) {
+    const size_t need_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
+    const size_t need_bytes = ((need_elems * sizeof(__half)) + 255ull) & ~255ull;
+    if (D.xf16_cap < need_elems) {
+      size_t free_b = 0, tot_b = 0;
+      if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= need_bytes + (32ULL << 20)) {
+        __half* np = nullptr;
+        if (cudaMalloc(&np, need_bytes) == cudaSuccess) {
+          if (D.x_f16_buf) (void)cudaFree(D.x_f16_buf);
+          D.x_f16_buf = np;
+          D.xf16_cap = need_elems;
+        } else {
+          (void)cudaGetLastError();
+        }
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+  D.last_raw_x = nullptr;
+  D.last_f16_raw_x = nullptr;
+  D.last_fwht_raw_x = nullptr;
+  D.ext_f16_raw_x = nullptr;
+  D.ext_f16_ptr = nullptr;
+}
+
 bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t s, int cc, bool cublas_available) {
   if (a.tiles || a.mode != vx::kern::PF_OUT_STORE || !a.raw_x || !a.w || !a.y) return false;
   if (a.hilo != 0) return false;  // pf_hi Default mode only (caller enforces !shared && fast_tpep_active)

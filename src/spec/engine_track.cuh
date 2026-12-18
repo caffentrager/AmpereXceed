@@ -2673,7 +2673,7 @@ using namespace vx::kern;
     std::vector<uint8_t> buf;
     const auto dev = [&](const void* d, size_t bytes) {
       buf.resize(bytes);
-      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDeviceToHost));
+      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDefault));
       for (uint8_t b : buf) h = (h ^ b) * 1099511628211ull;
     };
     const size_t gs = static_cast<size_t>(D.v_heads) * D.kd * D.vd;
@@ -2690,18 +2690,21 @@ using namespace vx::kern;
         const int pg = t0 / D.page;
         const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
         const int nt = std::min(D.page, pos - t0);
-        const uint64_t e0 = static_cast<uint64_t>(((static_cast<int64_t>(ql) * P.n_pages_total + pid) * D.page)) * static_cast<uint64_t>(row);
+        const bool rm = P.is_ram_page(static_cast<int>(pid));
+        const int64_t t_np = rm ? P.n_ram_pages : P.vram_pages_stride();
+        const int64_t t_pid = rm ? (pid - P.vram_pages_stride()) : pid;
+        const uint64_t e0 = static_cast<uint64_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page)) * static_cast<uint64_t>(row);
         const uint64_t n_el = static_cast<uint64_t>(nt) * static_cast<uint64_t>(row);
-        dev(static_cast<const uint8_t*>(P.k) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
-        dev(static_cast<const uint8_t*>(P.v) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
+        dev(P.k_tier_as<const uint8_t>(rm) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
+        dev(P.v_tier_as<const uint8_t>(rm) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
         if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_el)); ksb > 0) {
-          dev(reinterpret_cast<const uint8_t*>(P.k_scale) + static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, e0)), ksb);
+          dev(reinterpret_cast<const uint8_t*>(P.k_scale_tier(rm)) + static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, e0)), ksb);
         }
         if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_el)); vsb > 0) {
-          dev(reinterpret_cast<const uint8_t*>(P.v_scale) + static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, e0)), vsb);
+          dev(reinterpret_cast<const uint8_t*>(P.v_scale_tier(rm)) + static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, e0)), vsb);
         }
-        if (P.k_qjl) {
-          dev(reinterpret_cast<const uint8_t*>(P.k_qjl) + static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, e0)),
+        if (const uint32_t* qp = P.k_qjl_tier(rm)) {
+          dev(reinterpret_cast<const uint8_t*>(qp) + static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, e0)),
               static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_el)));
         }
         const int nb = std::min(per_page, pos / D.ix_ratio - pg * per_page);  // complete blocks of this page

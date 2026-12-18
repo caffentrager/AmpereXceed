@@ -19,21 +19,36 @@ struct KvPagePool {
   bool enabled = false;
   bool upfront_single = false;
   int32_t sink_page = 0;
-  int32_t usable_pages = 0;
+  int32_t usable_pages = 0;         // VRAM usable pages [0, usable_pages)
+  int32_t ram_page_base = 0;        // First physical page ID in RAM tier (= n_vram_pages = usable_pages + 1)
+  int32_t ram_pages = 0;            // Number of overflow RAM pages [ram_page_base, ram_page_base + ram_pages)
   int32_t max_requests = 0;
   int32_t n_qsa = 0;
   int32_t max_pages = 0;
   int32_t page_tokens = 64;
-  std::vector<int32_t> free_pages;               // LIFO with initial reverse fill -> pops 0, 1, 2, ...
-  std::vector<int32_t> ref_count;                // per physical page reference count
+  std::vector<int32_t> free_pages;               // VRAM LIFO with initial reverse fill -> pops 0, 1, 2, ...
+  std::vector<int32_t> free_ram_pages;           // RAM LIFO overflow -> pops ram_page_base, ram_page_base + 1, ...
+  std::vector<int32_t> ref_count;                // per physical page reference count (VRAM + sink + RAM)
   std::vector<std::vector<int32_t>> slot_pages;  // [slot][logical_page] -> phys_page (-1 if unmapped)
   int32_t* h_bt = nullptr;                       // host mirror of device P.block_table
   std::function<int(int)> evict_cb;
   int32_t lent_tail_lo = 0;                      // [lent_tail_lo, usable_pages) lent to S3 (== usable_pages when none lent)
-  std::function<void(int32_t)> reclaim_lent_cb;  // fired before allocating any page >= lent_tail_lo
+  std::function<void(int32_t)> reclaim_lent_cb;  // fired before allocating any VRAM page >= lent_tail_lo
+
+  bool is_ram_phys(int32_t phys) const noexcept {
+    return ram_pages > 0 && phys >= ram_page_base && phys < ram_page_base + ram_pages;
+  }
+
+  bool valid_phys(int32_t phys) const noexcept {
+    if (phys < 0 || static_cast<size_t>(phys) >= ref_count.size()) return false;
+    return phys < usable_pages || is_ram_phys(phys);
+  }
+
+  int32_t total_usable_pages() const noexcept { return usable_pages + ram_pages; }
 
   void init(int32_t n_slots, int32_t qsa_layers, int32_t max_pg, int32_t page_sz, int32_t usable_pg,
-            int32_t total_pg, int32_t sink_pg, bool upfront_1, int32_t* host_bt) {
+            int32_t total_pg, int32_t sink_pg, bool upfront_1, int32_t* host_bt,
+            int32_t ram_base = 0, int32_t ram_pg = 0) {
     enabled = true;
     upfront_single = upfront_1;
     max_requests = n_slots;
@@ -43,11 +58,17 @@ struct KvPagePool {
     usable_pages = usable_pg;
     lent_tail_lo = usable_pg;
     sink_page = sink_pg;
+    ram_page_base = ram_pg > 0 ? ram_base : 0;
+    ram_pages = ram_pg > 0 ? ram_pg : 0;
     h_bt = host_bt;
-    ref_count.assign(static_cast<size_t>(std::max<int32_t>(total_pg, usable_pg)), 0);
+    const int32_t rc_len = std::max<int32_t>({total_pg, usable_pg, ram_page_base + ram_pages});
+    ref_count.assign(static_cast<size_t>(std::max<int32_t>(0, rc_len)), 0);
     free_pages.clear();
     free_pages.reserve(static_cast<size_t>(std::max<int32_t>(0, usable_pg)));
     for (int32_t p = usable_pg - 1; p >= 0; --p) free_pages.push_back(p);
+    free_ram_pages.clear();
+    free_ram_pages.reserve(static_cast<size_t>(std::max<int32_t>(0, ram_pages)));
+    for (int32_t p = ram_page_base + ram_pages - 1; p >= ram_page_base; --p) free_ram_pages.push_back(p);
     slot_pages.assign(static_cast<size_t>(std::max<int32_t>(0, n_slots)),
                       std::vector<int32_t>(static_cast<size_t>(std::max<int32_t>(0, max_pg)), -1));
     if (h_bt && n_slots > 0 && n_qsa > 0 && max_pages > 0) {
@@ -91,26 +112,35 @@ struct KvPagePool {
 
   int32_t alloc_page(int req = -1) {
     if (free_pages.empty() && evict_cb) (void)evict_cb(16);
-    if (free_pages.empty()) {
-      fail_resource(
-          req,
-          "gpu: KV physical page pool exhausted ({} usable pages across {} slots; reduce concurrency/context or raise VX_KV_POOL_PAGES)",
-          usable_pages, max_requests);
+    if (!free_pages.empty()) {
+      if (lent_tail_lo < usable_pages && free_pages.back() >= lent_tail_lo && reclaim_lent_cb) {
+        reclaim_lent_cb(free_pages.back());
+      }
+      const int32_t phys = free_pages.back();
+      free_pages.pop_back();
+      ref_count[static_cast<size_t>(phys)] = 1;
+      return phys;
     }
-    if (lent_tail_lo < usable_pages && free_pages.back() >= lent_tail_lo && reclaim_lent_cb) {
-      reclaim_lent_cb(free_pages.back());
+    if (!free_ram_pages.empty()) {
+      const int32_t phys = free_ram_pages.back();
+      free_ram_pages.pop_back();
+      ref_count[static_cast<size_t>(phys)] = 1;
+      return phys;
     }
-    const int32_t phys = free_pages.back();
-    free_pages.pop_back();
-    ref_count[static_cast<size_t>(phys)] = 1;
-    return phys;
+    fail_resource(
+        req,
+        "gpu: KV physical page pool exhausted ({} VRAM + {} RAM usable pages across {} slots; reduce concurrency/context or raise VX_KV_POOL_PAGES / VX_KV_RAM_PAGES)",
+        usable_pages, ram_pages, max_requests);
   }
 
   void unref_page(int32_t phys) noexcept {
-    if (phys < 0 || phys >= usable_pages || static_cast<size_t>(phys) >= ref_count.size()) return;
+    if (!valid_phys(phys)) return;
     int32_t& rc = ref_count[static_cast<size_t>(phys)];
     if (rc <= 0) return;
-    if (--rc == 0) free_pages.push_back(phys);
+    if (--rc == 0) {
+      if (is_ram_phys(phys)) free_ram_pages.push_back(phys);
+      else free_pages.push_back(phys);
+    }
   }
 
   void rebuild_host_slot_bt(int req) noexcept {
@@ -125,9 +155,10 @@ struct KvPagePool {
           (static_cast<size_t>(p) < sp.size() && sp[static_cast<size_t>(p)] >= 0)
               ? sp[static_cast<size_t>(p)]
               : -1;
+      const exec::KvTier tier = is_ram_phys(phys) ? exec::KvTier::Ram : exec::KvTier::Vram;
       const int32_t ent =
           phys >= 0
-              ? static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(phys)))
+              ? static_cast<int32_t>(exec::kv_entry(tier, static_cast<uint32_t>(phys)))
               : sink_ent;
       for (int q = 0; q < n_qsa; ++q) {
         h_bt[(static_cast<size_t>(req) * static_cast<size_t>(n_qsa) + static_cast<size_t>(q)) *
@@ -256,7 +287,13 @@ struct KvPagePool {
     for (int32_t phys : to_unref) unref_page(phys);
   }
 
-  int free_page_count() const noexcept { return enabled ? static_cast<int>(free_pages.size()) : 0; }
+  int free_page_count() const noexcept {
+    return enabled ? static_cast<int>(free_pages.size() + free_ram_pages.size()) : 0;
+  }
+
+  int free_vram_page_count() const noexcept {
+    return enabled ? static_cast<int>(free_pages.size()) : 0;
+  }
 
   std::vector<int32_t> get_slot_pages(int req, int num_pages) const {
     std::vector<int32_t> out;
@@ -274,8 +311,7 @@ struct KvPagePool {
   void retain_pages(const std::vector<int32_t>& phys_pages) noexcept {
     if (!enabled) return;
     for (int32_t phys : phys_pages) {
-      if (phys >= 0 && phys < usable_pages && static_cast<size_t>(phys) < ref_count.size() &&
-          ref_count[static_cast<size_t>(phys)] > 0) {
+      if (valid_phys(phys) && ref_count[static_cast<size_t>(phys)] > 0) {
         ++ref_count[static_cast<size_t>(phys)];
       }
     }
@@ -295,8 +331,7 @@ struct KvPagePool {
     const int n = std::min<int>(static_cast<int>(phys_pages.size()), max_pages);
     for (int p = 0; p < n; ++p) {
       const int32_t phys = phys_pages[static_cast<size_t>(p)];
-      if (phys < 0 || phys >= usable_pages || static_cast<size_t>(phys) >= ref_count.size() ||
-          ref_count[static_cast<size_t>(phys)] <= 0)
+      if (!valid_phys(phys) || ref_count[static_cast<size_t>(phys)] <= 0)
         fail("gpu: install_pages received invalid or unreferenced physical page {} at slot index {}", phys, p);
     }
     std::vector<int32_t> retained;

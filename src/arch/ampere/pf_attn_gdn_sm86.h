@@ -22,8 +22,14 @@ struct QsaSm86Params {
   const void* v = nullptr;
   const __half* k_scale = nullptr;
   const __half* v_scale = nullptr;
+  const void* k_ram = nullptr;
+  const void* v_ram = nullptr;
+  const __half* k_scale_ram = nullptr;
+  const __half* v_scale_ram = nullptr;
   const int32_t* block_table = nullptr;
   int n_pages_total = 0;
+  int n_vram_pages = 0;
+  int n_ram_pages = 0;
   vx::KvMode kv_mode = vx::KvMode::F16;
   int ql = 0;
   int q_heads = 0;

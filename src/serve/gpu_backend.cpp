@@ -418,16 +418,20 @@ class GpuBackend final : public Backend {
       return 8;
     };
     const int d2_block_hint = dflash2_block_size_hint();
-    const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots,
+                                                         bool allow_128 = false, bool high_res_single = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (spec::dflash2::live_enabled() && d2m && !d2m->empty()) {
-        if (req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
+        if (req_slots >= 2 && (multi_stages || high_res_single || vram_b >= 45'000'000'000ULL)) {
           return std::min(cap, std::max(32, req_slots * 8));
         }
         if (d2_block_hint > 8 && (multi_stages || vram_b >= 11'500'000'000ULL)) {
           return std::min(cap, std::max(d2_block_hint, plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots)));
         }
+      }
+      if (req_slots >= 2 && high_res_single) {
+        return std::min(cap, std::max(32, req_slots * 4));
       }
       if (allow_128 && req_slots >= 8 && multi_stages) {
         return std::min(cap, std::max(64, req_slots * 8));
@@ -660,8 +664,10 @@ class GpuBackend final : public Backend {
         }
       }
     };
+    bool single_high_res_est_outer = false;
     auto apply_vram_and_kv_budget = [&](bool log_summary) {
       tp_ep_all_resident_est_outer = false;
+      single_high_res_est_outer = false;
       if (bgt_vram_outer == 0) return;
       // Restore unpinned user slots/context before evaluating VRAM & KV budget for the active topology.
       if (!pin_slots) {
@@ -749,6 +755,7 @@ class GpuBackend final : public Backend {
                                           card_hbm_gbs, pin_slots, pin_ctx, bgt_extra_fixed, bgt_tier_vram_outer,
                                           tp_ep_cliff, d2_kv_curve);
         tp_ep_all_resident_est_outer = planned_tp_ep && (kv_bgt.fv_with_budget >= 0.9999);
+        single_high_res_est_outer = !has_multi_stages && (kv_bgt.fv_with_budget >= 0.95);
         if (!pin_slots) {
           slots = kv_bgt.slots;
           c.max_requests = slots;
@@ -1225,7 +1232,8 @@ class GpuBackend final : public Backend {
                                   (planned_tp_ep && tp_ep_all_resident_est_outer);
       if (!explicit_rows) {
         const int row_cap = allow_auto_128 ? gpu::kMaxWindowRows : 64;
-        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128)));
+        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(
+                                           has_multi_stages, card_tier_vram, slots, allow_auto_128, single_high_res_est_outer)));
       }
     }
     gpu::resolve_max_context(mb, c);
@@ -1269,7 +1277,8 @@ class GpuBackend final : public Backend {
       if (!explicit_rows) {
         const int row_cap_now = allow_auto_128_now ? gpu::kMaxWindowRows : 64;
         c.max_rows = std::min(row_cap_now,
-                              align_bucket(default_engine_max_rows(has_multi_stages, tier_vram_now, slots, allow_auto_128_now)));
+                              align_bucket(default_engine_max_rows(
+                                  has_multi_stages, tier_vram_now, slots, allow_auto_128_now, single_high_res_est_outer)));
       }
       if (!o.count("max-rows") && !o.count("rows")) {
         const int new_spec_rows =
@@ -1565,15 +1574,30 @@ class GpuBackend final : public Backend {
           c.prefill_allowed = false;
         }
         if (fit.clamped) {
-          std::fprintf(stderr,
-                       "[vx serve] note: clamped serving KV budget from %dx%d to %dx%d to fit %.2f GB VRAM budget\n",
-                       slots, c.max_context, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
-          slots = fit.slots;
-          c.max_requests = slots;
-          sc.max_req = slots;
-          c.max_context = fit.ctx;
+          const char* env_kvr = std::getenv("VX_KV_RAM");
+          const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
+          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 2048) {
+            const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
+            c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
+            c.kv_ram_overflow = true;
+            std::fprintf(stderr,
+                         "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow (VRAM KV capped to %d pages = %dx%d tokens, %.2f GB VRAM budget)\n",
+                         c.max_context, c.kv_pool_pages, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
+            slots = fit.slots;
+            c.max_requests = slots;
+            sc.max_req = slots;
+          } else {
+            std::fprintf(stderr,
+                         "[vx serve] note: clamped serving KV budget from %dx%d to %dx%d to fit %.2f GB VRAM budget\n",
+                         slots, c.max_context, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
+            slots = fit.slots;
+            c.max_requests = slots;
+            sc.max_req = slots;
+            c.max_context = fit.ctx;
+          }
           if (!explicit_rows) {
-            c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots));
+            c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots,
+                                                              single_high_res_est_outer));
           }
         }
       }
@@ -1872,12 +1896,24 @@ class GpuBackend final : public Backend {
         }
         if (fit.disable_s4_prefill && !pin_prefill) c.prefill_allowed = false;
         if (fit.clamped) {
-          slots = fit.slots;
-          c.max_requests = slots;
-          sc.max_req = slots;
-          c.max_context = fit.ctx;
+          const char* env_kvr = std::getenv("VX_KV_RAM");
+          const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
+          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 2048) {
+            const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
+            c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
+            c.kv_ram_overflow = true;
+            slots = fit.slots;
+            c.max_requests = slots;
+            sc.max_req = slots;
+          } else {
+            slots = fit.slots;
+            c.max_requests = slots;
+            sc.max_req = slots;
+            c.max_context = fit.ctx;
+          }
           if (!explicit_rows) {
-            c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
+            c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots,
+                                                              single_high_res_est_outer));
           }
         }
       }
