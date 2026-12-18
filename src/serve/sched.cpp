@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <new>
+#include <optional>
 
 #include "core/error.h"
 #include "core/json.h"
 #include "platform/ram_probe.h"
+#include "spec/adaptive_relax.h"
 #include "spec/philox.h"
 #include "spec/prose.h"
 
@@ -65,6 +68,8 @@ struct Scheduler::Req {
   int32_t root = -1;              // pending token (sampled, emitted, not fed)
   spec::SamplerState sst;         // committed sampler state (generated history, grammar)
   spec::ProseState prose;         // per-request prose / structured-output state
+  spec::AdaptiveRelaxState adaptive_relax;  // per-request adaptive relaxed acceptance controller
+  float last_relax_base_r = 0.f;  // domain/prose base threshold of the last launched decode window
   std::vector<int32_t> hist;      // every token in the slot (prompt + fed generated tokens), for parking
   int generated = 0;
   uint64_t last_served = 0;
@@ -188,6 +193,13 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
     if (async_overlap_on_) {
       delivery_th_ = std::thread([this] { delivery_loop(); });
     }
+  }
+  try {
+    lora_json_ = b_.lora_json();
+    lora_adapters_ = b_.lora_adapters_state();
+  } catch (...) {
+    lora_json_ = "{\"adapters\":[]}";
+    lora_adapters_.clear();
   }
   th_ = std::thread([this] { loop(); });
 }
@@ -481,6 +493,8 @@ std::string Scheduler::status_json() const {
     if (!merged.contains("requests") || !merged["requests"].is_array()) merged["requests"] = nlohmann::json::array();
     if (!merged.contains("cache") || !merged["cache"].is_array()) merged["cache"] = nlohmann::json::array();
     int64_t rx_total = merged.value("radix_nodes", int64_t{0});
+    int64_t rx_l2_total = merged.value("radix_l2_nodes", int64_t{0});
+    int64_t rx_l3_total = merged.value("radix_l3_nodes", int64_t{0});
     bool all_sleeping = merged.value("sleeping", false);
     for (const auto& p : peer_replicas_) {
       const std::string ps = p->status_json();
@@ -489,6 +503,8 @@ std::string Scheduler::status_json() const {
       if (!pj.is_object()) continue;
       all_sleeping = all_sleeping && pj.value("sleeping", false);
       rx_total += pj.value("radix_nodes", int64_t{0});
+      rx_l2_total += pj.value("radix_l2_nodes", int64_t{0});
+      rx_l3_total += pj.value("radix_l3_nodes", int64_t{0});
       if (pj.contains("requests") && pj["requests"].is_array()) {
         for (const auto& item : pj["requests"]) merged["requests"].push_back(item);
       }
@@ -498,6 +514,8 @@ std::string Scheduler::status_json() const {
     }
     merged["sleeping"] = all_sleeping;
     merged["radix_nodes"] = rx_total;
+    merged["radix_l2_nodes"] = rx_l2_total;
+    merged["radix_l3_nodes"] = rx_l3_total;
     return merged.dump();
   } catch (const std::exception&) {
     return local;
@@ -533,9 +551,13 @@ std::string Scheduler::backend_fault_message() const {
 
 void Scheduler::latch_if_device_fault(const std::exception& e) {
   if (dynamic_cast<const DeviceFaultError*>(&e) == nullptr) return;
+  latch_fault(e.what());
+}
+
+void Scheduler::latch_fault(const std::string& msg) {
   std::lock_guard lk(stat_mu_);
   backend_faulted_ = true;
-  if (backend_fault_msg_.empty()) backend_fault_msg_ = e.what();
+  if (backend_fault_msg_.empty()) backend_fault_msg_ = msg;
 }
 
 void Scheduler::loop() {
@@ -544,7 +566,9 @@ void Scheduler::loop() {
   uint64_t last_status_sig = ~uint64_t{0};
   for (;;) {
     std::vector<uint64_t> cancels;
+    std::deque<std::shared_ptr<LoraScaleReq>> pending_lora;
     bool sleep_req = false, wake_req = false;
+    bool admit_paused = false;
     uint64_t snap_next_id = 0;
     {
       std::lock_guard lk(mu_);
@@ -555,9 +579,27 @@ void Scheduler::loop() {
       }
       if (stop_) break;
       cancels.swap(cancel_ids_);
+      pending_lora.swap(lora_reqs_);
+      admit_paused = lora_pause_admit_.load(std::memory_order_acquire);
       std::swap(sleep_req, want_sleep_);
-      std::swap(wake_req, want_wake_);
+      if (!admit_paused) {
+        std::swap(wake_req, want_wake_);
+      }
       snap_next_id = next_id_;
+    }
+    if (!pending_lora.empty()) {
+      std::vector<LoraScaleStatus> results(pending_lora.size(), LoraScaleStatus::NotFound);
+      for (size_t i = 0; i < pending_lora.size(); ++i) {
+        results[i] = execute_lora_op_on_thread(*pending_lora[i]);
+      }
+      {
+        std::lock_guard lk(mu_);
+        for (size_t i = 0; i < pending_lora.size(); ++i) {
+          pending_lora[i]->status = results[i];
+          pending_lora[i]->done = true;
+        }
+      }
+      lora_cv_.notify_all();
     }
     if (sleep_req) sleep_pending_ = true;
     if (wake_req) sleep_pending_ = false;
@@ -582,7 +624,10 @@ void Scheduler::loop() {
     std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
     std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
     std::string wake_err;
-    if ((wake_req || !queue_.empty() || !active_.empty()) && !backend_faulted_ && b_.sleeping()) {
+    const bool need_wake = wake_req || (!admit_paused && !queue_.empty()) || !active_.empty();
+    bool attempted_wake = false;
+    if (need_wake && !backend_faulted_ && b_.sleeping()) {
+      attempted_wake = true;
       try {
         b_.wake();
       } catch (const std::exception& e) {
@@ -590,7 +635,7 @@ void Scheduler::loop() {
         wake_err = e.what();
       }
     }
-    if (b_.sleeping() && (!queue_.empty() || !active_.empty())) {
+    if (b_.sleeping() && (!queue_.empty() || !active_.empty()) && (attempted_wake || backend_faulted_)) {
       std::string fail_msg;
       {
         std::lock_guard lk(stat_mu_);
@@ -769,7 +814,8 @@ void Scheduler::loop() {
     }
     if (worked) idle_since = Clock::now();
     const bool idle = queue_.empty() && active_.empty();
-    if (idle && !backend_faulted_ && !b_.sleeping() &&
+    if (idle && !admit_paused && !lora_pause_admit_.load(std::memory_order_acquire) &&
+        !backend_faulted_ && !b_.sleeping() &&
         (sleep_pending_ || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
       sleep_pending_ = false;
       const bool drop_pp_snaps = (b_.info().kv_bytes_per_token == 0);
@@ -840,9 +886,22 @@ void Scheduler::loop() {
     }
     if (!worked) {
       std::unique_lock lk(mu_);
-      cv_.wait_for(lk, std::chrono::milliseconds(20), [&] { return stop_ || !inbox_.empty() || !cancel_ids_.empty() || want_sleep_ || want_wake_; });
+      cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
+        const bool paused = lora_pause_admit_.load(std::memory_order_acquire);
+        return stop_ || !inbox_.empty() || (!queue_.empty() && !paused) ||
+               !cancel_ids_.empty() || !lora_reqs_.empty() || want_sleep_ || (want_wake_ && !paused);
+      });
     }
   }
+  {
+    std::lock_guard lk(mu_);
+    for (auto& lr : lora_reqs_) {
+      lr->status = LoraScaleStatus::Faulted;
+      lr->done = true;
+    }
+    lora_reqs_.clear();
+  }
+  lora_cv_.notify_all();
   drain_lanes_quietly();
   for (auto& r : queue_) finish(*r, Finish::Cancel);
   for (auto& r : active_)
@@ -1024,9 +1083,29 @@ void Scheduler::prune_empty_radix_path(RadixNode* n) {
   }
 }
 
+uint64_t Scheduler::prefix_compat_hash() const {
+  const uint64_t base = b_.prefix_compat_hash();
+  if (base == 0) return 0;
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    for (size_t i = 0; i < sizeof(v); ++i) {
+      h ^= static_cast<uint64_t>(p[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  mix_u64(0x5658534348434831ULL);  // "VXSCHCH1"
+  mix_u64(base);
+  const int eff_cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(eff_cap)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(c_.prefill_chunk_min)));
+  mix_u64((c_.reproducible ? 1ULL : 0ULL) | (b_.info().exact_prompt_reuse_only ? 2ULL : 0ULL));
+  return h ? h : 1ULL;
+}
+
 void Scheduler::radix_warm_from_disk() {
   if (!radix_on_ || !disk_cache_.enabled()) return;
-  const uint64_t ch = b_.prefix_compat_hash();
+  const uint64_t ch = prefix_compat_hash();
   if (ch == 0) return;
   auto metas = disk_cache_.scan(ch);
   if (metas.empty()) return;
@@ -1035,6 +1114,7 @@ void Scheduler::radix_warm_from_disk() {
   const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
   for (auto& em : metas) {
     if (static_cast<int>(em.tokens.size()) < c_.min_reuse_tokens) continue;
+    if (b_.info().exact_prompt_reuse_only && em.logits.empty()) continue;
     RadixNode* cur = radix_root_.get();
     size_t off = 0;
     while (off + pt <= em.tokens.size()) {
@@ -1145,84 +1225,178 @@ void Scheduler::drop_radix_prefix(PrefixId id) {
   }
 }
 
-int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
-  std::lock_guard lk(radix_mu_);
-  if (backend_faulted_ || !radix_root_ || radix_l1_count_ <= 0) return 0;
-  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
-  const int want = std::max(1, need_pages);
-  int freed_pages = 0;
-  int evicted_nodes = 0;
-  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want) && radix_l1_count_ > 0) {
-    RadixNode* best = nullptr;
-    bool best_leaf = false;
-    auto pick_fn = [&](auto& self, RadixNode* n) -> void {
-      if (!n) return;
-      for (auto& [k, ch] : n->page_children) self(self, ch.get());
-      for (auto& [k, ch] : n->tail_children) self(self, ch.get());
-      if (!n->is_l1() || n->prefix_id == pinned_prefix_id_) return;
-      const bool is_leaf = n->page_children.empty() && n->tail_children.empty();
-      if (!best) {
-        best = n;
-        best_leaf = is_leaf;
-        return;
-      }
-      if (is_leaf != best_leaf) {
-        if (is_leaf) {
-          best = n;
-          best_leaf = true;
-        }
-        return;
-      }
-      if (n->shared != best->shared) {
-        if (!n->shared) best = n;
-        return;
-      }
-      if (n->last < best->last) best = n;
-    };
-    pick_fn(pick_fn, radix_root_.get());
-    if (!best) break;
-    size_t anc_depth = 0;
-    for (RadixNode* a = best->parent; a; a = a->parent) {
-      if (a->is_l1()) {
-        anc_depth = a->depth_tokens;
-        break;
-      }
-    }
-    const size_t delta_toks = best->depth_tokens > anc_depth ? (best->depth_tokens - anc_depth) : 1;
-    const int est = std::max(1, static_cast<int>((delta_toks + pt - 1) / pt));
-    const PrefixId pid = best->prefix_id;
-    const int before_free = b_.kv_free_pages();
+uint64_t Scheduler::effective_l2_ram_cap() const {
+  uint64_t ram_cap = hicache_ram_bytes_;
+  if (ram_cap == 0) return 0;
+  const uint64_t avail_b = platform::ram_probe().avail;
+  const bool check_host_ram = (b_.info().snapshot_bytes > 0 || c_.ram_guard_gb > 0.0);
+  if (check_host_ram && avail_b > 0) {
+    const uint64_t reserve_b = c_.ram_guard_gb > 0.0
+                                   ? static_cast<uint64_t>(c_.ram_guard_gb * 1e9)
+                                   : 1'500'000'000ULL;
+    const uint64_t byte_cap = avail_b > reserve_b ? (avail_b - reserve_b) / 4u : 0ULL;
+    ram_cap = std::min(ram_cap, byte_cap);
+  }
+  return ram_cap;
+}
 
-    // v0.5.0 M3 HiCache: prefer demoting L1 VRAM leaf -> L2 Host RAM so VRAM pages are freed immediately
-    // while keeping the prefix warm for fast H2D restore (~7 ms vs seconds of prefill).
-    bool demoted = false;
-    if (hicache_ram_bytes_ > 0) {
-      try {
-        demoted = b_.demote_prefix_to_ram(pid);
-      } catch (const std::exception& ex) {
-        latch_if_device_fault(ex);
-        demoted = false;
-      }
-    }
-    if (backend_faulted_) break;
-    if (demoted) {
-      best->in_ram = true;
-      --radix_l1_count_;
-      ++radix_l2_count_;
-      {
-        std::lock_guard slk(stat_mu_);
-        st_.radix_demotions++;
-      }
-    } else {
+void Scheduler::trim_radix_l2(uint64_t reserve_bytes) {
+  if (!radix_on_ || backend_faulted_) return;
+  const uint64_t ram_cap = effective_l2_ram_cap();
+  const uint64_t target_cap = (ram_cap > reserve_bytes) ? (ram_cap - reserve_bytes) : 0ULL;
+  const int max_l2_nodes = std::max(64, c_.max_radix_nodes * 4);
+  for (;;) {
+    if (backend_faulted_) return;
+    PrefixId drop_pid = -1;
+    {
+      std::lock_guard lk(radix_mu_);
+      if (!radix_root_ || radix_l2_count_ <= 0) break;
+      const bool over_ram = (target_cap == 0) || (b_.prefix_host_bytes() > target_cap);
+      const bool over_cnt = (reserve_bytes == 0) && (radix_l2_count_ > max_l2_nodes);
+      if (!over_ram && !over_cnt) break;
+      RadixNode* best = nullptr;
+      auto pick_l2 = [&](auto& self, RadixNode* n) -> void {
+        if (!n) return;
+        for (auto& [k, ch] : n->page_children) self(self, ch.get());
+        for (auto& [k, ch] : n->tail_children) self(self, ch.get());
+        if (!n->is_l2() || n->prefix_id == pinned_prefix_id_) return;
+        if (!best || (n->shared != best->shared ? !n->shared : n->last < best->last)) best = n;
+      };
+      pick_l2(pick_l2, radix_root_.get());
+      if (!best) break;
+      drop_pid = best->prefix_id;
       best->prefix_id = -1;
       best->in_ram = false;
-      --radix_l1_count_;
+      --radix_l2_count_;
       if (best->disk_path.empty()) {
         best->logits.clear();
         best->shared = false;
         prune_empty_radix_path(best);
       } else {
         ++radix_l3_count_;
+      }
+    }
+    if (drop_pid >= 0) {
+      try {
+        b_.drop_prefix(drop_pid);
+      } catch (const std::exception& ex) {
+        latch_if_device_fault(ex);
+      }
+    }
+  }
+}
+
+int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
+  const uint64_t ram_cap = effective_l2_ram_cap();
+  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+  const int want = std::max(1, need_pages);
+  int freed_pages = 0;
+  int evicted_nodes = 0;
+  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want)) {
+    RadixNode* best = nullptr;
+    PrefixId pid = -1;
+    size_t depth_tokens = 0;
+    int est = 1;
+    {
+      std::lock_guard lk(radix_mu_);
+      if (!radix_root_ || radix_l1_count_ <= 0) break;
+      bool best_leaf = false;
+      auto pick_fn = [&](auto& self, RadixNode* n) -> void {
+        if (!n) return;
+        for (auto& [k, ch] : n->page_children) self(self, ch.get());
+        for (auto& [k, ch] : n->tail_children) self(self, ch.get());
+        if (!n->is_l1() || n->prefix_id == pinned_prefix_id_) return;
+        const bool is_leaf = n->page_children.empty() && n->tail_children.empty();
+        if (!best) {
+          best = n;
+          best_leaf = is_leaf;
+          return;
+        }
+        if (is_leaf != best_leaf) {
+          if (is_leaf) {
+            best = n;
+            best_leaf = true;
+          }
+          return;
+        }
+        if (n->shared != best->shared) {
+          if (!n->shared) best = n;
+          return;
+        }
+        if (n->last < best->last) best = n;
+      };
+      pick_fn(pick_fn, radix_root_.get());
+      if (!best) break;
+      size_t anc_depth = 0;
+      for (RadixNode* a = best->parent; a; a = a->parent) {
+        if (a->is_l1()) {
+          anc_depth = a->depth_tokens;
+          break;
+        }
+      }
+      const size_t delta_toks = best->depth_tokens > anc_depth ? (best->depth_tokens - anc_depth) : 1;
+      est = std::max(1, static_cast<int>((delta_toks + pt - 1) / pt));
+      pid = best->prefix_id;
+      depth_tokens = best->depth_tokens;
+    }
+
+    const int before_free = b_.kv_free_pages();
+    // HiCache: enforce cumulative L2 RAM cap BEFORE each individual demotion (never transiently spike over ram_cap).
+    bool demoted = false;
+    if (ram_cap > 0) {
+      const uint64_t kv_est = pages_for_len(depth_tokens) * pt * b_.info().kv_bytes_per_token;
+      const uint64_t cur_item_host = b_.prefix_host_bytes(pid);
+      const uint64_t est_demoted = std::max(b_.prefix_demoted_bytes(pid),
+                                            std::max(cur_item_host, b_.info().snapshot_bytes) + kv_est);
+      if (est_demoted <= ram_cap) {
+        const uint64_t added_host = est_demoted > cur_item_host ? (est_demoted - cur_item_host) : 0ULL;
+        if (b_.prefix_host_bytes() + added_host > ram_cap) {
+          // Make headroom by evicting oldest L2 entries BEFORE demoting this L1 leaf.
+          trim_radix_l2(added_host);
+        }
+        if (!backend_faulted_ && b_.prefix_host_bytes() + added_host <= ram_cap) {
+          try {
+            demoted = b_.demote_prefix_to_ram(pid);
+          } catch (const std::exception& ex) {
+            latch_if_device_fault(ex);
+            demoted = false;
+          }
+          if (demoted && !backend_faulted_ && b_.prefix_host_bytes(pid) > ram_cap) {
+            // Single checkpoint exceeded L2 RAM cap after demotion: drop immediately.
+            demoted = false;
+          }
+        }
+      }
+    }
+    if (backend_faulted_) break;
+
+    if (demoted) {
+      {
+        std::lock_guard lk(radix_mu_);
+        best->in_ram = true;
+        --radix_l1_count_;
+        ++radix_l2_count_;
+      }
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.radix_demotions++;
+      }
+      if (b_.prefix_host_bytes() > ram_cap) {
+        trim_radix_l2(0);
+      }
+    } else {
+      {
+        std::lock_guard lk(radix_mu_);
+        best->prefix_id = -1;
+        best->in_ram = false;
+        --radix_l1_count_;
+        if (best->disk_path.empty()) {
+          best->logits.clear();
+          best->shared = false;
+          prune_empty_radix_path(best);
+        } else {
+          ++radix_l3_count_;
+        }
       }
       try {
         b_.drop_prefix(pid);
@@ -1263,50 +1437,7 @@ void Scheduler::trim_radix_cache() {
     if (evict_radix_leaves(1, 1) <= 0 || backend_faulted_) break;
   }
   // Step 2: Trim L2 Host RAM nodes exceeding hicache_ram_bytes_ (or host RAM guard), retaining L3 disk entries if persisted.
-  uint64_t ram_cap = hicache_ram_bytes_;
-  if (check_host_ram && avail_b > 0 && byte_cap > 0) {
-    ram_cap = ram_cap > 0 ? std::min(ram_cap, byte_cap) : byte_cap;
-  }
-  const int max_l2_nodes = std::max(64, c_.max_radix_nodes * 4);
-  for (;;) {
-    if (backend_faulted_) return;
-    PrefixId drop_pid = -1;
-    {
-      std::lock_guard lk(radix_mu_);
-      if (!radix_root_ || radix_l2_count_ <= 0) break;
-      const bool over_ram = (ram_cap == 0) || (b_.prefix_host_bytes() > ram_cap);
-      const bool over_cnt = radix_l2_count_ > max_l2_nodes;
-      if (!over_ram && !over_cnt) break;
-      RadixNode* best = nullptr;
-      auto pick_l2 = [&](auto& self, RadixNode* n) -> void {
-        if (!n) return;
-        for (auto& [k, ch] : n->page_children) self(self, ch.get());
-        for (auto& [k, ch] : n->tail_children) self(self, ch.get());
-        if (!n->is_l2() || n->prefix_id == pinned_prefix_id_) return;
-        if (!best || (n->shared != best->shared ? !n->shared : n->last < best->last)) best = n;
-      };
-      pick_l2(pick_l2, radix_root_.get());
-      if (!best) break;
-      drop_pid = best->prefix_id;
-      best->prefix_id = -1;
-      best->in_ram = false;
-      --radix_l2_count_;
-      if (best->disk_path.empty()) {
-        best->logits.clear();
-        best->shared = false;
-        prune_empty_radix_path(best);
-      } else {
-        ++radix_l3_count_;
-      }
-    }
-    if (drop_pid >= 0) {
-      try {
-        b_.drop_prefix(drop_pid);
-      } catch (const std::exception& ex) {
-        latch_if_device_fault(ex);
-      }
-    }
-  }
+  trim_radix_l2();
   // Step 3: If host RAM guard is still exceeded with only L1 nodes left, evict L1 leaves directly.
   if (check_host_ram && avail_b > 0) {
     for (;;) {
@@ -1359,6 +1490,7 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
   auto consider = [&](RadixNode* n, size_t len) {
     if (!n || !n->has_entry() || n->prefill_path != path) return;
     if (static_cast<int>(len) < c_.min_reuse_tokens) return;
+    if (b_.info().exact_prompt_reuse_only && len != prompt.size()) return;
     if (len == prompt.size() && n->logits.empty()) return;
     if (len > best_len) {
       best = n;
@@ -1399,6 +1531,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
   {
     std::lock_guard lk(radix_mu_);
     if (!radix_on_ || !radix_root_ || slot < 0 || static_cast<int>(tokens.size()) < c_.min_reuse_tokens) return false;
+    if (b_.info().exact_prompt_reuse_only && logits.empty()) return false;
     const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
     RadixNode* cur = radix_root_.get();
     size_t off = 0;
@@ -1467,7 +1600,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     added_snapshot = true;
     // Write-through to L3 NVMe persistent disk cache when --prefix-cache-dir is configured.
     if (disk_cache_.enabled()) {
-      const uint64_t ch = b_.prefix_compat_hash();
+      const uint64_t ch = prefix_compat_hash();
       if (ch != 0) {
         std::vector<uint8_t> blob = b_.export_prefix_blob(pid);
         if (!blob.empty()) {
@@ -1546,6 +1679,7 @@ void Scheduler::lookup_reuse(Req& r) {
         if (e.vision_key != r.vision_key) continue;
       }
       if (static_cast<int>(e.tokens.size()) < c_.min_reuse_tokens || !is_prefix(e.tokens, p)) continue;
+      if (b_.info().exact_prompt_reuse_only && e.tokens.size() != p.size()) continue;
       // a parked slot or a snapshot without logits must leave at least one prompt token to prefill (the logits)
       if (e.tokens.size() == p.size() && e.logits.empty()) continue;
       if (b_idx == cache_.size() || e.tokens.size() > cache_[b_idx].tokens.size() ||
@@ -1562,7 +1696,8 @@ void Scheduler::lookup_reuse(Req& r) {
     if (radix_on_) {
       if (r.vision_key.empty()) {
         rnode = radix_match(p, r.prefill_path, &radix_len);
-      } else if (r.first_vision_pos >= static_cast<size_t>(c_.min_reuse_tokens)) {
+      } else if (!b_.info().exact_prompt_reuse_only &&
+                 r.first_vision_pos >= static_cast<size_t>(c_.min_reuse_tokens)) {
         const size_t lim = std::min(p.size(), r.first_vision_pos);
         std::vector<int32_t> text_pre(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(lim));
         rnode = radix_match(text_pre, r.prefill_path, &radix_len);
@@ -1593,12 +1728,21 @@ void Scheduler::lookup_reuse(Req& r) {
       }
       // If hit is L3 NVMe-only, load and import into L2 Host RAM outside radix_mu_.
       bool temp_l3_pid = false;
+      bool promoted_l3_to_l2 = false;
       if (hit_l3 && !disk_path.empty()) {
         std::vector<uint8_t> blob;
-        if (disk_cache_.load_blob(disk_path, b_.prefix_compat_hash(), disk_th, blob)) {
-          pid = b_.import_prefix_blob(blob.data(), blob.size());
+        if (disk_cache_.load_blob(disk_path, prefix_compat_hash(), disk_th, blob)) {
+          try {
+            pid = b_.import_prefix_blob(blob.data(), blob.size());
+          } catch (const std::exception& e) {
+            latch_if_device_fault(e);
+            pid = -1;
+          }
           if (pid >= 0) {
-            if (hicache_ram_bytes_ > 0) {
+            const uint64_t host_b = b_.prefix_host_bytes(pid);
+            const uint64_t cp_bytes = host_b > 0 ? host_b : static_cast<uint64_t>(blob.size());
+            const uint64_t l2_cap = effective_l2_ram_cap();
+            if (l2_cap > 0 && cp_bytes <= l2_cap) {
               std::lock_guard lk(radix_mu_);
               if (rnode->is_l3_only() && rnode->disk_path == disk_path) {
                 rnode->prefix_id = pid;
@@ -1606,6 +1750,7 @@ void Scheduler::lookup_reuse(Req& r) {
                 --radix_l3_count_;
                 ++radix_l2_count_;
                 pinned_prefix_id_ = pid;
+                promoted_l3_to_l2 = true;
               } else {
                 temp_l3_pid = true;
               }
@@ -1618,28 +1763,38 @@ void Scheduler::lookup_reuse(Req& r) {
       int s = -1;
       bool restored = false;
       if (pid >= 0) {
-        struct PinGuard {
-          std::recursive_mutex& mu;
-          PrefixId& pin;
-          ~PinGuard() {
-            std::lock_guard lk(mu);
-            pin = -1;
+        bool no_slot = false;
+        {
+          struct PinGuard {
+            std::recursive_mutex& mu;
+            PrefixId& pin;
+            ~PinGuard() {
+              std::lock_guard lk(mu);
+              pin = -1;
+            }
+          } pin_guard{radix_mu_, pinned_prefix_id_};
+          s = take_slot();
+          if (s < 0) {
+            if (temp_l3_pid && !backend_faulted_) {
+              try { b_.drop_prefix(pid); } catch (const std::exception& e) { latch_if_device_fault(e); }
+            }
+            no_slot = true;
+          } else {
+            try {
+              restored = b_.restore_prefix(pid, s);
+            } catch (const std::exception& e) {
+              latch_if_device_fault(e);
+              restored = false;
+            }
+            if (temp_l3_pid && !backend_faulted_) {
+              try { b_.drop_prefix(pid); } catch (const std::exception& e) { latch_if_device_fault(e); }
+            }
           }
-        } pin_guard{radix_mu_, pinned_prefix_id_};
-        s = take_slot();
-        if (s < 0) {
-          if (temp_l3_pid) b_.drop_prefix(pid);
-          return;  // no slot: stays queued
         }
-        try {
-          restored = b_.restore_prefix(pid, s);
-        } catch (const std::exception& e) {
-          latch_if_device_fault(e);
-          restored = false;
+        if (promoted_l3_to_l2 && !backend_faulted_) {
+          trim_radix_cache();
         }
-        if (temp_l3_pid && !backend_faulted_) {
-          try { b_.drop_prefix(pid); } catch (const std::exception& e) { latch_if_device_fault(e); }
-        }
+        if (no_slot) return;  // no slot: stays queued
       }
       if (!restored) {
         if (s >= 0 && !backend_faulted_) {
@@ -1753,9 +1908,9 @@ void Scheduler::lookup_reuse(Req& r) {
     for (const auto& e : cache_)
       if (e.prefill_path == r.prefill_path) check_lcp(e.tokens);
     for (const auto& q : queue_)
-      if (q.get() != &r) check_lcp(q->g.prompt);
+      if (q.get() != &r && q->g.reuse) check_lcp(q->g.prompt);
     for (const auto& a : active_)
-      if (a.get() != &r) check_lcp(a->g.prompt);
+      if (a.get() != &r && a->g.reuse) check_lcp(a->g.prompt);
     if (radix_on_ && best_lcp > 0) {
       const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
       const size_t page_lcp = (best_lcp / pt) * pt;
@@ -1764,7 +1919,7 @@ void Scheduler::lookup_reuse(Req& r) {
     if (best_lcp > 0) r.g.shared_prefix = static_cast<int>(best_lcp);
   }
   // the shared prefix is snapshotted on the way unless an entry already holds it
-  if (r.slot >= 0 && ((c_.max_snapshots > 0 && b_.info().snapshots) || radix_on_) &&
+  if (r.g.reuse && r.slot >= 0 && ((c_.max_snapshots > 0 && b_.info().snapshots) || radix_on_) &&
       r.g.shared_prefix >= c_.min_reuse_tokens && static_cast<size_t>(r.g.shared_prefix) > r.fed &&
       static_cast<size_t>(r.g.shared_prefix) < p.size()) {
     const std::vector<int32_t> pre(p.begin(), p.begin() + r.g.shared_prefix);
@@ -1786,6 +1941,7 @@ void Scheduler::admit() {
     queue_.clear();
     return;
   }
+  if (lora_pause_admit_.load(std::memory_order_acquire)) return;
   const auto now = Clock::now();
   // Queue cancellation & timeout guard (timeout adapted from BASALT src/server/service.py, MIT):
   // sweep cancelled or timed-out queued requests even while PP lanes or overlap remain busy.
@@ -1908,7 +2064,7 @@ void Scheduler::admit() {
     }
     if (r.g.draft_nodes < 0) {
       r.g.draft_nodes = c_.policy.max_nodes;
-      if (r.g.draft_nodes == 0 && !c_.reproducible) {
+      if (r.g.draft_nodes == 0 && !c_.draft_explicit && !c_.reproducible) {
         static const bool gj_on = [] {
           const char* s = std::getenv("VX_GRAMMAR_JUMP");
           return !s || !*s || std::atoi(s) != 0;
@@ -1942,9 +2098,16 @@ void Scheduler::admit() {
     r.u.queue_ms = ms_between(r.t_submit, r.t_admit);
     r.u.prompt = static_cast<int>(r.g.prompt.size());
     r.u.slot = r.slot;
+    if (r.g.sink) {
+      try {
+        r.g.sink->on_admit(r.u.prompt, r.u.reused);
+      } catch (...) {
+      }
+    }
     if (r.hist.empty()) r.hist.reserve(r.g.prompt.size() + 64);
     queued_count_.fetch_sub(1, std::memory_order_relaxed);
     r.state = Req::State::Prefill;
+    active_count_.fetch_add(1, std::memory_order_release);
     if (r.fed == r.g.prompt.size()) {  // a turn snapshot with its logits covers the whole prompt
       if (!r.cached_prompt_logits.empty()) {
         std::vector<float> lg = std::move(r.cached_prompt_logits);
@@ -1973,7 +2136,8 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
     std::vector<float> eff_logits = logits;
     const bool has_grammar = r.g.sampler.grammar != nullptr;
     const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits,
-                                                          r.g.has_tools, r.g.ko_en_penalty_override);
+                                                          r.g.has_tools, r.g.ko_en_penalty_override,
+                                                          r.g.ko_en_penalty_force);
     spec::SamplerConfig scfg = r.g.sampler;
     if (lg_force) scfg.strict_grammar_on_premasked = true;
     if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
@@ -2151,6 +2315,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
   const bool was_queued = (r.state == Req::State::Queued);
   r.state = Req::State::Done;
   if (was_queued) queued_count_.fetch_sub(1, std::memory_order_relaxed);
+  else active_count_.fetch_sub(1, std::memory_order_release);
   inflight_.fetch_sub(1, std::memory_order_relaxed);
   r.u.request_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
   r.u.total_ms = ms_between(r.t_submit, Clock::now());
@@ -2189,7 +2354,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
       latch_if_device_fault(e);
     }
   }
-  const bool park = !backend_faulted_ && !b_.has_inflight_overlap() &&
+  const bool park = !backend_faulted_ && !b_.has_inflight_overlap() && !b_.info().exact_prompt_reuse_only &&
                     (f == Finish::Stop || f == Finish::Length) && r.g.reuse && c_.park_slots > 0 &&
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
@@ -2243,9 +2408,16 @@ bool Scheduler::tick() {
   bool any_decoder = false;
   for (const auto& r : active_) any_decoder |= r->state == Req::State::Decode;
 
-  constexpr size_t kShortFirstMaxTokens = 64;
-  auto is_short_unfed = [](const Req& x) -> bool {
-    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
+  static const int env_short_pf_max = [] {
+    const char* e = std::getenv("VX_SHORT_PREFILL_MAX");
+    return (e && *e) ? std::max(16, std::atoi(e)) : -1;
+  }();
+  const size_t short_first_max_tokens =
+      (env_short_pf_max > 0) ? static_cast<size_t>(env_short_pf_max)
+                             : (b_.info().offloading ? size_t{64} : size_t{256});
+  const int max_short_pf_streak = b_.info().offloading ? 8 : std::clamp(c_.max_active, 8, 16);
+  auto is_short_unfed = [short_first_max_tokens](const Req& x) -> bool {
+    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= short_first_max_tokens;
   };
   auto pick_next_prefill = [&](bool allow_short_boost) -> Req* {
     Req* cand = nullptr;
@@ -2271,7 +2443,7 @@ bool Scheduler::tick() {
   // ---- prefill: one request per tick, the highest priority, short unfed prompts up to a bounded streak, then oldest
   tick_prefill_id_ = 0;
   bool prefill_kv_blocked = false;
-  Req* pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
+  Req* pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < max_short_pf_streak);
   if (pf && !b_.has_inflight_overlap()) {
     const uint64_t pf_id = pf->id;
     drain_lanes();  // prefill runs only with no lane in flight
@@ -2296,7 +2468,8 @@ bool Scheduler::tick() {
     Req& r = *pf;
     const size_t remaining = r.g.prompt.size() - r.fed;
     size_t chunk = remaining;
-    if (r.shared_needed && static_cast<size_t>(r.g.shared_prefix) > r.fed) chunk = std::min(chunk, static_cast<size_t>(r.g.shared_prefix) - r.fed);
+    if (r.g.reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
+        static_cast<size_t>(r.g.shared_prefix) > r.fed) chunk = std::min(chunk, static_cast<size_t>(r.g.shared_prefix) - r.fed);
     const size_t segment = chunk;
     const bool keep_vision_whole = !r.g.vision_spans.empty() && (r.fed + chunk > r.first_vision_pos);
     const int cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
@@ -2312,7 +2485,7 @@ bool Scheduler::tick() {
       const size_t short_route_cap = b_.info().measured_short_prefill_cap > 0
                                          ? static_cast<size_t>(b_.info().measured_short_prefill_cap)
                                          : 32;
-      if (any_decoder && c_.mix.mode != gpu::MixPolicy::Mode::Separate && remaining > kShortFirstMaxTokens) {
+      if (any_decoder && c_.mix.mode != gpu::MixPolicy::Mode::Separate && remaining > short_first_max_tokens) {
         const double cfg_F = std::max(c_.prefill_pass_fixed_ms, c_.cost.prefill_pass_fixed_ms);
         const double F = (remaining <= short_route_cap)
                              ? 0.0
@@ -2438,6 +2611,7 @@ bool Scheduler::tick() {
       items[0].has_grammar = (r.g.sampler.grammar != nullptr);
       items[0].has_tools = r.g.has_tools;
       items[0].ko_en_penalty_override = r.g.ko_en_penalty_override;
+      items[0].ko_en_penalty_force = r.g.ko_en_penalty_force;
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;
@@ -2454,7 +2628,8 @@ bool Scheduler::tick() {
         st_.prefill_tokens += chunk;
         st_.est_prefill_us_per_token = ewma(st_.est_prefill_us_per_token, us / static_cast<double>(chunk));
       }
-      if (r.shared_needed && r.fed == static_cast<size_t>(r.g.shared_prefix)) {
+      if (r.g.reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
+          r.fed == static_cast<size_t>(r.g.shared_prefix)) {
         r.shared_needed = false;
         const std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + r.g.shared_prefix);
         bool saved_rx = false;
@@ -2488,7 +2663,7 @@ bool Scheduler::tick() {
             return true;
           }
         }
-      } else if (!last && radix_on_ && r.g.reuse && r.vision_key.empty()) {
+      } else if (!last && radix_on_ && r.g.reuse && r.vision_key.empty() && !b_.info().exact_prompt_reuse_only) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
         if ((r.fed % pt) == 0 && static_cast<int>(r.fed) >= c_.min_reuse_tokens) {
           std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed));
@@ -2528,7 +2703,7 @@ bool Scheduler::tick() {
 
   // ---- decode: one window (every decoding request up to its rows, round-robin when full), or two async lanes
   bool pending_short_pf = false;
-  if (!prefill_kv_blocked && !c_.reproducible && !b_.has_inflight_overlap() && short_pf_streak_ < 8) {
+  if (!prefill_kv_blocked && !c_.reproducible && !b_.has_inflight_overlap() && short_pf_streak_ < max_short_pf_streak) {
     const Req* next_pf = pick_next_prefill(true);
     if (next_pf != nullptr && is_short_unfed(*next_pf)) {
       const int pf_need = b_.kv_total_pages() >= 0 ? b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1) : 0;
@@ -2538,7 +2713,7 @@ bool Scheduler::tick() {
   int n_dec = 0;
   for (const auto& r : active_) n_dec += r->state == Req::State::Decode;
   if (n_dec > 0 && !pending_short_pf) {
-    if (short_pf_streak_ >= 8) short_pf_streak_ = 0;
+    if (short_pf_streak_ >= max_short_pf_streak) short_pf_streak_ = 0;
     if (use_lanes(n_dec)) {
       for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
         finish_lane(l);
@@ -2583,20 +2758,27 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.st = &r.sst;
   it.seed = r.g.seed;
   it.policy = c_.policy;
+  it.policy.allow_cross_req_suffix = r.g.reuse;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
+    float base_r = r.g.sampler.relax_r;
     if (r.g.sampler.relax_domain && r.g.sampler.prose) {
       const spec::RelaxDomain dom = r.in_think
                                         ? spec::RelaxDomain::Reasoning
                                         : r.prose.domain(r.g.sampler.grammar != nullptr);
-      it.relax_r = spec::domain_relax_threshold(dom, r.g.sampler.relax_r, r.g.sampler.relax_r_prose);
+      base_r = spec::domain_relax_threshold(dom, r.g.sampler.relax_r, r.g.sampler.relax_r_prose);
     } else {
       const bool pr = r.g.sampler.prose && r.prose.prose();
-      it.relax_r = pr ? (r.g.sampler.relax_r_prose >= 0.f ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r)
-                      : r.g.sampler.relax_r;
+      base_r = pr ? (r.g.sampler.relax_r_prose >= 0.f ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r)
+                  : r.g.sampler.relax_r;
     }
-    it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
+    r.last_relax_base_r = base_r;
+    const bool adapt_ok = r.g.sampler.greedy() && !r.g.sampler.grammar && !c_.reproducible;
+    it.relax_r = (adapt_ok && base_r > 0.f) ? r.adaptive_relax.effective_relax_r(base_r) : base_r;
+  } else {
+    r.last_relax_base_r = 0.f;
   }
+  it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
   if (it.policy.depth_rule) {
     const auto& sc = r.g.sampler;
     const bool det_unshaped = sc.greedy() && !sc.grammar && sc.repeat_penalty == 1.f &&
@@ -2793,6 +2975,11 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     if (run.items[k].out.empty()) {
       finish(r, Finish::Error, "backend returned no token");
       continue;
+    }
+    if (r.g.sampler.relaxed() && r.g.sampler.greedy() && !r.g.sampler.grammar && !c_.reproducible &&
+        r.last_relax_base_r > 0.f && run.items[k].drafted > 0) {
+      const int win_accepted = std::max(0, static_cast<int>(run.items[k].out.size()) - 1);
+      r.adaptive_relax.observe(run.items[k].drafted, win_accepted, run.items[k].relaxed, run.items[k].relax_r);
     }
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);
@@ -3015,12 +3202,367 @@ bool Scheduler::all_sleeping() const {
   return true;
 }
 
-std::string Scheduler::lora_json() const { return b_.lora_json(); }
+std::vector<LoraAdapterState> Scheduler::lora_adapters_state() const {
+  std::lock_guard lk(stat_mu_);
+  return lora_adapters_;
+}
+
+std::string Scheduler::lora_json() const {
+  std::lock_guard lk(stat_mu_);
+  return lora_json_;
+}
+
+bool Scheduler::has_active_requests() const {
+  if (active_count_.load(std::memory_order_acquire) > 0) return true;
+  for (const auto& p : peer_replicas_) {
+    if (p->has_active_requests()) return true;
+  }
+  return false;
+}
+
+bool Scheduler::any_replica_faulted() const {
+  {
+    std::lock_guard lk(stat_mu_);
+    if (backend_faulted_) return true;
+  }
+  for (const auto& p : peer_replicas_) {
+    if (p->any_replica_faulted()) return true;
+  }
+  return false;
+}
+
+LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
+  {
+    std::lock_guard lk(stat_mu_);
+    if (backend_faulted_) return LoraScaleStatus::Faulted;
+  }
+  const bool has_active_pre = std::any_of(active_.begin(), active_.end(),
+                                          [](const auto& r) { return r && r->state != Req::State::Done; });
+  if (has_active_pre) return LoraScaleStatus::Busy;
+  drain_lanes();
+  std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+  if (!backend_faulted_ && b_.has_inflight_overlap()) {
+    try {
+      b_.abort_inflight_overlap();
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+    }
+  }
+  if (backend_faulted_) return LoraScaleStatus::Faulted;
+  if (!active_.empty()) return LoraScaleStatus::Busy;
+  if (req.op == LoraOp::QuiesceCheck) {
+    return LoraScaleStatus::Ok;
+  }
+  if (req.op == LoraOp::PublishState) {
+    try {
+      const std::string refreshed_json = b_.lora_json();
+      auto refreshed_ads = b_.lora_adapters_state();
+      std::lock_guard slk(stat_mu_);
+      lora_json_ = refreshed_json;
+      lora_adapters_ = std::move(refreshed_ads);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      return LoraScaleStatus::Faulted;
+    }
+    return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
+  }
+  // ApplyBatch: record original scales BEFORE each mutation attempt so even a post-mutation exception rolls back the failing item itself.
+  std::vector<LoraAdapterState> before_ads;
+  try {
+    before_ads = b_.lora_adapters_state();
+  } catch (const std::exception& e) {
+    latch_if_device_fault(e);
+    return LoraScaleStatus::Faulted;
+  }
+  const std::vector<LoraAdapterState> orig_ads = before_ads;
+  std::vector<std::pair<int, float>> attempted_prev;
+  attempted_prev.reserve(req.resolved_updates.size());
+  bool failed = false;
+  bool last_item_clean_false = false;
+  LoraScaleStatus fail_st = LoraScaleStatus::NotFound;
+  for (const auto& [idx, sc] : req.resolved_updates) {
+    if (idx < 0 || static_cast<size_t>(idx) >= before_ads.size()) {
+      failed = true;
+      fail_st = LoraScaleStatus::NotFound;
+      break;
+    }
+    const float prev_sc = before_ads[static_cast<size_t>(idx)].scale;
+    // Register rollback target BEFORE mutating so partial/post-mutation throws restore this item too.
+    attempted_prev.emplace_back(idx, prev_sc);
+    bool ok = false;
+    try {
+      ok = b_.set_lora_scale(std::to_string(idx), sc);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+      break;
+    } catch (...) {
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+      break;
+    }
+    if (!ok) {
+      failed = true;
+      last_item_clean_false = !backend_faulted_;
+      fail_st = backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::NotFound;
+      break;
+    }
+    before_ads[static_cast<size_t>(idx)].scale = sc;
+  }
+
+  std::string refreshed_json;
+  std::vector<LoraAdapterState> refreshed_ads;
+  if (!failed) {
+    try {
+      refreshed_json = b_.lora_json();
+      refreshed_ads = b_.lora_adapters_state();
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+    } catch (...) {
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+    }
+  }
+
+  if (failed) {
+    // Roll back ALL attempted entries in reverse order and verify restored state.
+    // If the failing last item returned false cleanly without throwing AND its backend state never mutated,
+    // skip the redundant write for that untouched item while still verifying every touched index against orig_ads.
+    bool rollback_verified = true;
+    size_t rb_count = attempted_prev.size();
+    if (last_item_clean_false && rb_count > 0) {
+      try {
+        const auto cur_ads = b_.lora_adapters_state();
+        const size_t ui = static_cast<size_t>(attempted_prev.back().first);
+        if (ui < cur_ads.size() && std::fabs(cur_ads[ui].scale - attempted_prev.back().second) <= 1e-6f) {
+          --rb_count;
+        }
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+        rollback_verified = false;
+      } catch (...) {
+        rollback_verified = false;
+      }
+    }
+    for (size_t k = rb_count; k-- > 0;) {
+      bool rb_ok = false;
+      try {
+        rb_ok = b_.set_lora_scale(std::to_string(attempted_prev[k].first), attempted_prev[k].second);
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+        rb_ok = false;
+      } catch (...) {
+        rb_ok = false;
+      }
+      if (!rb_ok) rollback_verified = false;
+    }
+    try {
+      const std::string rb_json = b_.lora_json();
+      auto rb_ads = b_.lora_adapters_state();
+      if (rollback_verified) {
+        for (const auto& [ridx, _] : attempted_prev) {
+          const size_t ui = static_cast<size_t>(ridx);
+          if (ui >= rb_ads.size() || ui >= orig_ads.size() ||
+              std::fabs(rb_ads[ui].scale - orig_ads[ui].scale) > 1e-6f) {
+            rollback_verified = false;
+            break;
+          }
+        }
+      }
+      if (rollback_verified && !req.defer_publish) {
+        std::lock_guard slk(stat_mu_);
+        lora_json_ = rb_json;
+        lora_adapters_ = std::move(rb_ads);
+      }
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      rollback_verified = false;
+    } catch (...) {
+      rollback_verified = false;
+    }
+    if (!rollback_verified) {
+      latch_fault("LoRA scale rollback failed or unverified on backend");
+      fail_st = LoraScaleStatus::Faulted;
+    }
+    return fail_st;
+  }
+
+  if (!req.defer_publish) {
+    std::lock_guard slk(stat_mu_);
+    lora_json_ = std::move(refreshed_json);
+    lora_adapters_ = std::move(refreshed_ads);
+  }
+  if (!req.resolved_updates.empty() && !backend_faulted_) {
+    // Invalidate all cached KV/GDN prefixes produced under previous LoRA scales and re-scan L3 for new hash.
+    while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+    if (!backend_faulted_) clear_radix_cache();
+    if (!backend_faulted_ && radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+  }
+  return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
+}
+
+LoraScaleStatus Scheduler::submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req) {
+  if (th_.joinable()) {
+    {
+      std::unique_lock lk(mu_);
+      if (stop_) return LoraScaleStatus::Faulted;
+      lora_reqs_.push_back(req);
+      cv_.notify_one();
+      lora_cv_.wait(lk, [&] { return req->done || stop_; });
+      if (!req->done) return LoraScaleStatus::Faulted;
+    }
+    return req->status;
+  }
+  return execute_lora_op_on_thread(*req);
+}
+
+LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
+                                                 std::string* bad_key_out) {
+  std::lock_guard batch_lk(lora_batch_mu_);
+  std::vector<Scheduler*> all_reps;
+  all_reps.reserve(1 + peer_replicas_.size());
+  all_reps.push_back(this);
+  for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+
+  // Phase 0: Pause admission across all replicas so new requests cannot race with LoRA updates or rollback.
+  struct AdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
+      for (Scheduler* s : reps) {
+        std::lock_guard lk(s->mu_);
+        s->lora_pause_admit_.store(true, std::memory_order_release);
+      }
+    }
+    ~AdmitPauseGuard() {
+      for (Scheduler* s : reps) {
+        {
+          std::lock_guard lk(s->mu_);
+          s->lora_pause_admit_.store(false, std::memory_order_release);
+        }
+        s->cv_.notify_all();
+      }
+    }
+  } pause_guard(all_reps);
+
+  // Phase 1: Barrier-quiesce every replica and reject immediately with 0 mutations if any replica is faulted or busy.
+  for (Scheduler* s : all_reps) {
+    auto qreq = std::make_shared<LoraScaleReq>();
+    qreq->op = LoraOp::QuiesceCheck;
+    const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
+    if (qst != LoraScaleStatus::Ok) return qst;
+  }
+
+  // Phase 2: Validate EVERY requested adapter identifier & scale against typed adapter state across all replicas.
+  std::vector<std::vector<LoraAdapterState>> ads_all;
+  ads_all.reserve(all_reps.size());
+  for (Scheduler* s : all_reps) ads_all.push_back(s->lora_adapters_state());
+  const auto& ads0 = ads_all[0];
+
+  auto resolve_key = [&](const std::string& key) -> int {
+    if (ads0.empty()) return -1;
+    char* end = nullptr;
+    const long idx = std::strtol(key.c_str(), &end, 10);
+    if (end && end != key.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < ads0.size()) {
+      return static_cast<int>(idx);
+    }
+    for (size_t i = 0; i < ads0.size(); ++i) {
+      if (ads0[i].name == key || (!ads0[i].path.empty() && ads0[i].path == key)) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  };
+
+  std::vector<std::pair<int, float>> resolved;
+  resolved.reserve(updates.size());
+  for (const auto& [key, sc] : updates) {
+    if (!std::isfinite(sc)) {
+      if (bad_key_out) *bad_key_out = key;
+      return LoraScaleStatus::NotFound;
+    }
+    const int idx = resolve_key(key);
+    bool valid_all = (idx >= 0);
+    if (valid_all) {
+      for (size_t r = 1; r < ads_all.size(); ++r) {
+        if (static_cast<size_t>(idx) >= ads_all[r].size() || ads_all[r][static_cast<size_t>(idx)].name != ads0[static_cast<size_t>(idx)].name) {
+          valid_all = false;
+          break;
+        }
+      }
+    }
+    if (!valid_all) {
+      if (bad_key_out) *bad_key_out = key;
+      return LoraScaleStatus::NotFound;
+    }
+    resolved.emplace_back(idx, sc);
+  }
+  if (resolved.empty()) return LoraScaleStatus::Ok;
+
+  // Snapshot original typed scales for every touched adapter index on every replica.
+  std::vector<std::vector<std::pair<int, float>>> prev_all(all_reps.size());
+  for (size_t r = 0; r < all_reps.size(); ++r) {
+    std::vector<uint8_t> seen(ads_all[r].size(), 0);
+    for (const auto& [idx, sc] : resolved) {
+      (void)sc;
+      const size_t ui = static_cast<size_t>(idx);
+      if (!seen[ui]) {
+        seen[ui] = 1;
+        prev_all[r].emplace_back(idx, ads_all[r][ui].scale);
+      }
+    }
+  }
+
+  // Phase 3: Apply atomically across all replicas while admission remains paused; defer primary public state
+  // visibility until every replica commits, and verify full rollback on any failure.
+  const bool multi_rep = all_reps.size() > 1;
+  auto rollback_replicas = [&](size_t count) -> bool {
+    bool all_ok = true;
+    for (size_t j = 0; j < count; ++j) {
+      auto rreq = std::make_shared<LoraScaleReq>();
+      rreq->op = LoraOp::ApplyBatch;
+      rreq->resolved_updates = prev_all[j];
+      rreq->defer_publish = (multi_rep && j == 0);
+      const LoraScaleStatus rst = all_reps[j]->submit_lora_op_local(rreq);
+      if (rst != LoraScaleStatus::Ok) {
+        all_reps[j]->latch_fault("LoRA scale rollback failed across replicas");
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  };
+  for (size_t i = 0; i < all_reps.size(); ++i) {
+    auto areq = std::make_shared<LoraScaleReq>();
+    areq->op = LoraOp::ApplyBatch;
+    areq->resolved_updates = resolved;
+    areq->defer_publish = (multi_rep && i == 0);
+    const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(areq);
+    if (st != LoraScaleStatus::Ok) {
+      const bool rb_ok = rollback_replicas(i);
+      return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
+    }
+  }
+  if (multi_rep) {
+    auto preq = std::make_shared<LoraScaleReq>();
+    preq->op = LoraOp::PublishState;
+    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
+    if (pst != LoraScaleStatus::Ok) {
+      (void)rollback_replicas(all_reps.size());
+      return LoraScaleStatus::Faulted;
+    }
+  }
+  return LoraScaleStatus::Ok;
+}
+
+LoraScaleStatus Scheduler::set_lora_scale_status(const std::string& name_or_idx, float scale) {
+  return set_lora_scales_batch({{name_or_idx, scale}});
+}
 
 bool Scheduler::set_lora_scale(const std::string& name_or_idx, float scale) {
-  bool ok = b_.set_lora_scale(name_or_idx, scale);
-  for (auto& p : peer_replicas_) ok = p->set_lora_scale(name_or_idx, scale) || ok;
-  return ok;
+  return set_lora_scale_status(name_or_idx, scale) == LoraScaleStatus::Ok;
 }
 
 // Async-lane decision per N bucket: one window for stagger_probe_windows windows, then two lanes for as many per lane; the

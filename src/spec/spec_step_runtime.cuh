@@ -80,7 +80,10 @@
     const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
-    E->graph_key_offset = vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0;
+    const bool has_head_here = E && (E->last_stage || (E->tp_dense_active && E->le == E->n_model_layers));
+    const bool need_lg = has_head_here && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
+    E->graph_key_offset = (vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0) +
+                          (need_lg ? kLangGuardKey : 0);
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
         : (!late_ple
@@ -147,6 +150,21 @@
       }
       ~Alias() { p.d_hdr = hdr; p.d_rows = rows; p.hyper = hyper; }
     } alias(*this);
+    struct AttachedCapGuard {
+      bool& cs;
+      bool& cl;
+      bool& lg;
+      bool old_cs, old_cl, old_lg;
+      bool active;
+      ~AttachedCapGuard() {
+        if (active) { cs = old_cs; cl = old_cl; lg = old_lg; }
+      }
+    } acg{cap_short, cap_long, cap_lang_guard, cap_short, cap_long, cap_lang_guard, E && E->cap_lang_guard_pass};
+    if (acg.active) {
+      cap_short = (E->cap_variant_offset == kShortKey);
+      cap_long = (E->cap_variant_offset == kLongKey);
+      cap_lang_guard = true;
+    }
     const int R = c.R;
     if (vx_s7_opt_on()) cap_bucket = R;
     step_timed = c.timed;
@@ -232,10 +250,11 @@
     if (!attached_window_live || !attached_window_done || paths.size() != attached_tree.requests.size())
       fail("spec: commit must follow a completed Tree window exactly once");
     int offset = 0;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < paths.size(); ++i) {
       const auto& p = paths[i]; const auto& tr = attached_tree.requests[i];
       if (p.base_req != tr.base_req || p.rows.size() < static_cast<size_t>(tr.certain) ||
-          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= D.vocab)
+          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= eff_v)
         fail("spec: invalid accepted path");
       const auto& base = E->reqs.at(static_cast<size_t>(p.base_req));
       if (base.pos + p.rows.size() > static_cast<size_t>(E->cfg.max_context)) fail("spec: accepted path exceeds context");
@@ -526,7 +545,8 @@
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
                                 std::vector<std::vector<float>>* all, bool allow_d2_taps = true,
-                                const std::vector<vision::VisionSpan>& vision_spans = {}) {
+                                const std::vector<vision::VisionSpan>& vision_spans = {},
+                                size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
@@ -538,7 +558,8 @@
     if (pp) VX_CK(cudaSetDevice(prepared_device));
     if (!pp && (!E->first_stage || !E->last_stage)) fail("spec: S4 prefill requires a whole target engine");
     if (tokens.size() > static_cast<size_t>(E->cfg.max_context - q.pos)) fail_request(req, "spec: prefill exceeds context");
-    for (int32_t t : tokens) if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token outside vocabulary");
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
+    for (int32_t t : tokens) if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside vocabulary ({})", t, eff_v);
     if (q.base_req < 0 || q.base_req >= static_cast<int>(E->reqs.size()) || !E->reqs[q.base_req].used)
       fail("spec: prefill base request is closed");
     if (mtp && q.n_mtp + static_cast<int>(q.pend.size()) != q.pos) fail("spec: MTP prefix does not cover target context");
@@ -576,6 +597,8 @@
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
     input.req = base_req; input.tokens = tokens; input.vision_spans = vision_spans; input.all_logits = all != nullptr;
+    input.total_prompt_tokens = static_cast<int>(total_prompt_tokens);
+    input.prompt_token_offset = static_cast<int>(prompt_token_offset);
     size_t consumed = 0;
     uint64_t owner = 0, run = 0, buffer = 0;
     bool s4_drained = true;
@@ -735,6 +758,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans, r.all_logits = (all != nullptr);
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
           r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
           r.hch.d2_tap_layers = input.hch.d2_tap_layers;
@@ -767,6 +792,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
           r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
@@ -807,6 +834,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           lead[k].push_back(std::move(r));
           per.push_back(&lead[k]);
         }
@@ -977,7 +1006,8 @@
 
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, std::vector<std::vector<float>>* all = nullptr,
                              PrefillRoute route = PrefillRoute::Existing,
-                             const std::vector<vision::VisionSpan>& vision_spans = {}) {
+                             const std::vector<vision::VisionSpan>& vision_spans = {},
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     struct PrefillStageGuard {
       Impl& self;
       explicit PrefillStageGuard(Impl& s) : self(s) { self.dflash2_in_prefill = true; set(true); }
@@ -1005,7 +1035,7 @@
     if (!vision_spans.empty()) {
       if (!s4_available || !E->cfg.prefill_allowed)
         fail_resource(req, "spec: multimodal vision prefill requires S4 prefill to be enabled");
-      return prefill_hch(req, tokens, all, d2_s4_ok, vision_spans);
+      return prefill_hch(req, tokens, all, d2_s4_ok, vision_spans, total_prompt_tokens, prompt_token_offset);
     }
     switch (route) {
       case PrefillRoute::Existing:
@@ -1015,7 +1045,7 @@
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                       static_cast<int>(tokens.size()) <= tp_short_max;
-            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all);
+            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
             break;
           }
           const bool s3_short_ok = s3 && (pf_short_keep_ws_on() ? (!s3->all_vram_static() || s3->ws_lend_enabled() || rq(req).pos > 0)
@@ -1041,21 +1071,22 @@
           const bool use_short_chain = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                        (s3_short_ok || pp_short_ok) &&
                                        static_cast<int>(tokens.size()) <= short_limit;
-          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all);
+          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
         }
         break;
       case PrefillRoute::CertainChain: break;
       case PrefillRoute::S4:
         if (!s4_available || !E->cfg.prefill_allowed) fail_resource(req, "spec: explicit S4 prefill route is unavailable");
-        return prefill_hch(req, tokens, all, d2_s4_ok);
+        return prefill_hch(req, tokens, all, d2_s4_ok, {}, total_prompt_tokens, prompt_token_offset);
       default: fail_request(req, "spec: invalid prefill route");
     }
     SReq& q = rq(req);
     // Check that the whole feed fits the context and the vocabulary (no chunk commits before a later one is refused)
     if (q.pos + tokens.size() > static_cast<size_t>(E->cfg.max_context))
       fail_request(req, "spec: prefill of {} tokens at {} passes the context ({})", tokens.size(), q.pos, E->cfg.max_context);
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (int32_t t : tokens)
-      if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, D.vocab);
+      if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, eff_v);
     if (!tokens.empty()) {
       if (token_recycle_active()) token_recycle_.ingest_prompt(tokens.data(), tokens.size());
       if (pipeline && pw_overlap()) pw_require_idle();
@@ -1505,11 +1536,13 @@
     const size_t N = rs.size();
     if (roots.size() != N || pols.size() != N || cfgs.size() != N || sts.size() != N || decs.size() != N)
       fail("spec: draft() input vector size mismatch (reqs={})", N);
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < N; ++i) {
-      if (roots[i] < 0 || roots[i] >= D.vocab)
-        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], D.vocab);
+      if (roots[i] < 0 || roots[i] >= eff_v)
+        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], eff_v);
       for (size_t j = i + 1; j < N; ++j)
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
+      rq(rs[i]).allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
     }
     std::vector<DraftTree> out(N);
     if (standalone_dflash2_active() && N >= 1) {
@@ -1571,47 +1604,21 @@
         if (pre_sfx_mode > 0 && N == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
           const size_t i0 = dmap[0];
           auto& sq0 = rq(rs[i0]);
+          sq0.allow_cross_req_suffix = pols[i0].allow_cross_req_suffix;
           const int cap_max = std::max(dreqs[0].max_draft, dreqs[0].burst_max_draft);
           if (cap_max >= 4) {
-            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist);
+            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist, sq0.allow_cross_req_suffix);
             const bool is_greedy = (cfgs[i0] == nullptr || cfgs[i0]->greedy());
             const int min_m = is_greedy ? 5 : 6;
             const int32_t root_tok = roots[i0];
-            const bool allow_cross = (pre_sfx_mode >= 2) && env_suffix_cross_req();
+            const bool allow_cross = (pre_sfx_mode >= 2) && sq0.allow_cross_req_suffix && env_suffix_cross_req();
             const SuffixMatch sm = shared_suffix_pool_.query(
                 rs[i0], sq0.generation, sq0.hist, &root_tok, 1,
-                cap_max, D.vocab, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true);
+                cap_max, eff_v, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq0.allow_cross_req_suffix);
             if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
-              DraftTree t;
-              t.root_pos = sq0.pos;
-              DraftNode root;
-              root.token = root_tok;
-              root.parent = -1;
-              root.depth = 0;
-              root.id = 0;
-              root.path_q = 1.0;
-              root.kind = ProposalMode::Deterministic;
-              root.expanded = true;
-              t.nodes.push_back(std::move(root));
-              double pq = 1.0;
-              for (int c = 0; c < sm.len; ++c) {
-                const int32_t parent_idx = c;
-                const int32_t node_idx = c + 1;
-                pq *= 0.96;
-                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
-                DraftNode nd;
-                nd.token = sm.toks[static_cast<size_t>(c)];
-                nd.parent = parent_idx;
-                nd.depth = c + 1;
-                nd.id = node_idx;
-                nd.path_q = pq;
-                nd.kind = ProposalMode::Deterministic;
-                nd.expanded = false;
-                t.nodes.push_back(std::move(nd));
-              }
-              out[i0] = std::move(t);
+              out[i0] = build_suffix_draft_tree(root_tok, sq0.pos, sm, 0.96);
+              if (ple_ahead_on()) ple_ahead_nodes(sq0, out[i0], 0);
               bypassed_by_suffix = true;
             }
           }
@@ -1640,13 +1647,13 @@
               std::vector<int32_t> chain = btoks[k];
               std::vector<float> qvals = bq[k];
               if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
+                static const std::vector<int32_t> kEmptyTopi;
                 static const bool gram_jump_on = [] {
                   const char* s = std::getenv("VX_GRAMMAR_JUMP");
                   return !s || !*s || std::atoi(s) != 0;
                 }();
                 const Grammar& gram = *cfgs[i]->grammar;
-                uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
-                const auto& topi = (k < btopi.size()) ? btopi[k] : std::vector<int32_t>{};
+                const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
                 const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
                 const int d2_pos = static_cast<int>(std::min<size_t>(
                     static_cast<size_t>(cap_max),
@@ -1656,66 +1663,69 @@
                 std::vector<float> gq;
                 gchain.reserve(static_cast<size_t>(m_pos));
                 gq.reserve(static_cast<size_t>(m_pos));
-                double running_pq = 1.0;
-                for (int c = 0; c < m_pos; ) {
-                  if (c >= 7 && running_pq < 0.01) break;
-                  int32_t pick = -1;
-                  float pick_q = 0.99f;
-                  if (c < static_cast<int>(chain.size())) {
-                    const int32_t cand = chain[static_cast<size_t>(c)];
-                    if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
-                      pick = cand;
-                      pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
-                                   ? qvals[static_cast<size_t>(c)]
-                                   : 0.99f;
-                    }
-                  }
-                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
-                    const size_t base = static_cast<size_t>(c) * 16;
-                    for (size_t j = 0; j < 16; ++j) {
-                      const int32_t cand = topi[base + j];
-                      if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
+                with_req_slot(rs[i], [&] {
+                  uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+                  double running_pq = 1.0;
+                  for (int c = 0; c < m_pos; ) {
+                    if (c >= 7 && running_pq < 0.01) break;
+                    int32_t pick = -1;
+                    float pick_q = 0.99f;
+                    if (c < static_cast<int>(chain.size())) {
+                      const int32_t cand = chain[static_cast<size_t>(c)];
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
                         pick = cand;
-                        pick_q = 0.75f;
-                        break;
+                        pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
+                                     ? qvals[static_cast<size_t>(c)]
+                                     : 0.99f;
                       }
                     }
-                  }
-                  if (pick >= 0) {
-                    gchain.push_back(pick);
-                    gq.push_back(pick_q);
-                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                    ++c;
-                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
-                    gs = gram.advance(gs, pick);
-                    continue;
-                  }
-                  if (gram_jump_on) {
-                    // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
-                    const auto jf = gram.forced_tokens(gs, m_pos - c);
-                    if (jf.empty()) break;
-                    bool hit_eos = false;
-                    for (int32_t ft : jf) {
-                      if (ft < 0 || ft >= D.vocab) { hit_eos = true; break; }
-                      gchain.push_back(ft);
-                      gq.push_back(0.995f);
-                      running_pq *= 0.995;
-                      ++c;
-                      if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
-                      gs = gram.advance(gs, ft);
+                    if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
+                      const size_t base = static_cast<size_t>(c) * 16;
+                      for (size_t j = 0; j < 16; ++j) {
+                        const int32_t cand = topi[base + j];
+                        if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                          pick = cand;
+                          pick_q = 0.75f;
+                          break;
+                        }
+                      }
                     }
-                    if (hit_eos) break;
-                    continue;
+                    if (pick >= 0) {
+                      gchain.push_back(pick);
+                      gq.push_back(pick_q);
+                      running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                      ++c;
+                      if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                      gs = gram.advance(gs, pick);
+                      continue;
+                    }
+                    if (gram_jump_on) {
+                      // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
+                      const auto jf = gram.forced_tokens(gs, m_pos - c);
+                      if (jf.empty()) break;
+                      bool hit_eos = false;
+                      for (int32_t ft : jf) {
+                        if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
+                        gchain.push_back(ft);
+                        gq.push_back(0.995f);
+                        running_pq *= 0.995;
+                        ++c;
+                        if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
+                        gs = gram.advance(gs, ft);
+                      }
+                      if (hit_eos) break;
+                      continue;
+                    }
+                    const int32_t single = gram.unique_allowed_token(gs);
+                    if (single < 0 || single >= eff_v) break;
+                    gchain.push_back(single);
+                    gq.push_back(0.99f);
+                    running_pq *= 0.99;
+                    ++c;
+                    if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, single);
                   }
-                  const int32_t single = gram.unique_allowed_token(gs);
-                  if (single < 0 || single >= D.vocab) break;
-                  gchain.push_back(single);
-                  gq.push_back(0.99f);
-                  running_pq *= 0.99;
-                  ++c;
-                  if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
-                  gs = gram.advance(gs, single);
-                }
+                });
                 if (N == 1 && !gchain.empty()) {
                   const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
                   if (g_keep < static_cast<int>(gchain.size())) {
@@ -1727,7 +1737,8 @@
                 qvals = std::move(gq);
               } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
                 // v0.5.0 M1: O(1) 256K SharedSuffixPool extension (covers 64K prompts + cross-request pool, T>=0 lossless).
-                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+                sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
                 const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
                 const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
                 if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
@@ -1738,9 +1749,11 @@
                   const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
                   const int min_m = is_greedy ? 4 : 5;
                   const int rem = cap_max - static_cast<int>(chain.size());
+                  const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
                   const SuffixMatch sm = shared_suffix_pool_.query(
                       rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
-                      rem, D.vocab, dreqs[k].eos_token, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                      rem, eff_v, dreqs[k].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                      /*my_shareable=*/sq.allow_cross_req_suffix);
                   for (int j = 0; j < sm.len; ++j) {
                     chain.push_back(sm.toks[static_cast<size_t>(j)]);
                     qvals.push_back(0.90f);
@@ -1784,7 +1797,7 @@
                 for (const auto& br : d2_branches) {
                   if (static_cast<int>(t.nodes.size()) >= max_win_total) break;
                   if (br.chain_ext_idx < 0 || static_cast<size_t>(br.chain_ext_idx) >= chain_len) continue;
-                  if (br.token < 0 || br.token >= D.vocab) continue;
+                  if (br.token < 0 || br.token >= eff_v) continue;
                   const int32_t par_idx = br.chain_ext_idx;  // 0 = root (alt to T1), 1 = T1 (alt to T2), ...
                   bool dup = false;
                   for (int32_t c : t.nodes[static_cast<size_t>(par_idx)].children) {
@@ -1847,46 +1860,51 @@
           const int max_jf = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
           if (max_jf > 0) {
             const Grammar& gram = *cfgs[i]->grammar;
-            const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
-            const auto jf = gram.forced_tokens(gs, max_jf);
-            double pq = 1.0;
-            for (size_t c = 0; c < jf.size(); ++c) {
-              const int32_t ft = jf[c];
-              if (ft < 0 || ft >= D.vocab) break;
-              const int32_t parent_idx = static_cast<int32_t>(c);
-              const int32_t node_idx = static_cast<int32_t>(c + 1);
-              pq *= 0.995;
-              out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-              out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-              out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
-              DraftNode nd;
-              nd.token = ft;
-              nd.parent = parent_idx;
-              nd.depth = node_idx;
-              nd.id = node_idx;
-              nd.path_q = pq;
-              nd.kind = ProposalMode::Deterministic;
-              out[i].nodes.push_back(std::move(nd));
-              out[i].inclusion.push_back(node_idx);
-              if (E && E->eos >= 0 && ft == E->eos) break;
-            }
+            with_req_slot(rs[i], [&] {
+              const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+              const auto jf = gram.forced_tokens(gs, max_jf);
+              double pq = 1.0;
+              for (size_t c = 0; c < jf.size(); ++c) {
+                const int32_t ft = jf[c];
+                if (ft < 0 || ft >= eff_v) break;
+                const int32_t parent_idx = static_cast<int32_t>(c);
+                const int32_t node_idx = static_cast<int32_t>(c + 1);
+                pq *= 0.995;
+                out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = ft;
+                nd.parent = parent_idx;
+                nd.depth = node_idx;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                out[i].nodes.push_back(std::move(nd));
+                out[i].inclusion.push_back(node_idx);
+                if (E && E->eos >= 0 && ft == E->eos) break;
+              }
+            });
           }
         } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
           // v0.5.0 M1: Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
-          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+          sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
           const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
           const int max_sfx = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
           if (max_sfx > 0) {
             const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
             const int min_m = is_greedy ? 3 : 4;
             const int32_t rt = roots[i];
+            const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
             const SuffixMatch sm = shared_suffix_pool_.query(
-                rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, D.vocab,
-                E ? E->eos : -1, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, eff_v,
+                E ? E->eos : -1, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq.allow_cross_req_suffix);
             double pq = 1.0;
             for (int c = 0; c < sm.len; ++c) {
               const int32_t st = sm.toks[static_cast<size_t>(c)];
-              if (st < 0 || st >= D.vocab) break;
+              if (st < 0 || st >= eff_v) break;
               const int32_t parent_idx = static_cast<int32_t>(c);
               const int32_t node_idx = static_cast<int32_t>(c + 1);
               pq *= 0.90;
@@ -2579,7 +2597,6 @@
                 return !s || !*s || std::atoi(s) != 0;
               }();
               const Grammar& gram = *cfgs[0]->grammar;
-              uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
               const int cap_ext = std::max(0, cap_dmtp - 1);
               const int d2_pos = static_cast<int>(std::min<size_t>(
                   static_cast<size_t>(cap_ext),
@@ -2589,65 +2606,68 @@
               std::vector<float> gq;
               gchain.reserve(static_cast<size_t>(m_pos));
               gq.reserve(static_cast<size_t>(m_pos));
-              double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
-              for (int c = 0; c < m_pos; ) {
-                if (c >= 6 && running_pq < 0.01) break;
-                int32_t pick = -1;
-                float pick_q = 0.99f;
-                if (c < static_cast<int>(ext_toks.size())) {
-                  const int32_t cand = ext_toks[static_cast<size_t>(c)];
-                  if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
-                    pick = cand;
-                    pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
-                                 ? ext_q[static_cast<size_t>(c)]
-                                 : 0.99f;
-                  }
-                }
-                if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= dmtp_topi.size()) {
-                  const size_t base = static_cast<size_t>(c) * 16;
-                  for (size_t j = 0; j < 16; ++j) {
-                    const int32_t cand = dmtp_topi[base + j];
-                    if (cand >= 0 && cand < D.vocab && gram.is_allowed(gs, cand)) {
+              with_req_slot(rs[0], [&] {
+                uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
+                double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
+                for (int c = 0; c < m_pos; ) {
+                  if (c >= 6 && running_pq < 0.01) break;
+                  int32_t pick = -1;
+                  float pick_q = 0.99f;
+                  if (c < static_cast<int>(ext_toks.size())) {
+                    const int32_t cand = ext_toks[static_cast<size_t>(c)];
+                    if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
                       pick = cand;
-                      pick_q = 0.75f;
-                      break;
+                      pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
+                                   ? ext_q[static_cast<size_t>(c)]
+                                   : 0.99f;
                     }
                   }
-                }
-                if (pick >= 0) {
-                  gchain.push_back(pick);
-                  gq.push_back(pick_q);
-                  running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                  ++c;
-                  if (eos_tok >= 0 && pick == eos_tok) break;
-                  gs = gram.advance(gs, pick);
-                  continue;
-                }
-                if (gram_jump_on) {
-                  const auto jf = gram.forced_tokens(gs, m_pos - c);
-                  if (jf.empty()) break;
-                  bool hit_eos = false;
-                  for (int32_t ft : jf) {
-                    if (ft < 0 || ft >= D.vocab) { hit_eos = true; break; }
-                    gchain.push_back(ft);
-                    gq.push_back(0.995f);
-                    running_pq *= 0.995;
-                    ++c;
-                    if (eos_tok >= 0 && ft == eos_tok) { hit_eos = true; break; }
-                    gs = gram.advance(gs, ft);
+                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= dmtp_topi.size()) {
+                    const size_t base = static_cast<size_t>(c) * 16;
+                    for (size_t j = 0; j < 16; ++j) {
+                      const int32_t cand = dmtp_topi[base + j];
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                        pick = cand;
+                        pick_q = 0.75f;
+                        break;
+                      }
+                    }
                   }
-                  if (hit_eos) break;
-                  continue;
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                    ++c;
+                    if (eos_tok >= 0 && pick == eos_tok) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
+                  }
+                  if (gram_jump_on) {
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (eos_tok >= 0 && ft == eos_tok) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
+                  }
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= eff_v) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (eos_tok >= 0 && single == eos_tok) break;
+                  gs = gram.advance(gs, single);
                 }
-                const int32_t single = gram.unique_allowed_token(gs);
-                if (single < 0 || single >= D.vocab) break;
-                gchain.push_back(single);
-                gq.push_back(0.99f);
-                running_pq *= 0.99;
-                ++c;
-                if (eos_tok >= 0 && single == eos_tok) break;
-                gs = gram.advance(gs, single);
-              }
+              });
               if (!gchain.empty()) {
                 const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, true, t1_p, m_pos);
                 if (g_keep < static_cast<int>(gchain.size())) {
@@ -5805,6 +5825,42 @@ bool SpecEngine::has_drafter() const {
   impl_->require_open();
   return impl_->mtp || has_dflash2();
 }
+bool SpecEngine::has_native_mtp() const { impl_->require_open(); return impl_->mtp; }
+int SpecEngine::mtp_shard_count() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  if (!pipeline_ || !I.m_tp_active) return 1;
+  int n = 0;
+  for (auto* stage : I.controller_stages)
+    if (stage && stage->mtp && stage->m_tp_active) ++n;
+  return std::max(1, n);
+}
+int SpecEngine::mtp_shard_kv_heads() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return (I.m_tp_active ? I.D : I.D_full).kv_heads;
+}
+bool SpecEngine::mtp_has_k_qjl() const {
+  if (!impl_) return false;
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return false;
+  if (I.mp.k_qjl != nullptr) return true;
+  if (pipeline_) {
+    for (const Impl* stg : I.controller_stages) {
+      if (stg && stg->mp.k_qjl != nullptr) return true;
+    }
+  }
+  return false;
+}
+int SpecEngine::mtp_committed_tokens(int req) const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return I.reqs.at(static_cast<size_t>(req)).n_mtp;
+}
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;
   std::string s = pipeline_ ? pipeline_->load_report() : I.eng->load_report();
@@ -5859,7 +5915,10 @@ void SpecEngine::set_slot_lang_guard_code(int req, int32_t code) {
   } dev_restore{orig_dev};
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (Impl* stg : stgs) {
-    if (stg) stg->set_slot_lang_guard_code_local(req, code);
+    if (stg) {
+      stg->set_slot_lang_guard_code_local(req, code);
+      if (stg->E && stg->E->has_lang_guard_dev()) stg->E->set_slot_lang_guard_code(req, code);
+    }
   }
   if (I.dflash2_sess) dflash2::set_slot_lang_guard_code(I.dflash2_sess, req, code);
   if (I.side_pool) I.side_pool->set_slot_lang_guard_code(req, code);
@@ -5885,7 +5944,9 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
   if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
       impl_->reqs[static_cast<size_t>(req)].used) {
     const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
-    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist);
+    if (rq_c.allow_cross_req_suffix) {
+      impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist, /*shareable=*/true);
+    }
   }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req
@@ -5999,11 +6060,12 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
 std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
-                                       const std::vector<vision::VisionSpan>& vision_spans) {
+                                       const std::vector<vision::VisionSpan>& vision_spans,
+                                       size_t total_prompt_tokens, size_t prompt_token_offset) {
   impl_->require_open();
   impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
-  return impl_->prefill(req, tokens, nullptr, route, vision_spans);
+  return impl_->prefill(req, tokens, nullptr, route, vision_spans, total_prompt_tokens, prompt_token_offset);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
   impl_->sync_inflight_tp_commit();
@@ -6075,8 +6137,24 @@ std::vector<uint8_t> SpecEngine::dump_mtp_state(int req) const { impl_->require_
   impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   if (!I.mtp) return {};
-  return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
-                     (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  if (!pipeline_ || !I.m_tp_active) {
+    return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
+                       (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  }
+  struct DumpDevGuard {
+    int dev;
+    ~DumpDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{I.prepared_device};
+  const int n_mtp = I.reqs.at(static_cast<size_t>(req)).n_mtp;
+  std::vector<uint8_t> result;
+  for (auto* stage : I.controller_stages) {
+    if (!stage || !stage->mtp || !stage->m_tp_active) continue;
+    VX_CK(cudaSetDevice(stage->E->cfg.device));
+    const auto part = stage->dump_slot(stage->mp, req, n_mtp, 1, 0, false, stage->D.kv_heads);
+    result.insert(result.end(), part.begin(), part.end());
+  }
+  VX_CK(cudaSetDevice(I.prepared_device));
+  return result;
 }
 std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const { impl_->require_open();
   impl_->sync_inflight_tp_commit();
@@ -6450,8 +6528,9 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
   if (cp.position < 0 || cp.position > I.E->cfg.max_context ||
       static_cast<int>(cp.history.size()) != cp.position)
     fail("spec: invalid prefix checkpoint position {}", cp.position);
+  const int eff_v = I.target_valid_vocab > 0 ? I.target_valid_vocab : I.D.vocab;
   for (int32_t tok : cp.history) {
-    if (tok < 0 || tok >= I.D.vocab) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, I.D.vocab);
+    if (tok < 0 || tok >= eff_v) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, eff_v);
   }
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   if (cp.stages.size() != stgs.size())
@@ -6611,6 +6690,22 @@ void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
   }
 }
 
+uint64_t SpecEngine::prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const {
+  uint64_t total = cp.host_bytes();
+  if (!impl_ || cp.on_host) return total;
+  const auto& I = *impl_;
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{const_cast<Impl*>(&I)};
+  const size_t n = std::min(cp.stages.size(), stgs.size());
+  for (size_t si = 0; si < n; ++si) {
+    const Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    if (stg && stg->E && stg->E->kv_pool.enabled && stg->n_qsa > 0 && !sp.kv_pages.empty()) {
+      total += static_cast<uint64_t>(sp.kv_pages.size()) * static_cast<uint64_t>(stg->E->kv_page_host_bytes());
+    }
+  }
+  return total;
+}
+
 bool SpecEngine::demote_prefix_checkpoint(PrefixCheckpoint& cp) {
   if (!impl_ || cp.on_host) return false;
   impl_->require_open();
@@ -6668,7 +6763,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
   };
   auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
-  mix_u64(0x5658504658303031ULL);  // "VXPFX001"
+  mix_u64(0x5658504658303034ULL);  // "VXPFX004"
   mix_u64(static_cast<uint64_t>(I.D.vocab));
   mix_u64(static_cast<uint64_t>(I.D.H));
   mix_u64(static_cast<uint64_t>(I.D.page));
@@ -6680,20 +6775,103 @@ uint64_t SpecEngine::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(I.D.vd));
   mix_u64(static_cast<uint64_t>(I.D.conv_dim));
   mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
+  mix_u64(static_cast<uint64_t>(kern::fast_fp32_math_env_on() ? 1u : 0u));
   mix_u64(static_cast<uint64_t>(stgs.size()));
+  const bool pf_hi_dense64 = gpu::pf_hi_dense64_env_on();
   for (Impl* stg : stgs) {
     if (!stg || !stg->E) continue;
+    const auto& E = *stg->E;
     mix_u64(static_cast<uint64_t>(stg->n_qsa));
     mix_u64(static_cast<uint64_t>(stg->n_gdn));
-    mix_u64(static_cast<uint64_t>(stg->E->P.kv_mode));
-    mix_u64(static_cast<uint64_t>(stg->E->P.k_qjl != nullptr ? 1u : 0u));
-    mix_u64(static_cast<uint64_t>(stg->E->kv_page_host_bytes()));
-    mix_u64(static_cast<uint64_t>(stg->E->ple_layer >= 0 ? 1u : 0u));
-    mix_u64(static_cast<uint64_t>(stg->E->lb));
-    mix_u64(static_cast<uint64_t>(stg->E->le));
-    mix_u64(static_cast<uint64_t>(stg->E->L.size()));
+    mix_u64(static_cast<uint64_t>(E.P.kv_mode));
+    mix_u64(static_cast<uint64_t>(E.P.k_qjl != nullptr ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.kv_page_host_bytes()));
+    mix_u64(static_cast<uint64_t>(E.ple_layer >= 0 ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.lb));
+    mix_u64(static_cast<uint64_t>(E.le));
+    mix_u64(static_cast<uint64_t>(E.L.size()));
     mix_u64(static_cast<uint64_t>(stg->D.n_expert));
     mix_u64(static_cast<uint64_t>(stg->D.n_used));
+    // Per-stage MTP drafter identity (full content hash for external drafters, plus embedded/config metadata)
+    mix_u64(static_cast<uint64_t>(stg->mtp ? 1u : 0u));
+    if (stg->mtp) {
+      mix_u64(static_cast<uint64_t>(stg->dmf_embedded ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.mtp_joint_norm ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.draft_with_main_head ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.drafter_fingerprint.size()));
+      if (!stg->sc.drafter_fingerprint.empty()) {
+        mix(stg->sc.drafter_fingerprint.data(), stg->sc.drafter_fingerprint.size());
+      }
+      if (!stg->dmf_embedded && stg->dmf) {
+        uint64_t dh = 0;
+        {
+          std::lock_guard lk(stg->pfx_drafter_hash_mu);
+          if (stg->pfx_drafter_content_hash == 0) {
+            stg->pfx_drafter_content_hash = gguf::hash_model_files_content(*stg->dmf);
+          }
+          dh = stg->pfx_drafter_content_hash;
+        }
+        mix_u64(dh);
+      }
+    }
+    // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
+    mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
+    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
+                                            E.cfg.card.cc_major, E.cfg.card.cc_minor));
+    const uint64_t flags =
+        (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
+        (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
+        (E.cfg.sel.fast_preset ? 4ULL : 0ULL) |
+        (E.hc_q8_active ? 8ULL : 0ULL) |
+        (stg->gdn_state_fp16 ? 16ULL : 0ULL) |
+        (E.P.gdn_state_f16 != nullptr ? 32ULL : 0ULL) |
+        (E.tp_dense_active ? 64ULL : 0ULL) |
+        (eff_pf_hilo ? 128ULL : 0ULL) |
+        (E.cfg.prefill_allowed ? 256ULL : 0ULL) |
+        (E.pf_r_gemm_on ? 512ULL : 0ULL) |
+        (pf_hi_dense64 ? 1024ULL : 0ULL);
+    mix_u64(flags);
+    mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_dense_rq.size()));
+    if (!E.cfg.auto_dense_rq.empty()) mix(E.cfg.auto_dense_rq.data(), E.cfg.auto_dense_rq.size());
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_head_rq.size()));
+    if (!E.cfg.auto_head_rq.empty()) mix(E.cfg.auto_head_rq.data(), E.cfg.auto_head_rq.size());
+    uint32_t tau_bits = 0;
+    std::memcpy(&tau_bits, &E.cfg.sel.route_tau, sizeof(tau_bits));
+    mix_u64(static_cast<uint64_t>(tau_bits));
+    mix_u64(static_cast<uint64_t>(E.tp_world));
+    mix_u64(static_cast<uint64_t>(E.tp_rank));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_world));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_rank));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_topk)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_near)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_lastdead)));
+    auto mix_sorted_vec = [&](const std::vector<std::string>& vec) {
+      std::vector<std::string> sorted = vec;
+      std::sort(sorted.begin(), sorted.end());
+      mix_u64(static_cast<uint64_t>(sorted.size()));
+      for (const auto& s : sorted) {
+        mix_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) mix(s.data(), s.size());
+      }
+    };
+    mix_sorted_vec(E.cfg.sel.opt_in);
+    mix_sorted_vec(E.cfg.sel.disable);
+    mix_sorted_vec(E.cfg.tracks_off);
+  }
+  const auto ads = lora_adapters();
+  mix_u64(static_cast<uint64_t>(ads.size()));
+  for (const auto& ad : ads) {
+    mix_u64(static_cast<uint64_t>(ad.name.size()));
+    mix(ad.name.data(), ad.name.size());
+    uint32_t alpha_bits = 0, scale_bits = 0;
+    std::memcpy(&alpha_bits, &ad.alpha, sizeof(alpha_bits));
+    std::memcpy(&scale_bits, &ad.scale, sizeof(scale_bits));
+    mix_u64((static_cast<uint64_t>(alpha_bits) << 32) | static_cast<uint64_t>(scale_bits));
+    mix_u64(static_cast<uint64_t>(ad.n_pairs));
+    mix_u64(ad.content_hash);
   }
   return h ? h : 1ULL;
 }
@@ -6865,11 +7043,61 @@ void SpecEngine::acquire_prefill_workspace() {
 bool SpecEngine::set_lora_scale(const std::string& name_or_idx, float scale) {
   impl_->require_open();
   if (pipeline_) {
-    bool any = false;
-    for (size_t k = 0; k < pipeline_->n_stages(); ++k) {
-      if (pipeline_->stage(k).set_lora_scale(name_or_idx, scale)) any = true;
+    const size_t ns = pipeline_->n_stages();
+    if (ns == 0) return false;
+    // Snapshot original per-stage scales for the resolved adapter before mutating any stage.
+    std::vector<int> resolved_idx(ns, -1);
+    std::vector<float> prev_scales(ns, 0.0f);
+    for (size_t k = 0; k < ns; ++k) {
+      const auto ads = pipeline_->stage(k).lora_adapters();
+      if (ads.empty()) return false;
+      int ti = -1;
+      char* end = nullptr;
+      const long parsed = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && parsed >= 0 &&
+          static_cast<size_t>(parsed) < ads.size()) {
+        ti = static_cast<int>(parsed);
+      } else {
+        for (size_t i = 0; i < ads.size(); ++i) {
+          if (ads[i].name == name_or_idx || ads[i].path == name_or_idx) {
+            ti = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (ti < 0) return false;
+      resolved_idx[k] = ti;
+      prev_scales[k] = ads[static_cast<size_t>(ti)].scale;
     }
-    return any;
+    auto rollback_stages = [&](size_t upto_inclusive) {
+      bool all_ok = true;
+      for (size_t j = 0; j <= upto_inclusive && j < ns; ++j) {
+        bool rb = false;
+        try {
+          rb = pipeline_->stage(j).set_lora_scale(std::to_string(resolved_idx[j]), prev_scales[j]);
+        } catch (...) {
+          rb = false;
+        }
+        if (!rb) all_ok = false;
+      }
+      if (!all_ok) {
+        throw DeviceFaultError(-1, "spec: LoRA scale rollback failed across pipeline stages");
+      }
+    };
+    for (size_t k = 0; k < ns; ++k) {
+      bool ok = false;
+      try {
+        ok = pipeline_->stage(k).set_lora_scale(std::to_string(resolved_idx[k]), scale);
+      } catch (...) {
+        rollback_stages(k);
+        throw;
+      }
+      if (!ok) {
+        rollback_stages(k);
+        return false;
+      }
+    }
+    return true;
   }
   return impl_->eng ? impl_->eng->set_lora_scale(name_or_idx, scale) : false;
 }

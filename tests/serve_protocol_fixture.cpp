@@ -7,10 +7,12 @@
 #include "serve/http_server.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
+#include "serve/prefix_disk_cache.h"
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
+#include "spec/drafter_file.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -22,8 +24,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1527,6 +1533,9 @@ void test_v050_m6_lora_and_model_hotswap() {
     void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
     void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
     vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override {
+      return {vx::serve::LoraAdapterState{"coder_v1", "", adapter_scale, 16.0f, 12}};
+    }
     std::string lora_json() const override {
       return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
              std::to_string(adapter_scale) + ",\"alpha\":16,\"tensors\":12}]}";
@@ -1629,6 +1638,1757 @@ void test_v050_m6_lora_and_model_hotswap() {
   svr.stop();
 }
 
+void test_pr48_p0_01_prefix_disk_cache_ownership() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "vx_test_pr48_p0_01_pfx_own";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+
+  // Filename grammar checks
+  uint64_t parsed_hex = 0;
+  check(vx::serve::PrefixDiskCache::is_owned_cache_filename("vx_pfx_0123456789abcdef.vxp", &parsed_hex) &&
+            parsed_hex == 0x0123456789abcdefULL,
+        "P0-01: valid owned filename parses exact 64-bit hex hash");
+  check(!vx::serve::PrefixDiskCache::is_owned_cache_filename("other.vxp"),
+        "P0-01: rejects unrelated .vxp filename");
+  check(!vx::serve::PrefixDiskCache::is_owned_cache_filename("vx_pfx_0123456789ABCDEF.vxp"),
+        "P0-01: rejects uppercase hex filename");
+  check(!vx::serve::PrefixDiskCache::is_owned_cache_filename("vx_pfx_0123456789abcde.vxp"),
+        "P0-01: rejects short hex filename");
+  check(!vx::serve::PrefixDiskCache::is_owned_cache_filename(".tmp_0123456789abcdef.vxp"),
+        "P0-01: rejects temp filename");
+
+  // Unrelated 2 MiB user file with .vxp extension
+  const fs::path other_vxp = dir / "other.vxp";
+  {
+    std::ofstream out(other_vxp, std::ios::binary | std::ios::trunc);
+    std::vector<char> payload(2u * 1024u * 1024u, 'U');
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    check(out.good(), "P0-01: created unrelated 2 MiB other.vxp");
+  }
+
+  // Collision file with exact vx_pfx_<hash>.vxp name for tokens_colliding, but invalid/non-cache header
+  const std::vector<int32_t> tokens_colliding = {11, 22, 33, 44, 55, 66, 77, 88};
+  const uint64_t th_coll = vx::serve::PrefixDiskCache::hash_tokens(tokens_colliding, vx::serve::PrefillPath::Existing);
+  const std::string fake_content = "NOT_A_VOLTAXCEED_CACHE_FILE_DO_NOT_DELETE_OR_OVERWRITE";
+  const fs::path fake_owned_name = dir / std::format("vx_pfx_{:016x}.vxp", th_coll);
+  {
+    std::ofstream out(fake_owned_name, std::ios::binary | std::ios::trunc);
+    out.write(fake_content.data(), static_cast<std::streamsize>(fake_content.size()));
+    check(out.good(), "P0-01: created unowned fake vx_pfx_<hex>.vxp");
+  }
+
+  // Tight cap (1024 bytes): would immediately delete other.vxp (2 MiB) & fake_owned_name if unguarded!
+  vx::serve::PrefixDiskCache cache(dir.string(), 1024);
+  check(!cache.verify_owned_cache_file(other_vxp), "P0-01: other.vxp fails ownership verification");
+  check(!cache.verify_owned_cache_file(fake_owned_name), "P0-01: fake vx_pfx_<hex>.vxp fails ownership verification");
+
+  // 1) save() colliding with an unowned file at the target path MUST refuse to overwrite/delete it
+  const std::vector<uint8_t> small_blob(128, 0xAB);
+  const std::string coll_res = cache.save(0xCAFEBABEULL, tokens_colliding, vx::serve::PrefillPath::Existing, {}, false, small_blob);
+  check(coll_res.empty(), "P0-01: save() refuses to overwrite unowned file at target path");
+  check(fs::exists(fake_owned_name, ec), "P0-01: unowned fake vx_pfx_<hex>.vxp still exists after colliding save()");
+  {
+    std::ifstream in(fake_owned_name, std::ios::binary);
+    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(got == fake_content, "P0-01: unowned fake vx_pfx_<hex>.vxp content untouched");
+  }
+
+  // 2) Saving real cache entries triggers prune_lru(), which evicts ONLY old owned cache files, NEVER other.vxp or fake_owned_name
+  const std::vector<int32_t> t1 = {1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<int32_t> t2 = {9, 10, 11, 12, 13, 14, 15, 16};
+  const std::vector<uint8_t> blob600(600, 0x33);
+  const std::string p1 = cache.save(0xCAFEBABEULL, t1, vx::serve::PrefillPath::Existing, {}, false, blob600);
+  check(!p1.empty() && fs::exists(p1, ec), "P0-01: first owned cache file saved");
+  check(cache.verify_owned_cache_file(p1), "P0-01: first owned cache file passes verify_owned_cache_file");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const std::string p2 = cache.save(0xCAFEBABEULL, t2, vx::serve::PrefillPath::Existing, {}, false, blob600);
+  check(!p2.empty() && fs::exists(p2, ec), "P0-01: second owned cache file saved");
+  check(!fs::exists(p1, ec), "P0-01: prune_lru evicted older owned cache file exceeding 1024-byte cap");
+  check(fs::exists(other_vxp, ec) && fs::file_size(other_vxp, ec) == 2u * 1024u * 1024u,
+        "P0-01: prune_lru NEVER deleted unrelated 2 MiB other.vxp");
+  check(fs::exists(fake_owned_name, ec) && fs::file_size(fake_owned_name, ec) == fake_content.size(),
+        "P0-01: prune_lru NEVER deleted fake vx_pfx_<hex>.vxp with invalid header");
+
+  // 3) scan() ignores both unowned files and returns only valid owned file p2
+  const auto scanned = cache.scan(0xCAFEBABEULL);
+  check(scanned.size() == 1 && scanned[0].tokens == t2, "P0-01: scan() returns only verified owned cache file");
+
+  // 4) No leftover temp files from refused save()
+  for (const auto& de : fs::directory_iterator(dir, ec)) {
+    const std::string fn = de.path().filename().string();
+    check(fn.rfind(".tmp_", 0) != 0, "P0-01: no leftover .tmp_* files after refused save");
+  }
+
+  fs::remove_all(dir, ec);
+}
+
+void test_pr48_p1_03_no_reuse_blocks_shared_prefix_and_lcp() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_p1_03_noreuse";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+
+  struct DoneSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    bool on_tokens(const int32_t*, size_t) override { return true; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.page_tokens = 32;
+  mc.kv_pool_pages = 32;
+  mc.salt = 0x4803ULL;
+  auto backend = vx::serve::make_mock_backend(mc);
+
+  vx::serve::SchedConfig sc;
+  sc.min_reuse_tokens = 16;
+  sc.max_snapshots = 8;
+  sc.park_slots = 2;
+  sc.radix_cache = true;
+  sc.hicache_ram_mb = 32;
+  sc.prefix_cache_dir = cache_dir.string();
+  sc.prefix_cache_max_gb = 1.0;
+
+  vx::serve::Scheduler sched(*backend, sc);
+
+  std::vector<int32_t> secret_prompt(96);
+  for (int i = 0; i < 96; ++i) secret_prompt[static_cast<size_t>(i)] = 20 + i;
+
+  auto s1 = std::make_shared<DoneSink>();
+  {
+    vx::serve::GenRequest req;
+    req.prompt = secret_prompt;
+    req.max_tokens = 4;
+    req.sampler.temperature = 0.0f;
+    req.seed = 1;
+    req.reuse = false;
+    req.shared_prefix = 64;
+    req.sink = s1;
+    sched.submit(std::move(req));
+  }
+  s1->wait();
+  check(s1->done && s1->fin == vx::serve::Finish::Length, "P1-03: no-reuse request finishes cleanly");
+
+  const auto st = sched.stats();
+  check(st.radix_nodes == 0 && st.radix_disk_writes == 0 && st.snapshots == 0 && st.snapshots_held == 0 && st.parked == 0,
+        "P1-03: reuse=false request with shared_prefix>0 creates ZERO radix nodes, ZERO snapshots, ZERO disk writes");
+
+  size_t vxp_files = 0;
+  if (fs::exists(cache_dir, ec)) {
+    for (const auto& de : fs::directory_iterator(cache_dir, ec)) {
+      if (de.path().extension() == ".vxp") ++vxp_files;
+    }
+  }
+  check(vxp_files == 0, "P1-03: no .vxp files written to prefix_cache_dir for reuse=false request");
+
+  {
+    vx::serve::MockConfig mc2 = mc;
+    mc2.window_ms = 20.0;
+    auto b2 = vx::serve::make_mock_backend(mc2);
+    vx::serve::SchedConfig sc2 = sc;
+    sc2.prefix_cache_dir.clear();
+    vx::serve::Scheduler sched2(*b2, sc2);
+
+    std::vector<int32_t> p_no_reuse(96), p_reuse(96);
+    for (int i = 0; i < 64; ++i) p_no_reuse[static_cast<size_t>(i)] = p_reuse[static_cast<size_t>(i)] = 30 + i;
+    for (int i = 64; i < 96; ++i) {
+      p_no_reuse[static_cast<size_t>(i)] = 200 + i;
+      p_reuse[static_cast<size_t>(i)] = 300 + i;
+    }
+    auto sa = std::make_shared<DoneSink>();
+    auto sb = std::make_shared<DoneSink>();
+    {
+      vx::serve::GenRequest rA;
+      rA.prompt = p_no_reuse;
+      rA.max_tokens = 6;
+      rA.reuse = false;
+      rA.shared_prefix = 0;
+      rA.sink = sa;
+      sched2.submit(std::move(rA));
+    }
+    {
+      vx::serve::GenRequest rB;
+      rB.prompt = p_reuse;
+      rB.max_tokens = 2;
+      rB.reuse = true;
+      rB.shared_prefix = 0;
+      rB.sink = sb;
+      sched2.submit(std::move(rB));
+    }
+    sa->wait();
+    sb->wait();
+    std::vector<int32_t> p_probe = p_no_reuse;
+    p_probe[64] = 450;
+    auto sc_sink = std::make_shared<DoneSink>();
+    {
+      vx::serve::GenRequest rC;
+      rC.prompt = p_probe;
+      rC.max_tokens = 2;
+      rC.reuse = true;
+      rC.sink = sc_sink;
+      sched2.submit(std::move(rC));
+    }
+    sc_sink->wait();
+    check(sc_sink->done && sc_sink->u.reuse_kind != "shared",
+          "P1-03: reuse=false request prompt was never snapshotted as shared LCP for another request");
+    sched2.stop();
+  }
+
+  sched.stop();
+  fs::remove_all(cache_dir, ec);
+}
+
+void test_pr48_p1_05_l3_promotion_respects_ram_cap() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_p1_05_ramcap";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+
+  struct SizedHiCacheBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    uint64_t l2_bytes_per_prefix = 0;
+    mutable std::mutex mu;
+    std::set<vx::serve::PrefixId> l2_pids;
+    SizedHiCacheBackend(const vx::serve::MockConfig& mc, uint64_t per_l2_bytes)
+        : inner(vx::serve::make_mock_backend(mc)), l2_bytes_per_prefix(per_l2_bytes) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    void set_kv_evict_callback(std::function<int(int)> cb) override { inner->set_kv_evict_callback(std::move(cb)); }
+    int kv_free_pages() const override { return inner->kv_free_pages(); }
+    int kv_total_pages() const override { return inner->kv_total_pages(); }
+    int kv_pages_needed(int slot, size_t cur_len, size_t add_len) const override {
+      return inner->kv_pages_needed(slot, cur_len, add_len);
+    }
+    vx::serve::PrefixId save_prefix(int slot) override { return inner->save_prefix(slot); }
+    bool restore_prefix(vx::serve::PrefixId id, int slot) override { return inner->restore_prefix(id, slot); }
+    void drop_prefix(vx::serve::PrefixId id) override {
+      {
+        std::lock_guard lk(mu);
+        l2_pids.erase(id);
+      }
+      inner->drop_prefix(id);
+    }
+    int prefix_position(vx::serve::PrefixId id) const override { return inner->prefix_position(id); }
+    uint64_t prefix_host_bytes(vx::serve::PrefixId id = -1) const override {
+      std::lock_guard lk(mu);
+      if (id < 0) return static_cast<uint64_t>(l2_pids.size()) * l2_bytes_per_prefix;
+      return l2_pids.count(id) ? l2_bytes_per_prefix : 0ULL;
+    }
+    bool demote_prefix_to_ram(vx::serve::PrefixId id) override {
+      const bool ok = inner->demote_prefix_to_ram(id);
+      if (ok) {
+        std::lock_guard lk(mu);
+        l2_pids.insert(id);
+      }
+      return ok;
+    }
+    bool prefix_in_ram(vx::serve::PrefixId id) const override { return inner->prefix_in_ram(id); }
+    uint64_t prefix_compat_hash() const override { return inner->prefix_compat_hash(); }
+    std::vector<uint8_t> export_prefix_blob(vx::serve::PrefixId id) override { return inner->export_prefix_blob(id); }
+    vx::serve::PrefixId import_prefix_blob(const uint8_t* data, size_t n) override {
+      const auto id = inner->import_prefix_blob(data, n);
+      if (id >= 0) {
+        std::lock_guard lk(mu);
+        l2_pids.insert(id);
+      }
+      return id;
+    }
+  };
+
+  struct SyncSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    bool on_tokens(const int32_t*, size_t) override { return true; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  auto run_one = [](vx::serve::Scheduler& s, const std::vector<int32_t>& prompt) {
+    auto sk = std::make_shared<SyncSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.sampler.temperature = 0.0f;
+    gr.seed = 7;
+    gr.reuse = true;
+    gr.sink = sk;
+    s.submit(std::move(gr));
+    sk->wait();
+    return sk;
+  };
+
+  std::vector<int32_t> pA(64), pB(64), pC(64);
+  for (int i = 0; i < 64; ++i) {
+    pA[static_cast<size_t>(i)] = 10 + i;
+    pB[static_cast<size_t>(i)] = 100 + i;
+    pC[static_cast<size_t>(i)] = 200 + i;
+  }
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.max_slots = 2;
+  mc.max_context = 256;
+  mc.max_rows = 4;
+  mc.page_tokens = 64;
+  mc.kv_pool_pages = 8;
+  mc.salt = 0x4805ULL;
+
+  {
+    SizedHiCacheBackend b(mc, 600ULL * 1024ULL);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.hicache_ram_mb = 16;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(b, sc);
+    check(run_one(sched, pA)->done, "P1-05: seed pA");
+    check(run_one(sched, pB)->done, "P1-05: seed pB");
+    check(run_one(sched, pC)->done, "P1-05: seed pC");
+    check(sched.stats().radix_disk_writes >= 3, "P1-05: persisted 3 L3 entries");
+    sched.stop();
+  }
+
+  {
+    SizedHiCacheBackend b(mc, 2ULL * 1024ULL * 1024ULL);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.hicache_ram_mb = 1;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(b, sc);
+    auto r = run_one(sched, pA);
+    check(r->done && r->u.reused == 64, "P1-05A: oversized L3 entry still restores cleanly");
+    const auto st = sched.stats();
+    check(st.radix_l3_hits >= 1, "P1-05A: recorded L3 hit");
+    check(st.radix_l2_nodes == 0 && b.prefix_host_bytes() == 0,
+          "P1-05A: oversized L3 checkpoint was NOT retained in L2 RAM (temp pid dropped)");
+    sched.stop();
+  }
+
+  {
+    SizedHiCacheBackend b(mc, 600ULL * 1024ULL);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.hicache_ram_mb = 1;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(b, sc);
+    for (const auto* prm : {&pA, &pB, &pC}) {
+      auto r = run_one(sched, *prm);
+      check(r->done && r->u.reused == 64, "P1-05B: L3 hit restores cleanly");
+      check(b.prefix_host_bytes() <= 1024ULL * 1024ULL,
+            "P1-05B: L2 RAM usage stays strictly <= hicache_ram_mb (1 MiB) after every L3->L2 promotion");
+    }
+    const auto st = sched.stats();
+    check(st.radix_l3_hits == 3, "P1-05B: all 3 cold prompts hit L3");
+    check(st.radix_l2_nodes <= 1 && st.radix_l3_nodes >= 2,
+          "P1-05B: trim_radix_cache demoted evicted L2 entries back to L3");
+    sched.stop();
+  }
+
+  fs::remove_all(cache_dir, ec);
+}
+
+void test_pr48_p1_08_lora_conflict_while_active() {
+  struct ActiveLoraBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    int32_t eos_id = 0;
+    mutable std::mutex lora_mu;
+    float adapter_scale = 1.0f;
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool in_decode = false;
+    std::atomic<bool> allow_finish{false};
+    ActiveLoraBackend(const vx::serve::MockConfig& mc, int32_t eos)
+        : inner(vx::serve::make_mock_backend(mc)), eos_id(eos) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      {
+        std::lock_guard lk(gate_mu);
+        in_decode = true;
+      }
+      gate_cv.notify_all();
+      if (!allow_finish.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (auto& it : items) {
+          it.out = {static_cast<int32_t>('a')};
+        }
+        return;
+      }
+      for (auto& it : items) {
+        it.out = {eos_id};
+      }
+    }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override {
+      std::lock_guard lk(lora_mu);
+      return {vx::serve::LoraAdapterState{"coder_v1", "", adapter_scale, 16.0f, 4}};
+    }
+    std::string lora_json() const override {
+      std::lock_guard lk(lora_mu);
+      return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
+             std::to_string(adapter_scale) + ",\"alpha\":16,\"tensors\":4}]}";
+    }
+    bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+      std::lock_guard lk(lora_mu);
+      if (name_or_idx == "0" || name_or_idx == "coder_v1") {
+        adapter_scale = scale;
+        return true;
+      }
+      return false;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.salt = 4808;
+  auto b = std::make_unique<ActiveLoraBackend>(mc, tok.data().eos);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(*b, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "lora-busy-model";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+
+  std::thread req_th([&] {
+    httplib::Client c_req("127.0.0.1", svr.port());
+    auto r = c_req.Post("/v1/chat/completions",
+                        R"({"model":"lora-busy-model","messages":[{"role":"user","content":"hello"}],"max_tokens":200,"temperature":0})",
+                        "application/json");
+    check(r && r->status == 200, "P1-08: active request completes cleanly after release");
+  });
+
+  {
+    std::unique_lock lk(b->gate_mu);
+    check(b->gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return b->in_decode; }),
+          "P1-08: request entered active decode");
+  }
+
+  httplib::Client cli("127.0.0.1", svr.port());
+  auto r_busy = cli.Post("/v1/lora", R"({"name":"coder_v1","scale":0.25})", "application/json");
+  check(r_busy && r_busy->status == 409, "P1-08: POST /v1/lora returns 409 Conflict while request is active");
+
+  b->allow_finish.store(true, std::memory_order_release);
+  req_th.join();
+
+  {
+    std::lock_guard lk(b->lora_mu);
+    check(std::fabs(b->adapter_scale - 1.0f) < 1e-6f, "P1-08: LoRA scale remained unchanged after 409 Conflict");
+  }
+
+  auto r_ok = cli.Post("/v1/lora", R"({"name":"coder_v1","scale":0.25})", "application/json");
+  check(r_ok && r_ok->status == 200, "P1-08: POST /v1/lora succeeds with 200 once idle");
+  {
+    std::lock_guard lk(b->lora_mu);
+    check(std::fabs(b->adapter_scale - 0.25f) < 1e-6f, "P1-08: LoRA scale updated cleanly once idle");
+  }
+  const auto r_get = cli.Get("/v1/lora");
+  check(r_get && r_get->status == 200 && std::fabs(json::parse(r_get->body)["adapters"][0]["scale"].get<double>() - 0.25) < 1e-5,
+        "P1-09: GET /v1/lora reflects updated cached snapshot");
+
+  sched.stop();
+  svr.stop();
+}
+
+void test_pr48_p1_12_draft_explicit_zero() {
+  struct InspectDraftBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::atomic<int> max_seen_draft_nodes{0};
+    explicit InspectDraftBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      for (const auto& it : items) {
+        int cur = max_seen_draft_nodes.load();
+        while (it.policy.max_nodes > cur && !max_seen_draft_nodes.compare_exchange_weak(cur, it.policy.max_nodes)) {}
+      }
+      inner->decode(items);
+    }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+  };
+
+  struct DoneSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool on_tokens(const int32_t*, size_t) override { return true; }
+    void on_done(vx::serve::Finish, const vx::serve::Usage&, const std::string&) override {
+      std::lock_guard lk(mu);
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(5), [&] { return done; });
+    }
+  };
+
+  struct AllowAllGrammar final : public vx::spec::Grammar {
+    int32_t v = 64;
+    uint64_t start() const override { return 0; }
+    void allowed(uint64_t, std::vector<uint8_t>& ok) const override { ok.assign(static_cast<size_t>(v), 1u); }
+    uint64_t advance(uint64_t s, int32_t) const override { return s; }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 64;
+  mc.eos = {1};
+  mc.max_slots = 2;
+  mc.max_context = 128;
+  mc.max_rows = 16;
+
+  auto run_case = [&](bool draft_explicit, bool with_grammar) -> int {
+    InspectDraftBackend b(mc);
+    vx::serve::SchedConfig sc;
+    sc.policy.max_nodes = 0;
+    sc.policy.max_depth = 1;
+    sc.draft_explicit = draft_explicit;
+    sc.reproducible = false;
+    vx::serve::Scheduler sched(b, sc);
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest req;
+    req.prompt = {5, 6, 7, 8};
+    req.max_tokens = 4;
+    req.draft_nodes = -1;
+    if (with_grammar) req.sampler.grammar = std::make_shared<AllowAllGrammar>();
+    req.sink = sk;
+    sched.submit(std::move(req));
+    sk->wait();
+    check(sk->done, "P1-12: request completes");
+    sched.stop();
+    return b.max_seen_draft_nodes.load();
+  };
+
+  check(run_case(/*draft_explicit=*/true, /*with_grammar=*/false) == 0,
+        "P1-12: explicit --draft 0 keeps draft_nodes == 0 without grammar (blocks suffix auto-draft)");
+  check(run_case(/*draft_explicit=*/true, /*with_grammar=*/true) == 0,
+        "P1-12: explicit --draft 0 keeps draft_nodes == 0 with grammar (blocks grammar-jump auto-draft)");
+  check(run_case(/*draft_explicit=*/false, /*with_grammar=*/true) > 0,
+        "P1-12: implicit max_nodes == 0 (no explicit --draft) still permits grammar-jump auto-draft");
+}
+
+void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.page_tokens = 16;
+  mc.kv_pool_pages = 32;
+  mc.salt = 4815;
+  auto backend = vx::serve::make_mock_backend(mc);
+
+  vx::serve::SchedConfig sc;
+  sc.min_reuse_tokens = 8;
+  sc.radix_cache = true;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(*backend, sc);
+
+  vx::serve::ApiConfig ac;
+  ac.model_id = "qwen4-35b-a3b";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  const json base_req = {
+      {"model", "qwen4-35b-a3b"},
+      {"max_tokens", 5},
+      {"system", "You are a concise assistant that follows instructions carefully."},
+      {"messages", json::array({json{{"role", "user"}, {"content", "Explain prefix caching briefly in one sentence."}}})},
+      {"temperature", 0},
+  };
+
+  auto parse_anth_sse = [](const std::string& sse, json& msg_start_out, json& msg_delta_out, bool& saw_error) {
+    msg_start_out = json();
+    msg_delta_out = json();
+    saw_error = false;
+    size_t pos = 0;
+    while (pos < sse.size()) {
+      size_t end = sse.find("\n\n", pos);
+      if (end == std::string::npos) end = sse.size();
+      const std::string frame = sse.substr(pos, end - pos);
+      pos = (end < sse.size()) ? (end + 2) : sse.size();
+      std::string ev_name, data_str;
+      size_t lp = 0;
+      while (lp < frame.size()) {
+        size_t le = frame.find('\n', lp);
+        if (le == std::string::npos) le = frame.size();
+        const std::string line = frame.substr(lp, le - lp);
+        lp = (le < frame.size()) ? (le + 1) : frame.size();
+        if (line.rfind("event: ", 0) == 0) ev_name = line.substr(7);
+        else if (line.rfind("data: ", 0) == 0) data_str = line.substr(6);
+      }
+      if (ev_name == "message_start" && !data_str.empty()) msg_start_out = json::parse(data_str);
+      else if (ev_name == "message_delta" && !data_str.empty()) msg_delta_out = json::parse(data_str);
+      else if (ev_name == "error") saw_error = true;
+    }
+  };
+
+  auto run_stream = [&](const json& req_j, json& ms, json& md, bool& saw_err) {
+    auto ar = vx::serve::anthropic_messages(api, req_j.dump(), "qwen4-35b-a3b");
+    check(ar.stream != nullptr, "P1-15: Anthropic stream created");
+    std::string full_sse;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!ar.stream->pop(ev, 5000, to)) {
+        check(!to, "P1-15: Anthropic stream timed out");
+        break;
+      }
+      full_sse += ar.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    parse_anth_sse(full_sse, ms, md, saw_err);
+  };
+
+  json req_ns = base_req;
+  req_ns["stream"] = false;
+  auto ns_res = vx::serve::anthropic_messages(api, req_ns.dump(), "qwen4-35b-a3b");
+  check(ns_res.reply.status == 200, "P1-15: non-streaming request succeeds");
+  const json ns_j = json::parse(ns_res.reply.body);
+  const int64_t expected_in = ns_j["usage"]["input_tokens"].get<int64_t>();
+  check(expected_in > 0 && ns_j["usage"]["cache_read_input_tokens"].get<int64_t>() == 0,
+        "P1-15: cold non-streaming reports full uncached input_tokens and 0 cache_read_input_tokens");
+
+  {
+    json req_cold = base_req;
+    req_cold["messages"] = json::array({json{{"role", "user"}, {"content", "Cold prompt with different content."}}});
+    req_cold["stream"] = true;
+    req_cold["vx_reuse"] = false;
+    json ct_req = req_cold;
+    const auto ct_rep = vx::serve::anthropic_count_tokens(api, ct_req.dump(), "qwen4-35b-a3b");
+    check(ct_rep.status == 200, "P1-15: count_tokens succeeds");
+    const int64_t cold_in = json::parse(ct_rep.body)["input_tokens"].get<int64_t>();
+
+    json ms, md;
+    bool saw_err = false;
+    run_stream(req_cold, ms, md, saw_err);
+    check(!saw_err && ms.is_object() && md.is_object(), "P1-15: cold stream emits message_start and message_delta");
+    check(ms["message"]["usage"]["input_tokens"].get<int64_t>() == cold_in && cold_in > 0,
+          "P1-15: cold stream message_start reports exact non-zero input_tokens");
+    check(ms["message"]["usage"]["cache_read_input_tokens"].get<int64_t>() == 0,
+          "P1-15: cold stream message_start reports 0 cache_read_input_tokens");
+    check(md["usage"]["input_tokens"].get<int64_t>() == cold_in &&
+              md["usage"]["output_tokens"].get<int64_t>() > 0,
+          "P1-15: cold stream message_delta reports exact input_tokens and output_tokens");
+  }
+
+  {
+    // Warm non-streaming cache hit: input_tokens is uncached portion (0), cache_read_input_tokens is expected_in (no double-count).
+    auto ns_warm = vx::serve::anthropic_messages(api, req_ns.dump(), "qwen4-35b-a3b");
+    check(ns_warm.reply.status == 200, "P1-15: warm non-streaming request succeeds");
+    const json nsw_j = json::parse(ns_warm.reply.body);
+    check(nsw_j["usage"]["input_tokens"].get<int64_t>() == 0 &&
+              nsw_j["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in,
+          "P1-15: warm non-streaming separates uncached input_tokens (0) from cache_read_input_tokens");
+  }
+
+  {
+    json req_warm = base_req;
+    req_warm["stream"] = true;
+    json ms, md;
+    bool saw_err = false;
+    run_stream(req_warm, ms, md, saw_err);
+    check(!saw_err && ms.is_object() && md.is_object(), "P1-15: warm stream emits message_start and message_delta");
+    check(ms["message"]["usage"]["input_tokens"].get<int64_t>() == 0,
+          "P1-15: warm stream message_start separates uncached input_tokens (0) on full cache hit");
+    check(ms["message"]["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in,
+          "P1-15: warm stream message_start reports exact cache_read_input_tokens on cache hit");
+    check(md["usage"]["input_tokens"].get<int64_t>() == 0 &&
+              md["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in &&
+              md["usage"]["output_tokens"].get<int64_t>() > 0,
+          "P1-15: warm stream message_delta separates uncached input_tokens from cache_read_input_tokens");
+  }
+
+  {
+    json req_huge = base_req;
+    req_huge["stream"] = true;
+    req_huge["messages"] = json::array({json{{"role", "user"}, {"content", std::string(1024, 'a')}}});
+    json ms, md;
+    bool saw_err = false;
+    run_stream(req_huge, ms, md, saw_err);
+    check(saw_err && ms.is_null(), "P1-15: admission error emits error event without spurious message_start");
+  }
+
+  sched.stop();
+}
+
+void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
+  struct SizedPrefixBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    vx::serve::BackendInfo bi;
+    uint64_t demoted_bytes_each = 2ULL << 20;
+    std::map<vx::serve::PrefixId, bool> on_host_map;
+    uint64_t peak_host_bytes = 0;
+    explicit SizedPrefixBackend(const vx::serve::MockConfig& mc, uint64_t demoted_b, bool zero_kv_bpt = false)
+        : inner(vx::serve::make_mock_backend(mc)), bi(inner->info()), demoted_bytes_each(demoted_b) {
+      if (zero_kv_bpt) bi.kv_bytes_per_token = 0;
+    }
+    void update_peak() {
+      const uint64_t cur = prefix_host_bytes(-1);
+      if (cur > peak_host_bytes) peak_host_bytes = cur;
+    }
+    const vx::serve::BackendInfo& info() const override { return bi; }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    void set_kv_evict_callback(std::function<int(int)> cb) override { inner->set_kv_evict_callback(std::move(cb)); }
+    int kv_total_pages() const override { return inner->kv_total_pages(); }
+    int kv_free_pages() const override { return inner->kv_free_pages(); }
+    int kv_pages_needed(int slot, size_t cur_len, size_t add_len) const override {
+      return inner->kv_pages_needed(slot, cur_len, add_len);
+    }
+    vx::serve::PrefixId save_prefix(int slot) override {
+      const auto id = inner->save_prefix(slot);
+      if (id >= 0) {
+        on_host_map[id] = false;
+        update_peak();
+      }
+      return id;
+    }
+    bool restore_prefix(vx::serve::PrefixId id, int slot) override { return inner->restore_prefix(id, slot); }
+    void drop_prefix(vx::serve::PrefixId id) override {
+      on_host_map.erase(id);
+      inner->drop_prefix(id);
+      update_peak();
+    }
+    int prefix_position(vx::serve::PrefixId id) const override { return inner->prefix_position(id); }
+    bool demote_prefix_to_ram(vx::serve::PrefixId id) override {
+      const bool ok = inner->demote_prefix_to_ram(id);
+      if (ok) {
+        on_host_map[id] = true;
+        update_peak();
+      }
+      return ok;
+    }
+    bool prefix_in_ram(vx::serve::PrefixId id) const override { return inner->prefix_in_ram(id); }
+    uint64_t prefix_host_bytes(vx::serve::PrefixId id = -1) const override {
+      if (id >= 0) {
+        auto it = on_host_map.find(id);
+        if (it == on_host_map.end()) return 0;
+        return it->second ? demoted_bytes_each : 64ull;
+      }
+      uint64_t total = 0;
+      for (const auto& [k, h] : on_host_map) {
+        (void)k;
+        total += h ? demoted_bytes_each : 64ull;
+      }
+      return total;
+    }
+    uint64_t prefix_demoted_bytes(vx::serve::PrefixId id) const override {
+      return on_host_map.count(id) ? demoted_bytes_each : 0ull;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 2;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4824;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 2ULL << 20);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-ram-cap-a";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    json r1 = {{"model", "r2-ram-cap-a"},
+               {"messages", json::array({{{"role", "user"}, {"content", std::string(70, 'A')}}})},
+               {"max_tokens", 2},
+               {"temperature", 0}};
+    check(api.chat(r1.dump()).reply.status == 200, "R2 #4A: first request caches L1 radix prefix");
+    json r2 = {{"model", "r2-ram-cap-a"},
+               {"messages", json::array({{{"role", "user"}, {"content", std::string(80, 'B')}}})},
+               {"max_tokens", 2},
+               {"temperature", 0},
+               {"vx_reuse", false}};
+    check(api.chat(r2.dump()).reply.status == 200, "R2 #4A: second vx_reuse=false request forces VRAM eviction");
+    const auto st = sched.stats();
+    check(st.radix_l2_nodes == 0 && b->prefix_host_bytes() <= (1ULL << 20),
+          "R2 #4A: oversized L1 checkpoint must not exceed 1 MiB RAM cap after VRAM-pressure eviction");
+    sched.stop();
+  }
+
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 2;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4825;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 600ULL << 10);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-ram-cap-b";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    for (char ch : {'X', 'Y', 'Z'}) {
+      json r = {{"model", "r2-ram-cap-b"},
+                {"messages", json::array({{{"role", "user"}, {"content", std::string(72, ch)}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_reuse", ch != 'Z'}};
+      check(api.chat(r.dump()).reply.status == 200, "R2 #4B: request succeeds under tight KV pool");
+    }
+    const auto st = sched.stats();
+    check(st.radix_l2_nodes <= 1 && b->prefix_host_bytes() <= (1ULL << 20) && b->peak_host_bytes <= (1ULL << 20),
+          "R2 #4B: repeated VRAM-pressure L1->L2 demotions must trim L2 and keep peak RAM <= 1 MiB");
+    sched.stop();
+  }
+
+  {
+    struct DoneSink final : public vx::serve::Sink {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      vx::serve::Finish fin = vx::serve::Finish::None;
+      bool on_tokens(const int32_t*, size_t) override { return true; }
+      void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+        std::lock_guard lk(mu);
+        fin = f;
+        done = true;
+        cv.notify_all();
+      }
+      bool cancelled() const override { return false; }
+      void wait() {
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+      }
+    };
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.eos_after = 1;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4833;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 600ULL << 10, /*zero_kv_bpt=*/true);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;
+    vx::serve::Scheduler sched(*b, sc);
+
+    auto run_raw = [&](const std::vector<int32_t>& prompt, bool reuse) {
+      auto sk = std::make_shared<DoneSink>();
+      vx::serve::GenRequest gr;
+      gr.prompt = prompt;
+      gr.max_tokens = 1;
+      gr.sampler.temperature = 0.0f;
+      gr.seed = 9;
+      gr.reuse = reuse;
+      gr.sink = sk;
+      sched.submit(std::move(gr));
+      sk->wait();
+      return sk;
+    };
+
+    for (int k = 0; k < 3; ++k) {
+      std::vector<int32_t> p(32);
+      for (int i = 0; i < 32; ++i) p[static_cast<size_t>(i)] = 20 + k * 100 + i;
+      auto sk = run_raw(p, /*reuse=*/true);
+      check(sk->done && sk->fin != vx::serve::Finish::Error, "R3 P1-03: seed L1 checkpoint succeeds");
+    }
+    const auto stats_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto st_pre = sched.stats();
+    while (st_pre.radix_nodes < 3 && std::chrono::steady_clock::now() < stats_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      st_pre = sched.stats();
+    }
+    check(st_pre.radix_nodes == 3 && st_pre.radix_l2_nodes == 0,
+          "R3 P1-03: all 3 distinct 2-page checkpoints reside in L1 before single-call burst eviction");
+
+    std::vector<int32_t> p_burst(112);
+    for (int i = 0; i < 112; ++i) p_burst[static_cast<size_t>(i)] = 350 + (i % 100);
+    auto sk_burst = run_raw(p_burst, /*reuse=*/false);
+    check(sk_burst->done && sk_burst->fin != vx::serve::Finish::Error,
+          "R3 P1-03: 112-token 7-page burst request succeeds after single-call multi-leaf eviction");
+    const auto st_post = sched.stats();
+    check(b->peak_host_bytes <= (1ULL << 20),
+          "R3 P1-03: peak L2 RAM NEVER spiked above 1 MiB during single-call multi-leaf L1->L2 demotion");
+    check(b->prefix_host_bytes() <= (1ULL << 20) && st_post.radix_l2_nodes <= 1 && st_post.radix_demotions >= 1,
+          "R3 P1-03: final L2 RAM stays <= 1 MiB with <= 1 retained L2 checkpoint");
+    sched.stop();
+  }
+}
+
+void test_pr48_r2_atomic_lora_batch_and_multireplica() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.lora_adapters = {
+        vx::serve::LoraAdapterState{"adapter_a", "", 1.0f, 16.0f, 8},
+        vx::serve::LoraAdapterState{"adapter_b", "", 0.5f, 16.0f, 8},
+    };
+    auto b0 = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-lora-a";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto rep = api.lora_update(R"({"adapters":[{"index":0,"scale":0},{"name":"missing","scale":1}]})");
+    check(rep.status == 404, "R2 #9A: invalid second adapter in batch returns 404");
+    const auto st = sched.lora_adapters_state();
+    check(st.size() == 2 && std::fabs(st[0].scale - 1.0f) < 1e-6f && std::fabs(st[1].scale - 0.5f) < 1e-6f,
+          "R2 #9A: adapter 0 scale remains 1.0 (zero partial mutation on failed multi-adapter batch)");
+    const auto ok_rep = api.lora_update(R"({"adapters":[{"index":0,"scale":0.25},{"name":"adapter_b","scale":0.75}]})");
+    check(ok_rep.status == 200, "R2 #9A: valid multi-adapter batch returns 200");
+    const auto st2 = sched.lora_adapters_state();
+    check(st2.size() == 2 && std::fabs(st2[0].scale - 0.25f) < 1e-6f && std::fabs(st2[1].scale - 0.75f) < 1e-6f,
+          "R2 #9A: valid multi-adapter batch updates both adapters");
+    sched.stop();
+  }
+
+  {
+    std::atomic<bool> fail_rep1{true};
+    vx::serve::MockConfig mc0;
+    mc0.n_vocab = tok.n_vocab();
+    mc0.eos = {tok.data().eos};
+    mc0.max_slots = 4;
+    mc0.max_context = 512;
+    mc0.max_rows = 4;
+    mc0.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+    vx::serve::MockConfig mc1 = mc0;
+    mc1.lora_scale_hook = [&](const std::string&, float) { return !fail_rep1.load(std::memory_order_acquire); };
+    auto b0 = vx::serve::make_mock_backend(mc0);
+    auto b1 = vx::serve::make_mock_backend(mc1);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+
+    const auto st = sched.set_lora_scales_batch({{"0", 0.0f}});
+    check(st != vx::serve::LoraScaleStatus::Ok, "R2 #9B: replica 1 failure rejects batch");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R2 #9B: replica 0 rolled back cleanly so both replicas retain scale=1.0");
+    fail_rep1.store(false, std::memory_order_release);
+    const auto st2 = sched.set_lora_scales_batch({{"shared_lora", 0.3f}});
+    check(st2 == vx::serve::LoraScaleStatus::Ok &&
+              std::fabs(b0->lora_adapters_state()[0].scale - 0.3f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 0.3f) < 1e-6f,
+          "R2 #9B: subsequent batch updates both replicas atomically to 0.3");
+    sched.stop();
+  }
+}
+
+void test_pr48_r2_ko_en_penalty_force_propagation() {
+  check(vx::spec::is_embedded_drafter_spec("@embedded") && vx::spec::is_embedded_drafter_spec("embedded") &&
+            !vx::spec::is_embedded_drafter_spec("mtp.vxd") && !vx::spec::is_embedded_drafter_spec(""),
+        "R2 #1: is_embedded_drafter_spec distinguishes @embedded/embedded from file paths");
+
+  struct ForceCaptureBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    float last_pf_ov = -99.f;
+    bool last_pf_force = false;
+    float last_lg_ov = -99.f;
+    bool last_lg_force = false;
+    explicit ForceCaptureBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      for (const auto& it : items) {
+        last_pf_ov = it.ko_en_penalty_override;
+        last_pf_force = it.ko_en_penalty_force;
+      }
+      inner->prefill(items);
+    }
+    bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                      bool has_grammar, std::vector<float>& logits,
+                                      bool has_tools = false,
+                                      float ko_en_penalty_override = -1.f,
+                                      bool ko_en_penalty_force = false) override {
+      last_lg_ov = ko_en_penalty_override;
+      last_lg_force = ko_en_penalty_force;
+      return inner->apply_first_token_lang_guard(slot, prompt, has_grammar, logits, has_tools,
+                                                 ko_en_penalty_override, ko_en_penalty_force);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  auto b = std::make_unique<ForceCaptureBackend>(mc);
+  vx::serve::SchedConfig sc;
+  sc.radix_cache = false;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(*b, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "r2-force-model";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  {
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello world"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", "force:3.0"}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: string vx_ko_en_penalty='force:3.0' succeeds");
+    check(std::fabs(b->last_lg_ov - 3.0f) < 1e-5f && b->last_lg_force &&
+              std::fabs(b->last_pf_ov - 3.0f) < 1e-5f && b->last_pf_force,
+          "R2 #10: string 'force:3.0' propagates override=3.0 and force=true to prefill & first-token guard");
+  }
+  {
+    b->last_lg_ov = -99.f;
+    b->last_lg_force = false;
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello again"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", 2.5},
+                {"vx_ko_en_penalty_force", true}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: numeric + vx_ko_en_penalty_force=true succeeds");
+    check(std::fabs(b->last_lg_ov - 2.5f) < 1e-5f && b->last_lg_force && b->last_pf_force,
+          "R2 #10: numeric + vx_ko_en_penalty_force=true propagates override=2.5 and force=true");
+  }
+  {
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello plain"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", 2.5}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: plain numeric vx_ko_en_penalty succeeds");
+    check(std::fabs(b->last_lg_ov - 2.5f) < 1e-5f && !b->last_lg_force && !b->last_pf_force,
+          "R2 #10: plain numeric vx_ko_en_penalty leaves force=false");
+  }
+  {
+    json areq = {{"model", "r2-force-model"},
+                 {"max_tokens", 2},
+                 {"messages", json::array({{{"role", "user"}, {"content", "Hello anthropic"}}})},
+                 {"vx_ko_en_penalty", 3.5},
+                 {"vx_ko_en_penalty_force", true}};
+    const auto ares = vx::serve::anthropic_messages(api, areq.dump(), "r2-force-model");
+    check(ares.reply.status == 200 && std::fabs(b->last_lg_ov - 3.5f) < 1e-5f && b->last_lg_force,
+          "R2 #10: Anthropic endpoint forwards vx_ko_en_penalty_force=true");
+  }
+  sched.stop();
+}
+
+void test_pr48_r3_sleep_lora_concurrent_request() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool rep1_in_hook = false;
+  bool release_rep1 = false;
+
+  vx::serve::MockConfig mc0;
+  mc0.n_vocab = tok.n_vocab();
+  mc0.eos = {tok.data().eos};
+  mc0.eos_after = 2;
+  mc0.max_slots = 4;
+  mc0.max_context = 512;
+  mc0.max_rows = 4;
+  mc0.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+  vx::serve::MockConfig mc1 = mc0;
+  mc1.lora_scale_hook = [&](const std::string&, float) {
+    std::unique_lock lk(hook_mu);
+    rep1_in_hook = true;
+    hook_cv.notify_all();
+    hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_rep1; });
+    return true;
+  };
+
+  auto b0 = vx::serve::make_mock_backend(mc0);
+  auto b1 = vx::serve::make_mock_backend(mc1);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(*b0, sc);
+  sched.add_replica(*b1);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "r3-sleep-lora";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  sched.request_sleep();
+  const auto sleep_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!(b0->sleeping() && b1->sleeping()) && std::chrono::steady_clock::now() < sleep_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(b0->sleeping() && b1->sleeping(), "R3 P1-01: both replicas entered sleeping state");
+
+  vx::serve::LoraScaleStatus lora_st = vx::serve::LoraScaleStatus::NotFound;
+  std::thread lora_th([&] {
+    lora_st = sched.set_lora_scales_batch({{"shared_lora", 0.4f}});
+  });
+  {
+    std::unique_lock lk(hook_mu);
+    check(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return rep1_in_hook; }),
+          "R3 P1-01: replica 1 entered LoRA scale hook while admission paused");
+  }
+
+  const auto mid_ads = sched.lora_adapters_state();
+  check(mid_ads.size() == 1 && std::fabs(mid_ads[0].scale - 1.0f) < 1e-6f,
+        "R3 P2-1: primary /v1/lora state stays at 1.0 until every replica commits");
+
+  int chat_status = 0;
+  std::thread chat_th([&] {
+    json req = {{"model", "r3-sleep-lora"},
+                {"messages", json::array({{{"role", "user"}, {"content", "wake up cleanly"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0}};
+    chat_status = api.chat(req.dump()).reply.status;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  {
+    std::lock_guard lk(hook_mu);
+    release_rep1 = true;
+  }
+  hook_cv.notify_all();
+  lora_th.join();
+  chat_th.join();
+
+  check(lora_st == vx::serve::LoraScaleStatus::Ok, "R3 P1-01: concurrent LoRA batch succeeds");
+  check(chat_status == 200, "R3 P1-01: request arriving while sleeping + LoRA paused wakes and returns 200 (not 503)");
+  check(std::fabs(b0->lora_adapters_state()[0].scale - 0.4f) < 1e-6f &&
+            std::fabs(b1->lora_adapters_state()[0].scale - 0.4f) < 1e-6f &&
+            std::fabs(sched.lora_adapters_state()[0].scale - 0.4f) < 1e-6f,
+        "R3 P1-01/P2-1: both replicas and published primary state converge to 0.4");
+
+  sched.request_sleep();
+  const auto sleep2_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!(b0->sleeping() && b1->sleeping()) && std::chrono::steady_clock::now() < sleep2_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(b0->sleeping() && b1->sleeping(), "R4 P1-01: both replicas re-entered sleeping state");
+  {
+    std::lock_guard lk(hook_mu);
+    rep1_in_hook = false;
+    release_rep1 = false;
+  }
+  vx::serve::LoraScaleStatus lora_st2 = vx::serve::LoraScaleStatus::NotFound;
+  std::thread lora_th2([&] {
+    lora_st2 = sched.set_lora_scales_batch({{"shared_lora", 0.7f}});
+  });
+  {
+    std::unique_lock lk(hook_mu);
+    check(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return rep1_in_hook; }),
+          "R4 P1-01: replica 1 entered second LoRA scale hook");
+  }
+  sched.request_wake();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  {
+    std::lock_guard lk(hook_mu);
+    release_rep1 = true;
+  }
+  hook_cv.notify_all();
+  lora_th2.join();
+  check(lora_st2 == vx::serve::LoraScaleStatus::Ok, "R4 P1-01: second concurrent LoRA batch succeeds");
+  const auto wake_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((b0->sleeping() || b1->sleeping()) && std::chrono::steady_clock::now() < wake_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(!b0->sleeping() && !b1->sleeping(),
+        "R4 P1-01: explicit request_wake() arriving during LoRA pause wakes BOTH replicas cleanly (never lost)");
+  sched.stop();
+}
+
+void test_pr48_r3_lora_post_mutation_throw_and_fault_latch() {
+  struct MutateThenThrowLoraBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::atomic<bool> throw_on_apply{false};
+    std::atomic<bool> throw_on_rollback{false};
+    std::atomic<int> prefill_calls{0};
+    float original_scale = 1.0f;
+    explicit MutateThenThrowLoraBackend(const vx::serve::MockConfig& mc)
+        : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      prefill_calls.fetch_add(1, std::memory_order_acq_rel);
+      inner->prefill(items);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override { return inner->lora_adapters_state(); }
+    std::string lora_json() const override { return inner->lora_json(); }
+    bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+      const bool is_rb = (std::fabs(scale - original_scale) < 1e-6f);
+      if (is_rb && throw_on_rollback.load(std::memory_order_acquire)) {
+        throw std::runtime_error("simulated rollback runtime_error");
+      }
+      const bool ok = inner->set_lora_scale(name_or_idx, scale);
+      if (!is_rb && throw_on_apply.load(std::memory_order_acquire)) {
+        throw std::runtime_error("simulated post-mutation runtime_error");
+      }
+      return ok;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+
+  {
+    auto b0 = vx::serve::make_mock_backend(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R3 P1-04A: post-mutation runtime_error returns Faulted status");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(sched.lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R3 P1-04A: BOTH replica 0 and failing replica 1 rolled back cleanly to 1.0");
+    check(!sched.backend_faulted(),
+          "R3 P1-04A: verified rollback keeps healthy replicas unfaulted");
+    b1->throw_on_apply.store(false, std::memory_order_release);
+    const auto st2 = sched.set_lora_scales_batch({{"shared_lora", 0.5f}});
+    check(st2 == vx::serve::LoraScaleStatus::Ok &&
+              std::fabs(b0->lora_adapters_state()[0].scale - 0.5f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 0.5f) < 1e-6f,
+          "R3 P1-04A: subsequent LoRA update succeeds atomically across both replicas");
+    sched.stop();
+  }
+
+  {
+    auto b = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b->throw_on_apply.store(true, std::memory_order_release);
+    b->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b, sc);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted && sched.backend_faulted(),
+          "R3 P1-04B: unrecoverable rollback failure latches backend_faulted() even on plain runtime_error");
+    sched.stop();
+  }
+
+  {
+    auto b0 = vx::serve::make_mock_backend(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    b1->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r3-lora-isolate";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R3 P1-04C: multi-replica rollback failure returns Faulted");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R3 P1-04C: healthy replica 0 rolled back cleanly to 1.0");
+
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r3-lora-isolate"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "hello " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
+      check(api.chat(req.dump()).reply.status == 200, "R3 P1-04C: healthy replica 0 serves request cleanly");
+    }
+    check(b1->prefill_calls.load(std::memory_order_acquire) == 0,
+          "R3 P1-04C: fault-latched replica 1 received ZERO requests after rollback failure");
+    sched.stop();
+  }
+
+  {
+    auto b0 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b0->throw_on_apply.store(true, std::memory_order_release);
+    b0->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r4-primary-lora-fail";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R4 P1-03D: primary rollback failure returns Faulted");
+    check(std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R4 P1-03D: healthy replica 1 was never mutated and stays at 1.0");
+    const auto pub_ads = sched.lora_adapters_state();
+    const auto pub_j = json::parse(sched.lora_json());
+    check(pub_ads.size() == 1 && std::fabs(pub_ads[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(pub_j["adapters"][0]["scale"].get<double>() - 1.0) < 1e-6,
+          "R4 P1-03D: published primary lora_adapters_state()/lora_json() preserve clean 1.0 (NOT polluted with failed 0.0)");
+
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r4-primary-lora-fail"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "primary fail " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
+      check(api.chat(req.dump()).reply.status == 200, "R4 P1-03D: healthy replica 1 serves cleanly");
+    }
+    check(b0->prefill_calls.load(std::memory_order_acquire) == 0 &&
+              b1->prefill_calls.load(std::memory_order_acquire) == 6,
+          "R4 P1-03D: fault-latched primary received 0 requests; healthy replica 1 served all 6");
+    sched.stop();
+  }
+
+  {
+    auto b0 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b0->throw_on_rollback.store(true, std::memory_order_release);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r5-primary-comp-rb-fail";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R5 P1-2E: compensating primary rollback failure returns Faulted");
+    check(std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R5 P1-2E: healthy replica 1 rolled back cleanly to 1.0");
+    const auto pub_ads = sched.lora_adapters_state();
+    const auto pub_j = json::parse(sched.lora_json());
+    check(pub_ads.size() == 1 && std::fabs(pub_ads[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(pub_j["adapters"][0]["scale"].get<double>() - 1.0) < 1e-6,
+          "R5 P1-2E: published primary lora_adapters_state()/lora_json() stay at 1.0 (NEVER leak uncommitted 0.0)");
+
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r5-primary-comp-rb-fail"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "comp fail " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
+      check(api.chat(req.dump()).reply.status == 200, "R5 P1-2E: healthy replica 1 serves cleanly");
+    }
+    check(b0->prefill_calls.load(std::memory_order_acquire) == 0 &&
+              b1->prefill_calls.load(std::memory_order_acquire) == 6,
+          "R5 P1-2E: fault-latched primary received 0 requests; healthy replica 1 served all 6");
+    sched.stop();
+  }
+}
+
+void test_pr48_r4_prefix_compat_hash_chunk_max() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_r4_chunk_compat";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+  } guard{cache_dir};
+
+  struct DoneSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    bool on_tokens(const int32_t*, size_t) override { return true; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.eos_after = 2;
+  mc.max_slots = 2;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.page_tokens = 32;
+  mc.kv_pool_pages = 16;
+  mc.salt = 0x4842ULL;
+
+  std::vector<int32_t> prompt(96);
+  for (int i = 0; i < 96; ++i) prompt[static_cast<size_t>(i)] = 15 + i;
+
+  uint64_t hash_4096 = 0;
+  uint64_t hash_1024 = 0;
+
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 4096;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    hash_4096 = sched.prefix_compat_hash();
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->fin != vx::serve::Finish::Error && sched.stats().radix_disk_writes >= 1,
+          "R4 P1-02A: saved L3 checkpoint under prefill_chunk_max=4096");
+    sched.stop();
+  }
+
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 4096;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    check(sched.prefix_compat_hash() == hash_4096,
+          "R4 P1-02A: matching chunk_max=4096 reproduces identical prefix_compat_hash()");
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->u.reused == 96 && sched.stats().radix_l3_hits >= 1,
+          "R4 P1-02A: matching chunk_max=4096 hits L3 checkpoint cleanly");
+    sched.stop();
+  }
+
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 1024;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    hash_1024 = sched.prefix_compat_hash();
+    check(hash_4096 != 0 && hash_1024 != 0 && hash_4096 != hash_1024,
+          "R4 P1-02A: Scheduler::prefix_compat_hash() differs between chunk_max=4096 and chunk_max=1024");
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->u.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "R4 P1-02A: restart with chunk_max=1024 rejected chunk_max=4096 L3 checkpoint");
+    sched.stop();
+  }
+}
+
+void test_pr48_r5_exact_prompt_reuse_only_for_pf_far() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_r5_pf_far_exact_reuse";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+  } guard{cache_dir};
+
+  struct CollectSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    std::vector<int32_t> out_toks;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::lock_guard lk(mu);
+      out_toks.insert(out_toks.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 1024;
+  mc.max_rows = 4;
+  mc.page_tokens = 32;
+  mc.kv_pool_pages = 64;
+  mc.salt = 0x4851ULL;
+  mc.exact_prompt_reuse_only = true;
+
+  std::vector<int32_t> p_a(256);
+  for (int i = 0; i < 256; ++i) p_a[static_cast<size_t>(i)] = 20 + (i % 100);
+
+  std::vector<int32_t> p_b(p_a.begin(), p_a.begin() + 64);
+  for (int i = 0; i < 32; ++i) p_b.push_back(250 + i);
+
+  std::vector<int32_t> p_c = p_a;
+  for (int i = 0; i < 64; ++i) p_c.push_back(300 + i);
+
+  auto submit_one = [](vx::serve::Scheduler& sched, const std::vector<int32_t>& prompt, int shared_pfx = 0) {
+    auto sk = std::make_shared<CollectSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.shared_prefix = shared_pfx;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    return sk;
+  };
+
+  std::vector<int32_t> gen_a;
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 2;
+    sc.max_snapshots = 4;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 32;
+    sc.prefill_chunk_max = 64;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+
+    auto r_a = submit_one(sched, p_a, /*shared_pfx=*/64);
+    check(r_a->done && r_a->fin != vx::serve::Finish::Error && r_a->u.reused == 0,
+          "R5 P1-1: cold chunked prompt A completes cleanly");
+    gen_a = r_a->out_toks;
+    const auto st_a_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto st_a = sched.stats();
+    while (st_a.radix_nodes < 1 && std::chrono::steady_clock::now() < st_a_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      st_a = sched.stats();
+    }
+    check(st_a.radix_nodes == 1 && st_a.parked == 0,
+          "R5 P1-1: only 1 full-prompt radix node saved (0 intermediate chunk nodes, 0 shared partial nodes, 0 parked slots)");
+
+    auto r_b = submit_one(sched, p_b);
+    check(r_b->done && r_b->u.reused == 0,
+          "R5 P1-1: shorter prompt B sharing prefix with A gets ZERO partial reuse");
+
+    auto r_c = submit_one(sched, p_c);
+    check(r_c->done && r_c->u.reused == 0,
+          "R5 P1-1: longer prompt C extending A gets ZERO prefix reuse");
+
+    auto r_a2 = submit_one(sched, p_a);
+    check(r_a2->done && r_a2->u.reused == 256 && r_a2->out_toks == gen_a,
+          "R5 P1-1: exact full-prompt repeat A' hits cache (reused == 256)");
+
+    std::vector<int32_t> p_d = p_a;
+    p_d.insert(p_d.end(), gen_a.begin(), gen_a.end());
+    auto r_d = submit_one(sched, p_d);
+    check(r_d->done && r_d->u.reused == 0,
+          "R5 P1-1: post-decode continuation prompt D gets ZERO reuse (no parked post-decode state)");
+
+    sched.stop();
+  }
+
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 2;
+    sc.max_snapshots = 4;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 32;
+    sc.prefill_chunk_max = 64;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+
+    std::vector<int32_t> p_b_novel(p_a.begin(), p_a.begin() + 64);
+    for (int i = 0; i < 32; ++i) p_b_novel.push_back(400 + i);
+    auto r_bn = submit_one(sched, p_b_novel);
+    check(r_bn->done && r_bn->u.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "R5 P1-1: cold restart rejects partial prefix L3 reuse for different-length prompt");
+
+    auto r_a_l3 = submit_one(sched, p_a);
+    check(r_a_l3->done && r_a_l3->u.reused == 256 && sched.stats().radix_l3_hits >= 1,
+          "R5 P1-1: cold restart hits L3 cleanly for exact full-prompt match A");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1643,6 +3403,19 @@ int main() {
   test_v050_m3_hicache_radix_l2_l3();
   test_v050_m4_async_cpu_overlap();
   test_v050_m6_lora_and_model_hotswap();
+  test_pr48_p0_01_prefix_disk_cache_ownership();
+  test_pr48_p1_03_no_reuse_blocks_shared_prefix_and_lcp();
+  test_pr48_p1_05_l3_promotion_respects_ram_cap();
+  test_pr48_p1_08_lora_conflict_while_active();
+  test_pr48_p1_12_draft_explicit_zero();
+  test_pr48_p1_15_anthropic_stream_input_and_cache_tokens();
+  test_pr48_r2_l1_to_l2_eviction_respects_ram_cap();
+  test_pr48_r2_atomic_lora_batch_and_multireplica();
+  test_pr48_r2_ko_en_penalty_force_propagation();
+  test_pr48_r3_sleep_lora_concurrent_request();
+  test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
+  test_pr48_r4_prefix_compat_hash_chunk_max();
+  test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

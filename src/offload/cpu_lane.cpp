@@ -469,7 +469,8 @@ bool CpuLane::accepts(uint32_t type, Role role) {
   return cpu::fast_gu(type) || cpu::fast_down(type) || quant::dequant_supported(type);  // a fast kernel or the scalar one
 }
 
-int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const {
+int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
+                           bool allow_hobbit_q4) const {
   if (layer < 0 || static_cast<size_t>(layer) >= L_.size() || expert < 0 || expert >= E_ || T < 0)
     fail("cpu_lane: compute_chunk out of bounds (layer={}, expert={}, T={})", layer, expert, T);
   LayerFmt f = L_[static_cast<size_t>(layer)];
@@ -477,7 +478,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     fail("cpu_lane: compute_chunk chunk={} out of bounds [0, {})", chunk, f.nc);
   HostExpert he = ex_[static_cast<size_t>(layer) * E_ + expert];
   if (live_) he.blob = live_[static_cast<size_t>(layer) * E_ + expert].load(std::memory_order_acquire);  // S5 tier
-  if (cfg_.hobbit_q4 && he.hobbit_q4_blob && (H_ % 32) == 0 && (FF_ % 32) == 0) {
+  if (allow_hobbit_q4 && cfg_.hobbit_q4 && he.hobbit_q4_blob && (H_ % 32) == 0 && (FF_ % 32) == 0) {
     he.blob = he.hobbit_q4_blob;
     he.r4_codes = nullptr;
     he.r4_hdr = nullptr;
@@ -700,7 +701,8 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
         std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, v_.x(a, rows[r].row), sizeof(float) * H_);
       }
       // partial rows of this chunk: partial(a, j, r, c) for r = 0..T-1, stride NC * H between rows
-      const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data());
+      const bool allow_hobbit = (it->flags & kItemFlagHobbitLow4) != 0u;
+      const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data(), allow_hobbit);
       if (cfg_.sim_ram_gbs > 0) {
         const LayerFmt& lf_mc = L_[it->layer];
         const double ch_bytes = static_cast<double>(lf_mc.blob) / std::max(1, lf_mc.nc);
@@ -1042,7 +1044,8 @@ bool CpuLane::try_dq(Worker* w) {
           static_cast<size_t>(q->layer) >= L_.size() || q->expert < 0 || q->expert >= E_)
         fail("cpu_lane: dq slot out of range (ch={}, nch={}, layer={}, expert={})", ch, nch, q->layer, q->expert);
       std::memcpy(w->xbuf.data(), dq_.x + static_cast<size_t>(best) * H_, sizeof(float) * H_);
-      compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data());
+      const bool allow_hobbit = (q->flags & static_cast<uint32_t>(kItemFlagHobbitLow4)) != 0u;
+      compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data(), allow_hobbit);
       bump(w->st.dq_busy_us, now_us() - t0);
       bump(w->st.dq_chunks, uint64_t{1});
       maybe_delay(w);  // a late producer: its done word arrives after the carry looked

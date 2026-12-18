@@ -206,6 +206,44 @@ inline int extract_chain_tokens(const DraftTree& t, std::array<int32_t, 48>& out
   return n;
 }
 
+// Build a standalone linear DraftTree from a SuffixMatch with full TreeBuilder invariants
+// (parent.children, parent.order, nd.pruned=false, and t.inclusion populated for every drafted node).
+inline DraftTree build_suffix_draft_tree(int32_t root_token, int32_t root_pos, const SuffixMatch& sm,
+                                         double step_q = 0.96) {
+  DraftTree t;
+  t.root_pos = root_pos;
+  DraftNode root;
+  root.token = root_token;
+  root.parent = -1;
+  root.depth = 0;
+  root.id = 0;
+  root.path_q = 1.0;
+  root.kind = ProposalMode::Deterministic;
+  root.expanded = (sm.len > 0);
+  t.nodes.push_back(std::move(root));
+  double pq = 1.0;
+  for (int c = 0; c < sm.len; ++c) {
+    const int32_t parent_idx = c;
+    const int32_t node_idx = c + 1;
+    pq *= step_q;
+    t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+    t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+    t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+    DraftNode nd;
+    nd.token = sm.toks[static_cast<size_t>(c)];
+    nd.parent = parent_idx;
+    nd.depth = node_idx;
+    nd.id = node_idx;
+    nd.path_q = pq;
+    nd.kind = ProposalMode::Deterministic;
+    nd.pruned = false;
+    nd.expanded = false;
+    t.nodes.push_back(std::move(nd));
+    t.inclusion.push_back(node_idx);
+  }
+  return t;
+}
+
 inline int target_bucket_of_rows(int rows) {
   if (rows <= 1) return 1;
   if (rows <= 2) return 2;
@@ -223,7 +261,7 @@ inline bool env_suffix_cross_req() {
   return v;
 }
 
-// v0.5.0 M1 — Suffix Decoding 2.0 (Arctic Inference-style O(1) Hashed 256K Suffix Pool):
+// Suffix Decoding 2.0 (Arctic Inference-style O(1) Hashed 256K Suffix Pool):
 // - Indexes up to 262,144 tokens across active 64K prompts AND cross-request history (~3.25 MB RAM, lazy-allocated).
 // - O(1) 3-gram hash lookup (<= 32 hops, < 2 us per step regardless of prompt length).
 // - Strict owner tagging (slot + generation) prevents continuation bleed across request boundaries or reused slots.
@@ -244,12 +282,13 @@ class SharedSuffixPool {
     if (!owner_.empty()) std::fill(owner_.begin(), owner_.end(), 0u);
     slot_synced_gen_.clear();
     slot_synced_len_.clear();
+    slot_synced_shareable_.clear();
   }
 
-  static uint32_t pack_owner(int slot, uint64_t gen) noexcept {
-    const uint32_t g23 = static_cast<uint32_t>(gen & 0x7FFFFFull);
+  static uint32_t pack_owner(int slot, uint64_t gen, bool shareable = true) noexcept {
+    const uint32_t g22 = static_cast<uint32_t>(gen & 0x3FFFFFull);
     const uint32_t s8 = static_cast<uint32_t>(slot & 0xFF);
-    return (g23 << 9) | (s8 << 1) | 1u;
+    return (g22 << 10) | (s8 << 2) | (shareable ? 2u : 0u) | 1u;
   }
 
   static uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
@@ -270,11 +309,11 @@ class SharedSuffixPool {
     head_.assign(kHashSize, 0);
   }
 
-  void ingest(int slot, uint64_t gen, const int32_t* toks, size_t n) {
+  void ingest(int slot, uint64_t gen, const int32_t* toks, size_t n, bool shareable = true) {
     if (!toks || n == 0) return;
     ensure_alloc();
     if (write_pos_ > 0x70000000) clear();
-    const uint32_t own = pack_owner(slot, gen);
+    const uint32_t own = pack_owner(slot, gen, shareable);
     for (size_t i = 0; i < n; ++i) {
       const int32_t tk = toks[i];
       if (tk < 0) continue;
@@ -296,29 +335,33 @@ class SharedSuffixPool {
   }
 
   // Ensures `hist` for `(slot, gen)` has been ingested into the pool (handles Radix/snapshot restores transparently).
-  void sync_slot_history(int slot, uint64_t gen, const std::vector<int32_t>& hist) {
+  void sync_slot_history(int slot, uint64_t gen, const std::vector<int32_t>& hist, bool shareable = true) {
     if (slot < 0 || hist.empty()) return;
     const size_t sidx = static_cast<size_t>(slot);
     if (sidx >= slot_synced_gen_.size()) {
       slot_synced_gen_.resize(sidx + 1, 0ull);
       slot_synced_len_.resize(sidx + 1, 0u);
+      slot_synced_shareable_.resize(sidx + 1, 1u);
     }
-    if (slot_synced_gen_[sidx] != gen || hist.size() < slot_synced_len_[sidx]) {
+    const uint8_t sh_u8 = shareable ? 1u : 0u;
+    if (slot_synced_gen_[sidx] != gen || slot_synced_shareable_[sidx] != sh_u8 || hist.size() < slot_synced_len_[sidx]) {
       slot_synced_gen_[sidx] = gen;
       slot_synced_len_[sidx] = 0;
+      slot_synced_shareable_[sidx] = sh_u8;
     }
     const size_t have = slot_synced_len_[sidx];
     if (hist.size() > have) {
       // Cap initial single-shot ingest to last 65,536 tokens so ultra-long prompts stay bounded in <0.6 ms.
       const size_t start = (have == 0 && hist.size() > 65536u) ? (hist.size() - 65536u) : have;
-      ingest(slot, gen, hist.data() + start, hist.size() - start);
+      ingest(slot, gen, hist.data() + start, hist.size() - start, shareable);
       slot_synced_len_[sidx] = hist.size();
     }
   }
 
   SuffixMatch query(int slot, uint64_t gen, const std::vector<int32_t>& hist,
                     const int32_t* chain, int chain_len, int max_ext, int vocab, int32_t eos_tok,
-                    int min_m = 3, bool allow_cross_req = true, bool adaptive_len = true) const {
+                    int min_m = 3, bool allow_cross_req = true, bool adaptive_len = true,
+                    bool my_shareable = true) const {
     SuffixMatch res;
     if (max_ext <= 0 || ring_.empty() || write_pos_ < 4) return res;
     const int capped_ext = std::min(max_ext, static_cast<int>(res.toks.size()));
@@ -336,7 +379,7 @@ class SharedSuffixPool {
     for (int i = 0; i < c_take; ++i) q[static_cast<size_t>(qlen++)] = chain[chain_len - c_take + i];
     if (qlen < req_min_m) return res;
 
-    const uint32_t my_own = pack_owner(slot, gen);
+    const uint32_t my_own = pack_owner(slot, gen, my_shareable);
     const int32_t min_valid = std::max<int32_t>(1, write_pos_ - static_cast<int32_t>(kRingSize) + kMaxMatchLen + 4);
     const uint32_t h = hash3(q[static_cast<size_t>(qlen - 3)], q[static_cast<size_t>(qlen - 2)], q[static_cast<size_t>(qlen - 1)]);
 
@@ -351,7 +394,7 @@ class SharedSuffixPool {
       const uint32_t pidx = static_cast<uint32_t>(p) & kRingMask;
       const int32_t next_p = prev_[pidx];
       const uint32_t own = owner_[pidx];
-      if (own != 0u && (allow_cross_req || own == my_own) && p + 1 <= write_pos_) {
+      if (own != 0u && (own == my_own || (allow_cross_req && (own & 2u) != 0u)) && p + 1 <= write_pos_) {
         const uint32_t nidx = static_cast<uint32_t>(p + 1) & kRingMask;
         if (owner_[nidx] == own && ring_[pidx] == q[static_cast<size_t>(qlen - 1)]) {
           const uint32_t p1 = static_cast<uint32_t>(p - 1) & kRingMask;
@@ -412,6 +455,7 @@ class SharedSuffixPool {
   std::vector<int32_t> head_;
   std::vector<uint64_t> slot_synced_gen_;
   std::vector<size_t> slot_synced_len_;
+  std::vector<uint8_t> slot_synced_shareable_;
 };
 
 }  // namespace vx::spec

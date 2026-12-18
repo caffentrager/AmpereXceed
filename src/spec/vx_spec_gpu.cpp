@@ -55,6 +55,8 @@
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 #include "offload/ssd_regime.h"
+#include "quant/nvfp4.h"
+#include "spec/adaptive_relax.h"
 #include "spec/tree.h"
 #include "spec/gold_verify_input.h"
 
@@ -872,6 +874,8 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   std::vector<SamplerState> states(N);
   std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose/domain rule over each request's answer
   for (size_t i = 0; i < N; ++i) prose[i].sync_prompt_think(prompts[i]);
+  std::vector<AdaptiveRelaxState> adaptive_relax(N);
+  const bool adapt_relax_on = cfg.relaxed() && base_greedy && !cfg.grammar;
   auto eff_relax_for = [&](size_t idx) -> float {
     if (!cfg.relaxed()) return 0.f;
     if (cfg.relax_domain && cfg.prose) {
@@ -929,12 +933,21 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<const SamplerConfig*> lc;
     std::vector<const SamplerState*> ls;
     std::vector<Decider*> ld;
-    for (size_t i : live) {
+    std::vector<float> domain_base_r(live.size(), 0.f);
+    std::vector<float> eff_r(live.size(), 0.f);
+    std::vector<uint8_t> item_plain_greedy(live.size(), 0);
+    for (size_t k = 0; k < live.size(); ++k) {
+      const size_t i = live[k];
       lr.push_back(rs[i]);
       lroots.push_back(roots[i]);
       lp.push_back(pol);
       lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      lp.back().relax_r = eff_relax_for(i);
+      domain_base_r[k] = eff_relax_for(i);
+      eff_r[k] = (adapt_relax_on && domain_base_r[k] > 0.f)
+                     ? adaptive_relax[i].effective_relax_r(domain_base_r[k])
+                     : domain_base_r[k];
+      lp.back().relax_r = eff_r[k];
+      item_plain_greedy[k] = (plain_greedy || (base_greedy && !(eff_r[k] > 0.f))) ? 1 : 0;
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
@@ -959,13 +972,14 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<VerifyItem> items;
     for (size_t k = 0; k < live.size(); ++k) {
       if (prose_trace) (*prose_trace)[live[k]].push_back(cfg.prose && prose[live[k]].prose() ? 1 : 0);
-      const bool use_ds = dsampler && !plain_greedy && device_sampler_supports(cfg);
-      items.push_back({lr[k], &trees[k], !plain_greedy && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
+      const bool pg = item_plain_greedy[k] != 0;
+      const bool use_ds = dsampler && !pg && device_sampler_supports(cfg);
+      items.push_back({lr[k], &trees[k], !pg && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
       if (use_ds) {  // walk on the device with this request's sampler and Philox seed
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
         decs[live[k]].philox_seed(&items.back().seed);
-        if (cfg.relaxed()) items.back().relax_r = eff_relax_for(live[k]);
+        if (cfg.relaxed()) items.back().relax_r = eff_r[k];
       }
     }
     const VerifyOut vo = se.verify(items);
@@ -973,6 +987,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<std::vector<int32_t>> paths;
     std::vector<int32_t> finals;
     for (size_t k = 0; k < live.size(); ++k) {
+      const bool pg = item_plain_greedy[k] != 0;
       DraftTree& t = trees[k];
       for (size_t v = 1; v < t.nodes.size(); ++v)
         if (!t.nodes[v].pruned && vo.nodes[k][v].pruned) t.prune(static_cast<int32_t>(v));
@@ -980,7 +995,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       const SamplerState& base_st = states[live[k]];
       const TargetFn tgt = [&](int32_t v) -> const Dist& {
         const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
-        if (plain_greedy) {
+        if (pg) {
           if (ro.argmax < 0) fail_request(-1, "sampler: every token is masked");
           pd[static_cast<size_t>(v)] = point_mass(ro.argmax);
         } else {  // node state = committed + root + the path to v
@@ -993,11 +1008,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         return pd[static_cast<size_t>(v)];
       };
       AcceptResult ar;
+      int win_relaxed = 0;
       const bool dev_walk_done = items[k].cfg && vo.walk[k].done;
       const bool dev_walk_host_fb = items[k].cfg && !vo.walk[k].done && (vo.walk[k].flags & exec::kVerifyHost) != 0 &&
                                     !vo.nodes[k].empty() && !vo.nodes[k][0].logits.empty();
-      if (!plain_greedy && cfg.relaxed() && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
-        const double R = static_cast<double>(eff_relax_for(live[k]));
+      if (!pg && eff_r[k] > 0.f && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
+        const double R = static_cast<double>(eff_r[k]);
         ar = verify_relaxed(t, [&](int32_t v) {
           const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
           if (ro.logits.empty()) fail("spec: verify_relaxed requires logits (row {} of item {})", v, k);
@@ -1009,18 +1025,27 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
           apply_mask_and_penalties(z, cfg, st);
           return z;
         }, R, mtp3_ru_override);
+        win_relaxed = ar.rejections;
         out[live[k]].relaxed += ar.rejections;
       } else if (dev_walk_done) {
         const WalkResult& w = vo.walk[k];
         ar.path = w.path;
         for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
         ar.tokens.push_back(w.bonus);
+        win_relaxed = w.relaxed;
         out[live[k]].relaxed += w.relaxed;
       } else if (items[k].cfg && !dev_walk_host_fb) {
         const WalkResult& w = vo.walk[k];
+        if ((w.flags & exec::kVerifyGrammarEnd) != 0)
+          fail_request(lr[k], "sampler: every token is masked");
         fail("spec: the device walk left request {} to the host (flags {})", lr[k], w.flags);
       } else {
         ar = verify_tree(t, tgt, *ld[k]);
+      }
+      const int win_drafted = std::max(0, static_cast<int>(t.nodes.size()) - 1);
+      const int win_accepted = static_cast<int>(ar.path.size());
+      if (adapt_relax_on && domain_base_r[k] > 0.f && win_drafted > 0) {
+        adaptive_relax[live[k]].observe(win_drafted, win_accepted, win_relaxed, eff_r[k]);
       }
       if (stop_ids)
         out[live[k]].eos = limit_accepted_output(ar, static_cast<size_t>(gen) - out[live[k]].tokens.size(), *stop_ids);
@@ -1280,6 +1305,201 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", m.c_str());
     std::fflush(stdout);
   };
+  auto fp16_to_f32 = [](uint16_t h) -> float {
+    const uint32_t sgn = static_cast<uint32_t>(h >> 15) << 31;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t f = 0;
+    if (exp == 0) {
+      if (mant == 0) f = sgn;
+      else {
+        int e = -14;
+        uint32_t m = mant;
+        while ((m & 0x400u) == 0) { m <<= 1; --e; }
+        m &= 0x3ffu;
+        f = sgn | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+      }
+    } else if (exp == 31) {
+      f = sgn | 0x7f800000u | (mant << 13);
+    } else {
+      f = sgn | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.f;
+    std::memcpy(&out, &f, 4);
+    return out;
+  };
+  auto mtp_kv_max_abs = [&](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y, int exact_n_tok) -> double {
+    const int n_shards = se.mtp_shard_count();
+    const int kvh = se.mtp_shard_kv_heads();
+    if (n_shards <= 0 || kvh <= 0 || exact_n_tok < 0 || x.empty() || x.size() != y.size() ||
+        (x.size() % static_cast<size_t>(n_shards)) != 0)
+      return 1e30;
+    const size_t shard_bytes = x.size() / static_cast<size_t>(n_shards);
+    const size_t ix_dim = static_cast<size_t>(std::max(1, mb.hp.indexer_key_length));
+    const int ix_ratio = [&]() {
+      for (int r : mb.hp.compress_ratios) if (r > 0) return r;
+      return 4;
+    }();
+    const size_t rk_bytes = 4u * ix_dim * sizeof(float);
+    const KvMode kv_mode = gpu::resolve_kv_mode(s.cfg);
+    const bool has_qjl = se.mtp_has_k_qjl();
+    const size_t hd = static_cast<size_t>(std::max(1, mb.hp.key_length));
+    const size_t row = static_cast<size_t>(kvh) * hd;
+    if ((kv_mode == KvMode::Int8 || kv_mode == KvMode::K16V8 || kv_mode == KvMode::K8V4) && (row % 64u) != 0)
+      return 1e30;
+    if ((kv_mode == KvMode::Q4 || kv_mode == KvMode::K8V4) && (row % 16u) != 0)
+      return 1e30;
+    if (kv_mode == KvMode::Q4 && has_qjl && (row % 256u) != 0)
+      return 1e30;
+    const KvSliceBytes sl = kv_slice_bytes(kv_mode, 0ULL, static_cast<uint64_t>(row));
+    const size_t qjl_bytes = has_qjl ? static_cast<size_t>(kv_qjl_span_bytes(kv_mode, static_cast<uint64_t>(row))) : 0u;
+    const size_t kv_tok_bytes = static_cast<size_t>(kv_token_dump_bytes(kv_mode, static_cast<uint64_t>(row), has_qjl));
+    const int n_tok = exact_n_tok;
+    const size_t pooled_tot = static_cast<size_t>(n_tok / ix_ratio) * ix_dim * sizeof(float);
+    const size_t expected_shard_bytes = rk_bytes + static_cast<size_t>(n_tok) * kv_tok_bytes + pooled_tot;
+    if (shard_bytes != expected_shard_bytes) return 1e30;
+    double mx = 0.0;
+    constexpr float kE2M1Lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    for (int sh = 0; sh < n_shards; ++sh) {
+      const uint8_t* sx = x.data() + static_cast<size_t>(sh) * shard_bytes;
+      const uint8_t* sy = y.data() + static_cast<size_t>(sh) * shard_bytes;
+      auto cmp_f32 = [&](size_t off, size_t n_floats) -> bool {
+        if (off + n_floats * 4u > shard_bytes) return false;
+        for (size_t i = 0; i < n_floats; ++i) {
+          float fa = 0.f, fb = 0.f;
+          std::memcpy(&fa, sx + off + i * 4u, 4);
+          std::memcpy(&fb, sy + off + i * 4u, 4);
+          if (!std::isfinite(fa) || !std::isfinite(fb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+        }
+        return true;
+      };
+      auto cmp_f16 = [&](size_t off, size_t n_halves) -> bool {
+        if (off + n_halves * 2u > shard_bytes) return false;
+        for (size_t i = 0; i < n_halves; ++i) {
+          uint16_t ha = 0, hb = 0;
+          std::memcpy(&ha, sx + off + i * 2u, 2);
+          std::memcpy(&hb, sy + off + i * 2u, 2);
+          const float fa = fp16_to_f32(ha), fb = fp16_to_f32(hb);
+          if (!std::isfinite(fa) || !std::isfinite(fb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+        }
+        return true;
+      };
+      auto cmp_q8 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 64u) != 0) return false;
+        const size_t sc_cnt = elems / 64u;
+        if (q_off + elems > shard_bytes || s_off + sc_cnt * 2u > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          uint16_t ha = 0, hb = 0;
+          std::memcpy(&ha, sx + s_off + g * 2u, 2);
+          std::memcpy(&hb, sy + s_off + g * 2u, 2);
+          const float sa = fp16_to_f32(ha), sb = fp16_to_f32(hb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 64u; ++j) {
+            const float fa = static_cast<float>(static_cast<int8_t>(sx[q_off + g * 64u + j])) * sa;
+            const float fb = static_cast<float>(static_cast<int8_t>(sy[q_off + g * 64u + j])) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_q4 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 16u) != 0) return false;
+        const size_t q_bytes = elems / 2u;
+        const size_t sc_cnt = elems / 16u;
+        if (q_off + q_bytes > shard_bytes || s_off + sc_cnt > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          const uint8_t sba = sx[s_off + g], sbb = sy[s_off + g];
+          const float sa = (sba == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sba);
+          const float sb = (sbb == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sbb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 16u; ++j) {
+            const size_t eidx = g * 16u + j;
+            const uint8_t ba = sx[q_off + (eidx >> 1)];
+            const uint8_t bb = sy[q_off + (eidx >> 1)];
+            const uint32_t na = (j & 1u) ? ((ba >> 4) & 0xfu) : (ba & 0xfu);
+            const uint32_t nb = (j & 1u) ? ((bb >> 4) & 0xfu) : (bb & 0xfu);
+            const float va = ((na & 8u) ? -kE2M1Lut[na & 7u] : kE2M1Lut[na & 7u]) * sa;
+            const float vb = ((nb & 8u) ? -kE2M1Lut[nb & 7u] : kE2M1Lut[nb & 7u]) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(va) - static_cast<double>(vb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_qjl = [&](size_t qjl_off, size_t n_bytes) -> bool {
+        if (n_bytes == 0u) return true;
+        if ((n_bytes % static_cast<size_t>(kKvQjlBytesPerHead)) != 0 || qjl_off + n_bytes > shard_bytes) return false;
+        const size_t n_heads = n_bytes / static_cast<size_t>(kKvQjlBytesPerHead);
+        for (size_t h = 0; h < n_heads; ++h) {
+          const size_t base = qjl_off + h * static_cast<size_t>(kKvQjlBytesPerHead);
+          uint32_t hamming = 0u;
+          for (size_t w = 0; w < 8u; ++w) {
+            uint32_t wa = 0u, wb = 0u;
+            std::memcpy(&wa, sx + base + w * 4u, 4);
+            std::memcpy(&wb, sy + base + w * 4u, 4);
+            uint32_t xr = wa ^ wb;
+            while (xr) { xr &= (xr - 1u); ++hamming; }
+          }
+          float sa = 0.f, sb = 0.f;
+          std::memcpy(&sa, sx + base + 8u * 4u, 4);
+          std::memcpy(&sb, sy + base + 8u * 4u, 4);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(sa) - static_cast<double>(sb)));
+          if (hamming > 0u) {
+            const double max_s = std::max(std::fabs(static_cast<double>(sa)), std::fabs(static_cast<double>(sb)));
+            const double sign_err = std::max(
+                (static_cast<double>(hamming) / 256.0) * max_s,
+                1e-6 * static_cast<double>(hamming));
+            mx = std::max(mx, sign_err);
+          }
+        }
+        return true;
+      };
+      if (!cmp_f32(0, 4u * ix_dim)) return 1e30;
+      size_t off = rk_bytes;
+      for (int t = 0; t < n_tok; ++t) {
+        const size_t k_off = off;
+        const size_t v_off = k_off + static_cast<size_t>(sl.k_bytes);
+        const size_t ks_off = v_off + static_cast<size_t>(sl.v_bytes);
+        const size_t vs_off = ks_off + static_cast<size_t>(sl.k_scale_bytes);
+        const size_t qjl_off = vs_off + static_cast<size_t>(sl.v_scale_bytes);
+        bool tok_ok = false;
+        switch (kv_mode) {
+          case KvMode::F32:
+            tok_ok = cmp_f32(k_off, row) && cmp_f32(v_off, row);
+            break;
+          case KvMode::F16:
+            tok_ok = cmp_f16(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K32V16:
+            tok_ok = cmp_f32(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K16V8:
+            tok_ok = cmp_f16(k_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::Int8:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::K8V4:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row);
+            break;
+          case KvMode::Q4:
+            tok_ok = cmp_q4(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row) &&
+                     cmp_qjl(qjl_off, qjl_bytes);
+            break;
+        }
+        if (!tok_ok) return 1e30;
+        off += kv_tok_bytes;
+        if (t % ix_ratio == ix_ratio - 1) {
+          if (!cmp_f32(off, ix_dim)) return 1e30;
+          off += ix_dim * sizeof(float);
+        }
+      }
+      if (off != shard_bytes) return 1e30;
+    }
+    return mx;
+  };
   if (prefill_greedy_only) {
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
       const auto& pr = prompts[pi];
@@ -1412,7 +1632,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
                        spec[0].windows ? static_cast<double>(spec[0].rows) / spec[0].windows : 0.0,
                        a == b ? "identical" : "DIFFERS",
                        lg_active ? std::format(" (banned emitted {})", banned_emitted) : ""));
-      if (se.has_drafter()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
+      if (se.has_native_mtp()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
         // flush the spec request's waiting true steps (a draft pass 0 with its next root), then both have run the
         // steps of positions [0, n) with n = committed length
         {
@@ -1423,6 +1643,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           se.draft({rs[0]}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
         const auto ma = se.dump_mtp_state(rs[0]);
+        const int n_mtp_a = se.mtp_committed_tokens(rs[0]);
         se.close_request(rs[0]);
         rs[0] = -1;
         const int r3 = se.open_request();
@@ -1438,16 +1659,18 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           se.draft({r3}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
         const auto mb2 = se.dump_mtp_state(r3);
+        const int n_mtp_b = se.mtp_committed_tokens(r3);
         se.close_request(r3);
         const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
+        const double diff_t1 = (n_mtp_a == n_mtp_b && n_mtp_a == static_cast<int>(hist.size()))
+                                   ? mtp_kv_max_abs(ma, mb2, n_mtp_a)
+                                   : 1e30;
         if (batch_inv) {
-          line(ma == mb2,
-               std::format("{} {}: MTP KV of the spec run vs same-prefix certain T=1 replay: {} ({} B)", names[pi], pname,
-                           ma == mb2 ? "identical" : "DIFFERS", ma.size()));
+          line(ma == mb2 && diff_t1 == 0.0,
+               std::format("{} {}: MTP KV of the spec run vs same-prefix certain T=1 replay: {} ({} B, {} shard(s))",
+                           names[pi], pname, (ma == mb2 && diff_t1 == 0.0) ? "identical" : "DIFFERS/NON-FINITE",
+                           ma.size(), se.mtp_shard_count()));
         } else {
-          std::printf("diag %s %s: MTP KV spec vs T=1 replay in default mode: %s (%zu B)\n", names[pi].c_str(), pname,
-                      ma == mb2 ? "identical" : "differs (non-batch-invariant fast path)", ma.size());
-          std::fflush(stdout);
           std::vector<int> rs_rep;
           const auto spec_rep = gen_spec(se, {pr}, gen, pol, false, &rs_rep, nullptr, nullptr, nullptr, nullptr, false,
                                          nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
@@ -1459,10 +1682,16 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
             se.draft({rs_rep[0]}, {spec_rep[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
           }
           const auto ma_rep = se.dump_mtp_state(rs_rep[0]);
+          const int n_mtp_rep = se.mtp_committed_tokens(rs_rep[0]);
           se.close_request(rs_rep[0]);
-          line(ma == ma_rep && ma.size() == mb2.size() && spec[0].tokens == spec_rep[0].tokens,
-               std::format("{} {}: MTP KV same-batch-shape replay in default mode: {} ({} B)", names[pi], pname,
-                           (ma == ma_rep && ma.size() == mb2.size()) ? "identical" : "DIFFERS", ma.size()));
+          const double diff_rep = (n_mtp_a == n_mtp_rep) ? mtp_kv_max_abs(ma, ma_rep, n_mtp_a) : 1e30;
+          constexpr double kDefaultMtpTol = 5e-3;
+          const bool ok_def = !ma.empty() && ma.size() == mb2.size() && ma.size() == ma_rep.size() &&
+                              spec[0].tokens == spec_rep[0].tokens &&
+                              diff_t1 <= kDefaultMtpTol && diff_rep <= kDefaultMtpTol;
+          line(ok_def,
+               std::format("{} {}: MTP KV default-mode check (vs T=1 max_abs {:.2e}, same-shape replay max_abs {:.2e}, {} B, {} shard(s))",
+                           names[pi], pname, diff_t1, diff_rep, ma.size(), se.mtp_shard_count()));
         }
       }
       if (r1 >= 0) se.close_request(r1);
@@ -1482,6 +1711,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     const auto ref = gen_spec(se, {PX}, gen, pol, false, &ra, nullptr, nullptr, nullptr, nullptr, false,
                               nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
     const auto sref = se.dump_state(ra[0]), mref = se.dump_mtp_state(ra[0]);
+    const int n_mtp_ref = se.mtp_committed_tokens(ra[0]);
     se.close_request(ra[0]);
     const int a = se.open_request();
     if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(a, lg_px);
@@ -1501,13 +1731,27 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     const auto got = gen_spec(se, {PX}, gen, pol, false, &rb, nullptr, nullptr, nullptr, nullptr, false, &start,
                               nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
     const bool tok_ok = got[0].tokens == ref[0].tokens;
-    const bool st_ok = se.dump_state(rb[0]) == sref, m_ok = se.dump_mtp_state(rb[0]) == mref;
+    const bool st_ok = se.dump_state(rb[0]) == sref;
+    const auto mgot = se.dump_mtp_state(rb[0]);
+    const int n_mtp_got = se.mtp_committed_tokens(rb[0]);
+    const bool m_exact = (mgot == mref);
     const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
-    line(tok_ok && st_ok && (!batch_inv || m_ok),
-         std::format("{} {}: snapshot after {} tokens ({} B, slot {} -> {}) + {}-token turn + {} spec tokens vs one go: tokens {}, state {}, MTP KV {}{}",
+    constexpr double kDefaultMtpTol = 5e-3;
+    const bool has_mtp = se.has_native_mtp();
+    const double m_diff = has_mtp ? ((n_mtp_ref == n_mtp_got) ? mtp_kv_max_abs(mref, mgot, n_mtp_ref) : 1e30) : 0.0;
+    const bool m_ok = !has_mtp
+                          ? (mref.empty() && mgot.empty())
+                          : (batch_inv ? (m_exact && m_diff == 0.0)
+                                       : (!mref.empty() && mref.size() == mgot.size() && m_diff <= kDefaultMtpTol));
+    line(tok_ok && st_ok && m_ok,
+         std::format("{} {}: snapshot after {} tokens ({} B, slot {} -> {}) + {}-token turn + {} spec tokens vs one go: tokens {}, state {}, MTP KV {}",
                      names[pi], spec_pols.front(), P.size(), snap.bytes.size(), a, rb[0], X.size(), gen, tok_ok ? "identical" : "DIFFER",
-                     st_ok ? "identical" : "DIFFERS", m_ok ? "identical" : "DIFFERS",
-                     batch_inv ? "" : (m_ok ? "" : " (informational in default mode)")));
+                     st_ok ? "identical" : "DIFFERS",
+                     !has_mtp ? std::string("none")
+                              : ((m_exact && m_diff == 0.0)
+                                     ? std::string("identical")
+                                     : (batch_inv ? std::string("DIFFERS/NON-FINITE")
+                                                  : std::format("max_abs {:.2e} ({})", m_diff, m_ok ? "within tol" : "EXCEEDS TOL")))));
     se.close_request(rb[0]);
     se.close_request(hold);
     se.close_request(filler);
@@ -1597,7 +1841,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   }
   // 3d. the drafter's rows do not depend on how many rows its pass holds: the root's 8 best children drafted in
   // one pass of 8 rows, then on a fresh request in 8 passes of one row - every logits row bit for bit
-  if (se.has_drafter() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
+  if (se.has_native_mtp() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
     if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.require_batch_invariance) {
       std::printf("skip MTP drafter rows 8-vs-1 bit-identity check (default mode allows non-batch-invariant fast paths)\n");
       std::fflush(stdout);

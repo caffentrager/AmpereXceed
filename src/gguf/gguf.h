@@ -4,7 +4,9 @@
 // only the headers, tensor data is reached through the mapping when it is loaded.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -79,5 +81,74 @@ class ModelFiles {
 };
 
 Shard read_shard(const std::filesystem::path& p, int shard_index);
+
+// Full-content 64-bit hash over 100% of every byte in all shards of `mf` (4-way unrolled 64-bit mixing),
+// used lazily by HiCache L3 compatibility guards for both main models and external drafter files.
+inline uint64_t hash_model_files_content(const ModelFiles& mf) {
+  auto av64 = [](uint64_t x) -> uint64_t {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+  };
+  uint64_t s0 = 0x56584D4643483031ULL;
+  uint64_t s1 = 0x9E3779B97F4A7C15ULL;
+  uint64_t s2 = 0xBF58476D1CE4E5B9ULL;
+  uint64_t s3 = 0x94D049BB133111EBULL;
+  auto feed_u64 = [&](uint64_t v) {
+    s0 = (s0 ^ (v + 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+    s0 ^= s0 >> 29;
+  };
+  auto feed_bytes = [&](const uint8_t* p, size_t n) {
+    size_t i = 0;
+    while (i + 32u <= n) {
+      uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+      std::memcpy(&w0, p + i, 8);
+      std::memcpy(&w1, p + i + 8, 8);
+      std::memcpy(&w2, p + i + 16, 8);
+      std::memcpy(&w3, p + i + 24, 8);
+      s0 = (s0 ^ w0) * 0x9E3779B97F4A7C15ULL;
+      s1 = (s1 ^ w1) * 0xBF58476D1CE4E5B9ULL;
+      s2 = (s2 ^ w2) * 0x94D049BB133111EBULL;
+      s3 = (s3 ^ w3) * 0xD6E8FEB86659FD93ULL;
+      i += 32u;
+    }
+    while (i + 8u <= n) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      s0 = (s0 ^ w) * 0x9E3779B97F4A7C15ULL;
+      i += 8u;
+    }
+    if (i < n) {
+      uint64_t tail = 0;
+      std::memcpy(&tail, p + i, n - i);
+      s1 = (s1 ^ tail ^ (static_cast<uint64_t>(n - i) << 56)) * 0xBF58476D1CE4E5B9ULL;
+    }
+  };
+  feed_u64(static_cast<uint64_t>(mf.shards().size()));
+  for (const auto& sh : mf.shards()) {
+    feed_u64(sh.file_size);
+    feed_u64(sh.data_start);
+    feed_u64(static_cast<uint64_t>(sh.tensors.size()));
+    const uint8_t* ptr = sh.map.data();
+    const uint64_t msz = sh.map.size();
+    if (ptr && msz > 0) {
+      feed_bytes(ptr, static_cast<size_t>(msz));
+    } else if (sh.file_size > 0 && !sh.path.empty()) {
+      std::ifstream in(sh.path, std::ios::binary);
+      std::vector<uint8_t> buf(1u << 20);
+      while (in) {
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) feed_bytes(buf.data(), static_cast<size_t>(got));
+      }
+    }
+  }
+  const uint64_t h = av64(s0 ^ av64(s1 + 0x9E3779B97F4A7C15ULL) ^
+                          av64(s2 + 0xBF58476D1CE4E5B9ULL) ^ av64(s3 + 0x94D049BB133111EBULL));
+  return h ? h : 1ULL;
+}
 
 }  // namespace vx::gguf

@@ -101,6 +101,7 @@ struct TreePolicy {
   double expand_min_path_q = 0.0;  // pre-draw rule (2a): expand a node only if its cumulative q reaches this
   std::shared_ptr<const DepthRule> depth_rule;  // cost-aware depth (deterministic chains; null = off)
   bool prose_now = false;                       // this window's prose flag for depth_rule (the caller's ProseState)
+  bool allow_cross_req_suffix = true;           // privacy gate: false on --no-reuse requests (SharedSuffixPool isolation)
   float relax_r = 0.f;                          // relaxation parameter for closed-loop acceptance gain
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q

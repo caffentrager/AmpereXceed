@@ -10,6 +10,7 @@
 // for reports only. An entry's precision grade is determined by its reference-check measurement (Verdict), not how the
 // kernel was built; an entry nobody has checked is Unverified and stays out of every selection but a verification run.
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -140,6 +141,41 @@ struct Selection {
   bool has_opt_in(std::string_view feat) const;
   bool has_disable(std::string_view feat, bool include_wildcards = true) const;
 };
+
+// Shared eligibility for explicit load-time dense / lm_head requantization (VX_DENSE_RQ / VX_HEAD_RQ),
+// used uniformly by both VRAM budget planning (vram_budget.cpp) and weight loading (engine_impl.cuh).
+inline bool explicit_rq_mode_allowed(const Selection& sel) {
+  return sel.mode == Mode::Default && !sel.require_batch_invariance;
+}
+inline bool explicit_dense_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("dense_rq");
+}
+inline bool explicit_head_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("head_rq");
+}
+
+inline constexpr bool pf_arch_pack_is_ampere() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Automatic pf_hi (single-limb FP16 / INT8 IMMA) promotion in Mode::Default on Ampere+ (sm_80+: A100, CMP 170HX,
+// RTX 30xx/40xx/50xx, H100, B200). Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible,
+// require_batch_invariance, --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70 / pre-Ampere GPUs.
+inline bool pf_hi_auto_default(int cc_major, int cc_minor, const Selection& sel) {
+  if constexpr (!pf_arch_pack_is_ampere()) {
+    (void)cc_major; (void)cc_minor; (void)sel;
+    return false;
+  }
+  if (sel.mode != Mode::Default || sel.require_batch_invariance || sel.verify) return false;
+  if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
+  if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
+  if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
+  return (cc_major * 10 + cc_minor) >= 80;
+}
 
 // Apply parsed ModePreset to Selection (sets mode / fast_preset / lossless_preset and injects un-disabled fast bundle opt-ins).
 void apply_mode_preset(Selection& sel, const ModePreset& preset);

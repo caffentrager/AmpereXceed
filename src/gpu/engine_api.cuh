@@ -42,6 +42,8 @@ void Engine::close() { impl_->close_runtime(); }
 void Engine::begin_close() { impl_->begin_close_runtime(); }
 int Engine::open_request() { return impl_->open_request(); }
 void Engine::close_request(int req) { impl_->close_request_slot(req); }
+void Engine::set_slot_lang_guard(int req, bool on) { impl_->set_slot_lang_guard_code(req, on ? 1 : 0); }
+void Engine::set_slot_lang_guard_code(int req, int32_t code) { impl_->set_slot_lang_guard_code(req, code); }
 int Engine::position(int req) const { return impl_->reqs.at(req).pos; }
 void Engine::set_position(int req, int pos, int last_eos, const std::vector<int32_t>& hist) {
   impl_->set_request_position(req, pos, last_eos, hist);
@@ -269,7 +271,7 @@ bool Engine::set_lora_scale(const std::string& name_or_idx, float scale) {
 }
 
 std::vector<lora::AdapterInfo> Engine::lora_adapters() const {
-  return impl_->lora_set.adapters();
+  return impl_->lora_adapters();
 }
 
 }  // namespace vx::gpu

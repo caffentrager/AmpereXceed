@@ -13,6 +13,7 @@
 #include <format>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "serve/backend.h"
@@ -76,6 +77,70 @@ class PrefixDiskCache {
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   }
 
+  static bool is_owned_cache_filename(std::string_view fname, uint64_t* hex_out = nullptr) {
+    constexpr std::string_view kPrefix = "vx_pfx_";
+    constexpr std::string_view kSuffix = ".vxp";
+    if (fname.size() != 27) return false;
+    if (fname.substr(0, kPrefix.size()) != kPrefix) return false;
+    if (fname.substr(23, kSuffix.size()) != kSuffix) return false;
+    uint64_t val = 0;
+    for (size_t i = kPrefix.size(); i < kPrefix.size() + 16; ++i) {
+      const char ch = fname[i];
+      uint64_t d = 0;
+      if (ch >= '0' && ch <= '9') d = static_cast<uint64_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') d = static_cast<uint64_t>(10 + (ch - 'a'));
+      else return false;
+      val = (val << 4) | d;
+    }
+    if (hex_out) *hex_out = val;
+    return true;
+  }
+
+  bool verify_owned_cache_file(const std::filesystem::path& p, uint64_t* file_bytes_out = nullptr,
+                               uint64_t* ts_out = nullptr, uint64_t* token_hash_out = nullptr) const {
+    try {
+      std::error_code ec;
+      const auto st = std::filesystem::symlink_status(p, ec);
+      if (ec || st.type() != std::filesystem::file_type::regular) return false;
+      const auto u8fn = p.filename().u8string();
+      const std::string fname(reinterpret_cast<const char*>(u8fn.data()), u8fn.size());
+      uint64_t fname_hash = 0;
+      if (!is_owned_cache_filename(fname, &fname_hash)) return false;
+
+      ec.clear();
+      const uint64_t file_size = std::filesystem::file_size(p, ec);
+      if (ec || file_size < sizeof(Header)) return false;
+
+      std::ifstream in(p, std::ios::binary);
+      if (!in) return false;
+      Header hdr{};
+      in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+      if (!in.good()) return false;
+      if (std::memcmp(hdr.magic, kMagic, 8) != 0) return false;
+      if (hdr.token_hash != fname_hash) return false;
+      if (hdr.compat_hash == 0) return false;
+      if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 22)) return false;
+      if (hdr.n_logits > (1u << 22)) return false;
+      if (hdr.blob_bytes == 0 || hdr.blob_bytes > (4ULL << 30)) return false;
+
+      const uint64_t expected_size = sizeof(Header) + static_cast<uint64_t>(hdr.n_tokens) * 4ULL +
+                                     static_cast<uint64_t>(hdr.n_logits) * 4ULL + hdr.blob_bytes;
+      if (file_size != expected_size) return false;
+
+      std::vector<int32_t> toks(hdr.n_tokens);
+      in.read(reinterpret_cast<char*>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
+      if (!in.good()) return false;
+      if (hash_tokens(toks, static_cast<PrefillPath>(hdr.prefill_path)) != hdr.token_hash) return false;
+
+      if (file_bytes_out) *file_bytes_out = file_size;
+      if (ts_out) *ts_out = hdr.timestamp_us;
+      if (token_hash_out) *token_hash_out = hdr.token_hash;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+
   std::string path_for(uint64_t token_hash) const {
     if (dir_.empty()) return {};
     return (std::filesystem::path(dir_) / std::format("vx_pfx_{:016x}.vxp", token_hash)).string();
@@ -85,6 +150,7 @@ class PrefixDiskCache {
   std::string save(uint64_t compat_hash, const std::vector<int32_t>& tokens, PrefillPath path,
                    const std::vector<float>& logits, bool shared, const std::vector<uint8_t>& blob) {
     if (!enabled() || compat_hash == 0 || tokens.empty() || blob.empty()) return {};
+    if (tokens.size() > (1u << 22) || logits.size() > (1u << 22) || blob.size() > (4ULL << 30)) return {};
     try {
       std::error_code ec;
       std::filesystem::create_directories(dir_, ec);
@@ -127,11 +193,28 @@ class PrefixDiskCache {
         }
       }
       // Replace existing file atomically (on Windows rename fails if target exists unless removed first).
-      std::filesystem::remove(final_p, ec);
+      // Refuse to delete or overwrite any existing file/symlink that is not a verified owned cache file.
+      std::error_code st_ec;
+      const auto st = std::filesystem::symlink_status(final_p, st_ec);
+      if (st.type() != std::filesystem::file_type::not_found) {
+        if (st_ec || st.type() != std::filesystem::file_type::regular || !verify_owned_cache_file(final_p)) {
+          std::error_code rm_ec;
+          std::filesystem::remove(tmp_p, rm_ec);
+          return {};
+        }
+        ec.clear();
+        std::filesystem::remove(final_p, ec);
+        if (ec) {
+          std::error_code rm_ec;
+          std::filesystem::remove(tmp_p, rm_ec);
+          return {};
+        }
+      }
       ec.clear();
       std::filesystem::rename(tmp_p, final_p, ec);
       if (ec) {
-        std::filesystem::remove(tmp_p, ec);
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_p, rm_ec);
         return {};
       }
       prune_lru(final_p);
@@ -149,23 +232,29 @@ class PrefixDiskCache {
       std::error_code ec;
       if (!std::filesystem::exists(dir_, ec) || !std::filesystem::is_directory(dir_, ec)) return out;
       for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
-        if (!de.is_regular_file(ec)) continue;
+        std::error_code fec;
+        const auto st = de.symlink_status(fec);
+        if (fec || st.type() != std::filesystem::file_type::regular) continue;
         const auto p = de.path();
-        if (p.extension() != ".vxp") continue;
-        const std::string fname = p.filename().string();
-        if (fname.empty() || fname[0] == '.') continue;
+        const auto u8fn = p.filename().u8string();
+        const std::string fname(reinterpret_cast<const char*>(u8fn.data()), u8fn.size());
+        uint64_t fname_hash = 0;
+        if (!is_owned_cache_filename(fname, &fname_hash)) continue;
         std::ifstream in(p, std::ios::binary);
         if (!in) continue;
         Header hdr{};
         in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
         if (!in.good()) continue;
         if (std::memcmp(hdr.magic, kMagic, 8) != 0) continue;
+        if (hdr.token_hash != fname_hash) continue;
         if (hdr.compat_hash != compat_hash) continue;
-        if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 22) || hdr.n_logits > (1u << 22) || hdr.blob_bytes == 0) continue;
-        const uint64_t fsz = de.file_size(ec);
+        if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 22) || hdr.n_logits > (1u << 22) ||
+            hdr.blob_bytes == 0 || hdr.blob_bytes > (4ULL << 30)) continue;
+        fec.clear();
+        const uint64_t fsz = de.file_size(fec);
         const uint64_t want_sz = sizeof(Header) + static_cast<uint64_t>(hdr.n_tokens) * sizeof(int32_t) +
                                  static_cast<uint64_t>(hdr.n_logits) * sizeof(float) + hdr.blob_bytes;
-        if (ec || fsz != want_sz) continue;
+        if (fec || fsz != want_sz) continue;
 
         EntryMeta em;
         em.path = p.string();
@@ -204,7 +293,8 @@ class PrefixDiskCache {
       in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
       if (!in.good() || std::memcmp(hdr.magic, kMagic, 8) != 0) return false;
       if (hdr.compat_hash != compat_hash || hdr.token_hash != expected_token_hash) return false;
-      if (hdr.n_tokens == 0 || hdr.blob_bytes == 0 || hdr.blob_bytes > (4ULL << 30)) return false;
+      if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 22) || hdr.n_logits > (1u << 22) ||
+          hdr.blob_bytes == 0 || hdr.blob_bytes > (4ULL << 30)) return false;
 
       std::vector<int32_t> toks(hdr.n_tokens);
       in.read(reinterpret_cast<char*>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
@@ -244,18 +334,9 @@ class PrefixDiskCache {
     uint64_t total = 0;
     std::error_code ec;
     for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
-      if (!de.is_regular_file(ec)) continue;
-      if (de.path().extension() != ".vxp") continue;
-      const std::string fn = de.path().filename().string();
-      if (fn.empty() || fn[0] == '.') continue;
-      const uint64_t sz = de.file_size(ec);
-      if (ec) continue;
+      uint64_t sz = 0;
       uint64_t ts = 0;
-      std::ifstream in(de.path(), std::ios::binary);
-      Header hdr{};
-      if (in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) && std::memcmp(hdr.magic, kMagic, 8) == 0) {
-        ts = hdr.timestamp_us;
-      }
+      if (!verify_owned_cache_file(de.path(), &sz, &ts)) continue;
       files.push_back({de.path(), sz, ts});
       total += sz;
     }
@@ -264,6 +345,7 @@ class PrefixDiskCache {
     for (const auto& f : files) {
       if (total <= max_bytes_) break;
       if (f.p == keep_path) continue;
+      ec.clear();
       std::filesystem::remove(f.p, ec);
       if (!ec) total = total > f.sz ? (total - f.sz) : 0;
     }

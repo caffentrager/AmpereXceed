@@ -720,6 +720,7 @@ struct ApiSink final : Sink {
   std::string id, model;
   int64_t created;
   std::shared_ptr<EventQueue> q;
+  std::shared_ptr<std::atomic<int64_t>> reused_tokens_shared = std::make_shared<std::atomic<int64_t>>(0);
   std::atomic<bool> cancel_flag{false};
   std::atomic<uint64_t> req_id{0};
   // optional OpenAI logprobs & completions echo state
@@ -849,6 +850,13 @@ struct ApiSink final : Sink {
     if (!emit_logprobs || !lp || n == 0) return;
     lp_buf.assign(lp, lp + n);
     lp_cursor = 0;
+  }
+
+  void on_admit(int prompt_tokens, int reused_tokens) override {
+    (void)prompt_tokens;
+    if (reused_tokens_shared) {
+      reused_tokens_shared->store(static_cast<int64_t>(reused_tokens), std::memory_order_release);
+    }
   }
 
   bool on_tokens(const int32_t* t, size_t n) override {
@@ -1416,14 +1424,38 @@ struct Api::Impl {
       const json& kp = j["vx_ko_en_penalty"];
       if (kp.is_boolean()) {
         g.ko_en_penalty_override = kp.get<bool>() ? spec::kDefaultKoEnPenalty : 0.f;
+        g.ko_en_penalty_force = false;
       } else if (kp.is_number()) {
         const double v = kp.get<double>();
         if (!std::isfinite(v) || v < 0.0 || v > 10.0)
           throw ApiError(400, "vx_ko_en_penalty must be in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
         g.ko_en_penalty_override = static_cast<float>(v);
+        g.ko_en_penalty_force = false;
+      } else if (kp.is_string()) {
+        const std::string raw_s = kp.get<std::string>();
+        if (raw_s.empty())
+          throw ApiError(400, "vx_ko_en_penalty string must not be empty", "invalid_request_error", "vx_ko_en_penalty");
+        spec::KoEnPenaltyConfig parsed;
+        try {
+          parsed = spec::parse_ko_en_penalty_opt(raw_s, /*auto_default_on=*/false);
+        } catch (const std::exception& e) {
+          throw ApiError(400, e.what(), "invalid_request_error", "vx_ko_en_penalty");
+        }
+        g.ko_en_penalty_override = parsed.enabled ? parsed.penalty : 0.f;
+        g.ko_en_penalty_force = parsed.force;
       } else {
-        throw ApiError(400, "vx_ko_en_penalty must be a boolean or number in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+        throw ApiError(400, "vx_ko_en_penalty must be a boolean, number in [0, 10], or string (off|auto|force|force:<val>)",
+                       "invalid_request_error", "vx_ko_en_penalty");
       }
+    }
+    if (j.contains("vx_ko_en_penalty_force") && !j["vx_ko_en_penalty_force"].is_null()) {
+      if (!j["vx_ko_en_penalty_force"].is_boolean())
+        throw ApiError(400, "vx_ko_en_penalty_force must be a boolean", "invalid_request_error", "vx_ko_en_penalty_force");
+      const bool f = j["vx_ko_en_penalty_force"].get<bool>();
+      if (f && g.ko_en_penalty_override < 0.f) {
+        g.ko_en_penalty_override = spec::kDefaultKoEnPenalty;
+      }
+      g.ko_en_penalty_force = f && (g.ko_en_penalty_override > 0.f);
     }
     g.repeat_stop = num_int(j, "repeat_stop", -1);
     if (g.repeat_stop < -1) throw ApiError(400, "repeat_stop must be >= -1", "invalid_request_error", "repeat_stop");
@@ -1839,8 +1871,11 @@ struct Api::Impl {
   }
 
   Result submit(GenRequest g, std::shared_ptr<ApiSink> sink, bool stream, const std::function<bool()>& is_closed) {
+    const int64_t prompt_toks = static_cast<int64_t>(g.prompt.size());
     g.sink = sink;
     Result r;
+    r.prompt_tokens = prompt_toks;
+    r.reused_tokens = sink->reused_tokens_shared;
     r.request = s.submit(std::move(g));
     sink->req_id.store(r.request, std::memory_order_relaxed);
     if (stream && r.request == 0 && sink->done && (sink->fin == Finish::Error || sink->fin == Finish::Cancel)) {
@@ -1882,7 +1917,7 @@ struct Api::Impl {
     const json kw = chat_kwargs(j);
     const bool thinking_enabled =
         (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) ? kw["enable_thinking"].get<bool>() : c.thinking_default;
-    g.shared_prefix = shared;
+    g.shared_prefix = g.reuse ? shared : 0;
     g.start_in_think = reasoning;
     g.think_start_id = think_start;
     g.think_end_id = think_end;
@@ -2065,15 +2100,15 @@ Api::Result Api::chat(const std::string& body, std::function<bool()> is_closed) 
   try {
     return impl_->chat(body, is_closed);
   } catch (const ApiError& e) {
-    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0};
+    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0, 0, nullptr};
   } catch (const json::exception& e) {
-    return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0};
+    return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0, 0, nullptr};
   } catch (const RequestError& e) {
     const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
-    return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0};
+    return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0, 0, nullptr};
   } catch (const std::exception& e) {
     std::fprintf(stderr, "api: chat internal error: %s\n", e.what());
-    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0};
+    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0, 0, nullptr};
   }
 }
 
@@ -2081,15 +2116,15 @@ Api::Result Api::completions(const std::string& body, std::function<bool()> is_c
   try {
     return impl_->completions(body, is_closed);
   } catch (const ApiError& e) {
-    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0};
+    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0, 0, nullptr};
   } catch (const json::exception& e) {
-    return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0};
+    return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0, 0, nullptr};
   } catch (const RequestError& e) {
     const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
-    return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0};
+    return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0, 0, nullptr};
   } catch (const std::exception& e) {
     std::fprintf(stderr, "api: completions internal error: %s\n", e.what());
-    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0};
+    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0, 0, nullptr};
   }
 }
 
@@ -2317,8 +2352,8 @@ HttpReply Api::lora_update(const std::string& body) {
   try {
     const json j = body.empty() ? json::object() : parse_json_bounded(body);
     if (!j.is_object()) return error_reply(400, "body must be a JSON object");
-    int updated = 0;
-    auto apply_one = [&](const json& item) -> std::string {
+    std::vector<std::pair<std::string, float>> updates;
+    auto parse_one = [&](const json& item) -> std::string {
       if (!item.is_object() || !item.contains("scale") || !item["scale"].is_number())
         return "each LoRA update requires numeric 'scale'";
       const double sc = item["scale"].get<double>();
@@ -2326,24 +2361,34 @@ HttpReply Api::lora_update(const std::string& body) {
       std::string key;
       if (item.contains("name") && item["name"].is_string()) key = item["name"].get<std::string>();
       else if (item.contains("adapter") && item["adapter"].is_string()) key = item["adapter"].get<std::string>();
-      else if (item.contains("index") && item["index"].is_number_integer()) key = std::to_string(item["index"].get<int>());
+      else if (item.contains("index") && item["index"].is_number_integer()) key = std::to_string(item["index"].get<int64_t>());
       else return "each LoRA update requires 'name', 'adapter', or 'index'";
-      if (!impl_->s.set_lora_scale(key, static_cast<float>(sc))) return std::format("LoRA adapter '{}' not found", key);
-      ++updated;
+      updates.emplace_back(std::move(key), static_cast<float>(sc));
       return {};
     };
     if (j.contains("adapters")) {
       if (!j["adapters"].is_array()) return error_reply(400, "'adapters' must be an array");
       for (const auto& item : j["adapters"]) {
-        const std::string e = apply_one(item);
+        const std::string e = parse_one(item);
         if (!e.empty()) return error_reply(400, e);
       }
     } else {
-      const std::string e = apply_one(j);
+      const std::string e = parse_one(j);
       if (!e.empty()) return error_reply(400, e);
     }
+    std::string bad_key;
+    const LoraScaleStatus st = impl_->s.set_lora_scales_batch(updates, &bad_key);
+    if (st == LoraScaleStatus::Busy) {
+      return error_reply(409, "cannot change LoRA scale while active requests are in flight", "conflict_error");
+    }
+    if (st == LoraScaleStatus::Faulted) {
+      return error_reply(503, impl_->s.backend_fault_message(), "server_error");
+    }
+    if (st == LoraScaleStatus::NotFound) {
+      return error_reply(404, std::format("LoRA adapter '{}' not found", bad_key), "invalid_request_error");
+    }
     json out = json::parse(impl_->s.lora_json());
-    out["updated"] = updated;
+    out["updated"] = static_cast<int>(updates.size());
     return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   } catch (const std::exception& e) {
     return error_reply(400, e.what());

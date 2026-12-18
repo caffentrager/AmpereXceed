@@ -12,12 +12,18 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "gguf/gguf.h"
 
 namespace vx::spec {
 
 inline constexpr uint32_t kDrafterFormat = 1;
+
+// Returns true iff `spec` names the main model's embedded GGUF MTP block rather than an external drafter path.
+inline bool is_embedded_drafter_spec(std::string_view spec) {
+  return spec == "@embedded" || spec == "embedded";
+}
 
 struct DrafterRecipe {
   uint32_t dense = 8;     // ggml type for the dense projections (Q8_0 = 8, BF16 = 30)

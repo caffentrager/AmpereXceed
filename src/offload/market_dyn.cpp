@@ -701,18 +701,27 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
   std::vector<Landing> out;
   if (!lent_open_ || window_open_) return out;
   std::vector<size_t> next(cls_.size());
-  for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
+  uint64_t min_lent_blob = UINT64_MAX;
+  for (size_t c = 0; c < cls_.size(); ++c) {
+    next[c] = static_cast<size_t>(cls_[c].n_slots);
+    if (slots_[c].size() > next[c] && cls_[c].bytes < min_lent_blob) min_lent_blob = cls_[c].bytes;
+  }
   uint64_t bytes = 0;
   for (const auto& [l, e] : items) {
+    if (max_bytes - bytes < min_lent_blob) break;
     if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
     const size_t it = idx(l, e);
     if (slot_of_[it] >= 0 || pin_[it]) continue;
     const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
     auto& sl = slots_[c];
-    while (next[c] < sl.size() && sl[next[c]].owner >= 0) ++next[c];
+    while (next[c] < sl.size()) {
+      const SlotRec& cand = sl[next[c]];
+      if (cand.owner < 0 && !cand.victim && !cand.refill && !cand.pf) break;
+      ++next[c];
+    }
     if (next[c] >= sl.size()) continue;  // this class's lent slots are full; others may still take theirs
     const uint64_t b = blob_[static_cast<size_t>(l)];
-    if (bytes + b > max_bytes) break;
+    if (b > max_bytes - bytes) continue;  // keep scanning so smaller mixed-quant classes still pack
     const size_t s = next[c]++;
     SlotRec& r = sl[s];
     r.owner = static_cast<int>(it);

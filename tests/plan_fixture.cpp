@@ -33,6 +33,7 @@
 #include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/adaptive_relax.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
@@ -5379,7 +5380,7 @@ int main(int argc, char** argv) {
       // 41.5: Round 4 regressions (reproducible/verify explicit RQ matching loader, effective_card_vram_budget,
       // --prefill-ws-mb & --draft strict validation, --parallel tp_ep normalization, PP DFlash2 attach gating).
       {
-        // Reproducible mode disables all dynamic rungs (Tier 0, pf_1buf=0) while still honoring explicit RQ when allow_*_rq=true.
+        // Reproducible mode disables all dynamic rungs AND blocks lossy dense/head RQ (PR #48 P1-4 parity with engine_impl).
         VramBudgetInput vbi_rep_rq{};
         vbi_rep_rq.vram_avail_bytes = 7'730'941'132ULL;
         vbi_rep_rq.dense_bytes = 2'960'000'000ULL;
@@ -5398,8 +5399,56 @@ int main(int argc, char** argv) {
         vbi_rep_rq.explicit_head_rq = DenseRqAuto::Q6_K;
         const auto p_rep_rq = compute_vram_budget_plan(vbi_rep_rq);
         check(p_rep_rq.max_rung_applied == 0 && !p_rep_rq.pf_1buf && p_rep_rq.kv_mode == vx::KvMode::F16 &&
-                  p_rep_rq.dense_rq == DenseRqAuto::Q5_K && p_rep_rq.head_rq == DenseRqAuto::Q6_K,
-              "PASS 41.5: reproducible/verify must disable all dynamic rungs while still reflecting explicit RQ matching loader");
+                  p_rep_rq.dense_rq == DenseRqAuto::None && p_rep_rq.head_rq == DenseRqAuto::None,
+              "PASS 41.5: reproducible must disable all dynamic rungs and block lossy explicit RQ matching loader");
+
+        // --verify disables automatic dynamic rungs while still honoring explicit RQ matching engine_impl.cuh.
+        VramBudgetInput vbi_ver_rq = vbi_rep_rq;
+        vbi_ver_rq.reproducible = false;
+        vbi_ver_rq.verify_mode = true;
+        const auto p_ver_rq = compute_vram_budget_plan(vbi_ver_rq);
+        check(p_ver_rq.max_rung_applied == 0 && !p_ver_rq.pf_1buf && p_ver_rq.kv_mode == vx::KvMode::F16 &&
+                  p_ver_rq.dense_rq == DenseRqAuto::Q5_K && p_ver_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: verify_mode must disable auto rungs while honoring explicit RQ matching engine_impl.cuh");
+
+        // VX_AUTO_VRAM_PLAN=lossless blocks auto lossy RQ while still accounting for explicit RQ matching engine_impl.cuh.
+        // Use a tightly constrained 5.5 GB budget where Rung 5b triggers when auto_lossless_only=false.
+        VramBudgetInput vbi_ll_rq = vbi_rep_rq;
+        vbi_ll_rq.vram_avail_bytes = 5'500'000'000ULL;
+        vbi_ll_rq.reproducible = false;
+        vbi_ll_rq.auto_lossless_only = true;
+        const auto p_ll_rq = compute_vram_budget_plan(vbi_ll_rq);
+        check(p_ll_rq.dense_rq == DenseRqAuto::Q5_K && p_ll_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: auto_lossless_only must still honor explicit RQ matching loader");
+        vbi_ll_rq.dense_rq_explicit = false;
+        vbi_ll_rq.head_rq_explicit = false;
+        VramBudgetInput vbi_ll_unconstrained = vbi_ll_rq;
+        vbi_ll_unconstrained.auto_lossless_only = false;
+        const auto p_ll_unconstrained = compute_vram_budget_plan(vbi_ll_unconstrained);
+        const auto p_ll_auto = compute_vram_budget_plan(vbi_ll_rq);
+        check(p_ll_unconstrained.dense_rq != DenseRqAuto::None && p_ll_unconstrained.head_rq != DenseRqAuto::None &&
+                  p_ll_auto.dense_rq == DenseRqAuto::None && p_ll_auto.head_rq == DenseRqAuto::None,
+              "PASS 41.5: auto_lossless_only must suppress Rung 5b auto dense/head RQ that fires when unconstrained");
+
+        // Shared Selection RQ predicate parity across all modes/flags.
+        {
+          vx::kern::Selection s_def_ver;
+          s_def_ver.mode = vx::kern::Mode::Default;
+          s_def_ver.verify = true;
+          vx::kern::Selection s_def_inv = s_def_ver;
+          s_def_inv.require_batch_invariance = true;
+          vx::kern::Selection s_def_dis = s_def_ver;
+          s_def_dis.disable = {"dense_rq"};
+          vx::kern::Selection s_ex;
+          s_ex.mode = vx::kern::Mode::Exact;
+          vx::kern::Selection s_rep;
+          s_rep.mode = vx::kern::Mode::Reproducible;
+          check(vx::kern::explicit_dense_rq_allowed(s_def_ver) && vx::kern::explicit_head_rq_allowed(s_def_ver) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_def_inv) && !vx::kern::explicit_head_rq_allowed(s_def_inv) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_def_dis) && vx::kern::explicit_head_rq_allowed(s_def_dis) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_ex) && !vx::kern::explicit_dense_rq_allowed(s_rep),
+                "PASS 41.5: shared Selection explicit RQ predicates match engine_impl.cuh across Default/verify/repro/exact/disable");
+        }
 
         // effective_card_vram_budget deducts 250 MB context margin from vram_free uniformly across all entrypoints
         {
@@ -7185,6 +7234,180 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 56 EN-DFlash2 vocab discovery, --mode lossless compat, and VX_PF_LASTDEAD=1/VX_LANG_PROFILE registry parity verified");
+    }
+
+    // PASS 57: VoltaXceed v0.3.9 portable sync + S3 R=16..64 Exact check_selection regressions
+    {
+      // 57.1 AdaptiveRelaxState invariants & 5-domain composition
+      {
+        vx::spec::AdaptiveRelaxState ar;
+        check(ar.effective_relax_r(0.0f, true) == 0.0f, "PASS 57.1: base_r==0 always stays lossless 0.0");
+        check(std::fabs(ar.effective_relax_r(0.25f, false) - 0.25f) < 1e-6f,
+              "PASS 57.1: enabled=false returns static base_r");
+        // Warmup keeps base_r for first 2 windows
+        check(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "PASS 57.1: warmup window 0 keeps base_r");
+        ar.observe(8, 8, 0, 0.30f);
+        check(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "PASS 57.1: warmup window 1 keeps base_r");
+        ar.observe(8, 8, 0, 0.30f);
+        // After 2 high-exact windows (100% exact), adaptive controller auto-bypasses to 0.0
+        check(ar.effective_relax_r(0.30f, true) == 0.0f,
+              "PASS 57.1: high exact-hit auto-bypasses relaxation to 0.0");
+        // 8 consecutive bypass windows trigger periodic probe back to base_r
+        for (int w = 0; w < vx::spec::AdaptiveRelaxState::kProbePeriod; ++w) {
+          ar.observe(8, 8, 0, 0.0f);
+        }
+        check(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f,
+              "PASS 57.1: 8 consecutive bypass windows trigger 1-window probe at base_r");
+        // Post-relax collapse triggers tighten/bypass
+        vx::spec::AdaptiveRelaxState ar_drift;
+        ar_drift.observe(8, 2, 1, 0.30f);
+        ar_drift.observe(8, 0, 0, 0.30f);
+        for (int k = 0; k < 5; ++k) {
+          ar_drift.observe(8, 2, 1, 0.30f);
+          ar_drift.observe(8, 0, 0, 0.30f);
+        }
+        const float r_drift = ar_drift.effective_relax_r(0.30f, true);
+        check(r_drift == 0.0f || r_drift >= 0.30f,
+              "PASS 57.1: adaptive relax never loosens below base_r under collapse");
+      }
+
+      // 57.2 Suffix Decoding build_suffix_draft_tree (t.inclusion populated) & SharedSuffixPool privacy bit
+      {
+        vx::spec::SuffixMatch sm{};
+        sm.len = 4;
+        sm.toks[0] = 101;
+        sm.toks[1] = 102;
+        sm.toks[2] = 103;
+        sm.toks[3] = 104;
+        const auto tr = vx::spec::build_suffix_draft_tree(99, 10, sm);
+        check(tr.nodes.size() == 5 && tr.inclusion.size() == 4,
+              "PASS 57.2: build_suffix_draft_tree populates nodes and inclusion uniformly");
+        for (int i = 0; i < 4; ++i) {
+          check(tr.inclusion[static_cast<size_t>(i)] == i + 1,
+                "PASS 57.2: build_suffix_draft_tree populates inclusion index for every drafted node");
+        }
+
+        vx::spec::SharedSuffixPool pool;
+        const std::vector<int32_t> secret = {701, 702, 703, 704, 705, 706, 707, 708};
+        pool.ingest(/*slot=*/0, /*gen=*/1, secret.data(), secret.size(), /*shareable=*/false);
+        const std::vector<int32_t> query = {701, 702, 703, 704};
+        // Another request (slot 1, gen 2) MUST NOT see shareable=false entries, even with allow_cross_req=true!
+        const auto m_other = pool.query(/*slot=*/1, /*gen=*/2, query, nullptr, 0, 4, 1024, 1, 3,
+                                        /*allow_cross_req=*/true, /*adaptive_len=*/false, /*my_shareable=*/true);
+        const auto m_self = pool.query(/*slot=*/0, /*gen=*/1, query, nullptr, 0, 4, 1024, 1, 3,
+                                       /*allow_cross_req=*/false, /*adaptive_len=*/false, /*my_shareable=*/false);
+        check(m_other.len == 0,
+              "PASS 57.2: shareable=false suffix entries are strictly invisible to other requests");
+        check(m_self.len == 4 && m_self.toks[0] == 705,
+              "PASS 57.2: shareable=false suffix entries remain visible to owning request");
+      }
+
+      // 57.3 S3 Exact/Lossless check_selection allows R=16..64 (DFlash2 B=16 in --mode lossless/exact) and rejects R>64
+      {
+        vx::kern::Registry reg;
+        vx::offload::register_kernels(reg, vx::offload::cpu::Isa::Avx2);
+        vx::offload::apply_verdicts(reg, vx::offload::cpu::Isa::Avx2);
+        vx::kern::CardKey card_exact;
+        card_exact.cc_major = 7;
+        card_exact.cc_minor = 0;
+        // Strict Mode::Exact with verified AVX2 formats
+        vx::kern::Selection sel_exact;
+        sel_exact.mode = vx::kern::Mode::Exact;
+        const std::vector<uint32_t> gu_fmts = {21, 23, 8};
+        const std::vector<uint32_t> dn_fmts = {20, 8};
+        check(vx::offload::check_selection(reg, card_exact, sel_exact, 8, gu_fmts, dn_fmts, true, true).empty() &&
+                  vx::offload::check_selection(reg, card_exact, sel_exact, 16, gu_fmts, dn_fmts, true, true).empty() &&
+                  vx::offload::check_selection(reg, card_exact, sel_exact, 64, gu_fmts, dn_fmts, true, true).empty(),
+              "PASS 57.3: S3 check_selection in Mode::Exact accepts max_rows=8, 16, 64 (DFlash2 B=16 lossless)");
+        check(!vx::offload::check_selection(reg, card_exact, sel_exact, 65, gu_fmts, dn_fmts, true, true).empty(),
+              "PASS 57.3: S3 check_selection rejects max_rows=65 exceeding S3 kMaxRows=64");
+        // --mode lossless on sm_86 with FITQ (42)
+        vx::kern::CardKey card_sm86;
+        card_sm86.cc_major = 8;
+        card_sm86.cc_minor = 6;
+        vx::kern::Selection sel_lossless;
+        sel_lossless.mode = vx::kern::Mode::Exact;
+        sel_lossless.lossless_preset = true;
+        const std::vector<uint32_t> fitq_fmts = {42};
+        check(vx::offload::check_selection(reg, card_sm86, sel_lossless, 16, fitq_fmts, fitq_fmts, true, false).empty() &&
+                  vx::offload::check_selection(reg, card_sm86, sel_lossless, 64, fitq_fmts, fitq_fmts, true, false).empty() &&
+                  !vx::offload::check_selection(reg, card_sm86, sel_lossless, 65, fitq_fmts, fitq_fmts, true, false).empty(),
+              "PASS 57.3: S3 check_selection in --mode lossless accepts FITQ R=16..64 and rejects R=65");
+      }
+
+      // 57.4 HOBBIT pick_tier & FITQ CPU INT8 default-off
+      {
+        const float w[8] = {0.40f, 0.25f, 0.15f, 0.10f, 0.05f, 0.03f, 0.015f, 0.005f};
+        check(vx::offload::hobbit::pick_tier(w, 8, 0) == vx::offload::hobbit::PrecisionTier::Full &&
+                  vx::offload::hobbit::pick_tier(w, 8, 3) == vx::offload::hobbit::PrecisionTier::Full,
+              "PASS 57.4: HOBBIT keeps top min_rank=4 experts at Full precision");
+        check(vx::offload::hobbit::pick_tier(w, 8, 4) == vx::offload::hobbit::PrecisionTier::Low4 &&
+                  vx::offload::hobbit::pick_tier(w, 8, 7) == vx::offload::hobbit::PrecisionTier::Low2,
+              "PASS 57.4: HOBBIT classifies tail slots into Low4/Low2");
+        {
+          ScopedEnv clear_i8("VX_FITQ_CPU_I8", nullptr);
+          check(!vx::offload::fitq_cpu_i8_env_on(), "PASS 57.4: VX_FITQ_CPU_I8 defaults to OFF (FP32 CPU activations)");
+        }
+        {
+          ScopedEnv set_i8("VX_FITQ_CPU_I8", "1");
+          check(vx::offload::fitq_cpu_i8_env_on(), "PASS 57.4: VX_FITQ_CPU_I8=1 enables opt-in INT8 CPU lane");
+        }
+      }
+
+      // 57.5 kv_token_dump_bytes across all 7 KvModes + QJL & pf_resolve_hilo / pf_compute_env_compat_hash
+      {
+        check(vx::kv_token_dump_bytes(vx::KvMode::F16, 256, false) == 1024 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::F32, 256, false) == 2048 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::K32V16, 256, false) == 1536 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::K16V8, 256, false) == 512 + 256 + 8 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::Int8, 256, false) == 256 + 256 + 8 + 8 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::K8V4, 256, false) == 256 + 128 + 8 + 16 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::Q4, 256, false) == 128 + 128 + 16 + 16 &&
+                  vx::kv_token_dump_bytes(vx::KvMode::Q4, 256, true) == 128 + 128 + 16 + 16 + 36,
+              "PASS 57.5: kv_token_dump_bytes matches all 7 KvModes + QJL sidecar");
+        vx::kern::Selection s_def;
+        s_def.mode = vx::kern::Mode::Default;
+        vx::kern::Selection s_def_hi = s_def;
+        s_def_hi.opt_in = {"pf_hi"};
+        vx::kern::Selection s_exact;
+        s_exact.mode = vx::kern::Mode::Exact;
+        check(vx::gpu::pf_resolve_hilo(s_exact) && !vx::gpu::pf_resolve_hilo(s_def_hi),
+              "PASS 57.5: pf_resolve_hilo enforces HiLo in Exact and allows Hi-only when --opt-in pf_hi is set in Default");
+        check(vx::gpu::pf_compute_env_compat_hash(s_def) != vx::gpu::pf_compute_env_compat_hash(s_def_hi),
+              "PASS 57.5: pf_compute_env_compat_hash distinguishes default HiLo vs opt-in pf_hi");
+        // Ampere SM86 automatic pf_hi vs explicit VX_PF_HILO=1 must resolve differently and split L3 compat hashes.
+        if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
+          ScopedEnv clr_hilo("VX_PF_HILO", nullptr);
+          ScopedEnv clr_hi("VX_PF_HI", nullptr);
+          const bool sm86_auto_hilo = vx::gpu::pf_resolve_hilo(s_def, 8, 6);
+          const uint64_t h_sm86_auto = vx::gpu::pf_compute_env_compat_hash(s_def, false, 0, true, 8, 6);
+          ScopedEnv set_hilo("VX_PF_HILO", "1");
+          const bool sm86_force_hilo = vx::gpu::pf_resolve_hilo(s_def, 8, 6);
+          const uint64_t h_sm86_hilo = vx::gpu::pf_compute_env_compat_hash(s_def, false, 0, true, 8, 6);
+          // Reconstruct legacy VXPFCFG4 digest (where auto-Hi was mis-hashed as eff_hilo=1) and assert VXPFCFG5 invalidates it.
+          const uint64_t h_legacy_v4_hilo = []() {
+            uint64_t h = 14695981039346656037ULL;
+            auto mix_u64 = [&](uint64_t v) {
+              const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+              for (size_t i = 0; i < sizeof(v); ++i) {
+                h ^= static_cast<uint64_t>(b[i]);
+                h *= 1099511628211ULL;
+              }
+            };
+            const uint64_t bits = 1ULL | 4ULL | 16ULL;  // eff_hilo=1, pf_hi_dense64_on=1, pf_hi_dense64_env_on=1
+            mix_u64(0x5658504643464734ULL);  // legacy "VXPFCFG4"
+            mix_u64(bits);
+            const int64_t tail_vals[] = {0, 17, 513, -1, 0, 1, 128, 1, 1, 1, 1, 0, 1, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0};
+            for (int64_t v : tail_vals) mix_u64(static_cast<uint64_t>(v));
+            return h ? h : 1ULL;
+          }();
+          check(!sm86_auto_hilo && sm86_force_hilo && h_sm86_auto != h_sm86_hilo &&
+                    h_sm86_hilo != h_legacy_v4_hilo && h_sm86_auto != h_legacy_v4_hilo,
+                "PASS 57.5: Ampere SM86 auto pf_hi vs VX_PF_HILO=1 resolve differently, split L3 compat hashes, and VXPFCFG5 invalidates legacy VXPFCFG4");
+        }
+      }
+
+      std::puts("PASS 57 VoltaXceed v0.3.9 portable sync (AdaptiveRelax, SuffixPool privacy, S3 R=16..64 Exact, HOBBIT/FITQ CPU FP32, KV7/HiLo hash) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

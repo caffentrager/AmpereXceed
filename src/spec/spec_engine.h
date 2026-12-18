@@ -106,6 +106,7 @@ struct SpecConfig {
   bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
   std::vector<uint32_t> lang_guard_ban_bits;      // optional packed 1-bit hard foreign-script ban mask (empty = off)
   std::vector<uint32_t> lang_guard_en_soft_bits;  // optional packed 1-bit Korean-only soft English prose penalty mask (empty = off)
+  bool lang_guard_standby = false;                // true when masks are preloaded for per-request overrides (base graphs skip kernel until active)
   // Resolved DFlash2/DMTP policy & per-rank footprint propagated from planner/pipeline -> create_session() -> DFlash2Engine::init().
   dflash2::DraftPlanOverride dflash2_plan;
   dflash2::ModelFootprintHint dflash2_model_hint;
@@ -187,6 +188,11 @@ class SpecEngine {
 
   gpu::Engine& base();
   bool has_drafter() const;
+  bool has_native_mtp() const;
+  int mtp_shard_count() const;
+  int mtp_shard_kv_heads() const;
+  bool mtp_has_k_qjl() const;
+  int mtp_committed_tokens(int req) const;
   bool has_dflash2() const;
   bool has_dflash2_session() const;
   int effective_max_rows() const;
@@ -208,7 +214,8 @@ class SpecEngine {
   // Route choice does not change lifetime workspace reservations or the caller
   // obligation to continue_slot() before forcing tokens into a parked decode slot.
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing,
-                             const std::vector<vision::VisionSpan>& vision_spans = {});
+                             const std::vector<vision::VisionSpan>& vision_spans = {},
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0);
   // the same certain chains, keeping every position's logits (teacher-forced comparisons)
   std::vector<std::vector<float>> prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
 
@@ -316,6 +323,7 @@ class SpecEngine {
   PrefixCheckpoint save_prefix_checkpoint(int req);
   void restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp);
   void release_prefix_checkpoint(const PrefixCheckpoint& cp);
+  uint64_t prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const;
   bool demote_prefix_checkpoint(PrefixCheckpoint& cp);
   std::vector<uint8_t> serialize_prefix_checkpoint(const PrefixCheckpoint& cp);
   PrefixCheckpoint deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const;

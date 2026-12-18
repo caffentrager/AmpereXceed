@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -44,9 +45,11 @@ extern char** environ;
 #endif
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
@@ -55,6 +58,7 @@ extern char** environ;
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
+#include "spec/drafter_file.h"
 #include "probe/probe.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -117,60 +121,20 @@ struct Args {
   }
   int geti(const std::string& k, int d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    int v = 0;
-    try {
-      v = std::stoi(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected integer, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size()) fail("--{}: trailing characters in integer '{}'", k, raw);
-    return v;
+    return vx::cli::parse_strict_int(get(k), "--" + k);
   }
   int64_t geti64(const std::string& k, int64_t d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    long long v = 0;
-    try {
-      v = std::stoll(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected 64-bit integer, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size()) fail("--{}: trailing characters in integer '{}'", k, raw);
-    return static_cast<int64_t>(v);
+    return vx::cli::parse_strict_i64(get(k), "--" + k);
   }
   double getd(const std::string& k, double d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    double v = 0.0;
-    try {
-      v = std::stod(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected number, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size() || !std::isfinite(v)) fail("--{}: expected finite number, got '{}'", k, raw);
-    return v;
+    return vx::cli::parse_strict_double(get(k), "--" + k);
   }
 };
 
 int parse_strict_int(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  int v = 0;
-  try {
-    v = std::stoi(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
-  return v;
+  return vx::cli::parse_strict_int(raw, label);
 }
 
 void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& out) {
@@ -263,22 +227,15 @@ Args parse(int argc, char** argv, int from) {
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         }
       } else if (kBooleanOr01Flags.count(key)) {
-        auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
-          std::string lv(sv);
-          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
-          if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
-          return std::nullopt;
-        };
         auto set_bool01 = [&](const std::string& v) {
           if (key == "no-drafter" && v == "0") a.opt.erase(key);
           else a.opt[key] = v;
         };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) set_bool01(*nb);
+          if (auto nb = vx::cli::norm_bool01(*eq_val)) set_bool01(*nb);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
-          if (auto nb = norm_bool01(argv[k + 1])) {
+          if (auto nb = vx::cli::norm_bool01(argv[k + 1])) {
             set_bool01(*nb);
             ++k;
           } else {
@@ -327,7 +284,7 @@ plan::ResolvedCliKv resolve_cli_kv(const Args& a, std::string_view mode_str) {
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
   }
@@ -1078,7 +1035,7 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     }
     c.prefill_chunk_min = c.prefill_chunk_max;
   }
-  c.reproducible = (a.get("reproducible", "0") != "0") || b.info().mode == "reproducible";
+  c.reproducible = parse_selection(a).require_batch_invariance || b.info().mode == "reproducible";
   // The loaded profile advertises only a validated cap. Fixed arms preserve the original comparison.
   const std::string pf_path = a.get("debug-prefill-path", "auto");
   if (pf_path == "auto") c.prefill_path = PrefillPath::Auto;
@@ -1112,6 +1069,7 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
   const std::string draft_raw = a.get("draft", "");
   const std::optional<int> parsed_draft =
       a.has("draft") ? plan::parse_cli_draft_nodes(std::string_view(draft_raw)) : std::nullopt;
+  c.draft_explicit = parsed_draft.has_value();
   c.policy.max_nodes = parsed_draft.value_or(dflt_draft);
   c.policy.max_depth = std::max(c.policy.max_nodes, 1);
   const double draft_conf = a.getd("draft-conf", dflt_conf);
@@ -1239,9 +1197,10 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
 
 plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& a, const BackendInfo* bi) {
   plan::Inputs in;
+  const std::string fallback_mode = (bi && !bi->mode.empty() && bi->mode != "mock") ? bi->mode : "default";
   const std::string mode_str =
       kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt,
-                                bi && !bi->mode.empty() ? bi->mode : "default");
+                                fallback_mode);
   const KvMode km = (bi && bi->kv_mode.has_value()) ? *bi->kv_mode : resolve_cli_kv_mode(a, mode_str);
   if (m.mb) {
     in = plan::inputs_from_model(*m.mb, km);
@@ -1289,9 +1248,17 @@ extern "C" void on_signal(int) { g_stop = true; }
 int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
-  ModelCtx m;
+  struct ServeRuntime {
+    ModelCtx m;
+    std::vector<std::unique_ptr<Backend>> backends;
+    std::unique_ptr<Scheduler> sched;
+    std::unique_ptr<Api> api;
+  };
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
-  load_model(a, m, want_gpu);
+  // Allocate ServeRuntime on the heap BEFORE load_model/make_backends so GpuBackend::mf_/mb_
+  // always hold permanently address-stable pointers into rt->m (never a moved-from stack ModelCtx).
+  auto init_rt = std::make_unique<ServeRuntime>();
+  load_model(a, init_rt->m, want_gpu);
   bool cached = false;
   std::optional<probe::Result> pr;
   const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a, gpu) : std::vector<int>{};
@@ -1335,8 +1302,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       fail("driver check failed: {}", dv.message);
     }
   }
-  if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && m.mb) {
-    const plan::Inputs pin = plan_inputs(m, &*active_pr, a, nullptr);
+  if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
+    const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a, nullptr);
     const plan::Result pres = plan::compute(pin);
     if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a.get("allow-hdd", "0") == "0") {
       fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
@@ -1367,45 +1334,61 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (min_hbm > 0.0 && !a_serve.has("hbm-bw-gbs")) a_serve.opt["hbm-bw-gbs"] = std::to_string(min_hbm);
     }
   }
-  std::string notes;
-  auto backends = make_backends(a_serve, m, gpu, notes);
-  auto& backend = backends[0];
-  NoticeInput ni;
-  ni.probe = active_pr ? &*active_pr : nullptr;
-  ni.plan_in = plan_inputs(m, ni.probe, a, &backend->info());
-  ni.backend = &backend->info();
-  ni.backend_notes = notes;
-  ni.mtp_found = backend->info().drafter;
-  ni.mtp_path = a.get("drafter", backend->info().drafter_path);
-  ni.mode = backend->info().mode;
-  if (m.mb) {
-    const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
-    plan::StateConfig sc;
-    sc.ctx = ni.plan_in.ctx;
-    sc.set_kv(km);
-    const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
-    uint64_t vram = 0;
-    for (const auto& c : ni.plan_in.cards) vram += c.vram;
-    const uint64_t eff_dense = ni.plan_in.dense;
-    if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);  // half of the VRAM remaining after dense weights
-  }
-  const Notice n = startup_notice(ni);
-  std::printf("%s", n.text.c_str());
-  if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
-  if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
-  struct ServeRuntime {
-    ModelCtx m;
-    std::vector<std::unique_ptr<Backend>> backends;
-    std::unique_ptr<Scheduler> sched;
-    std::unique_ptr<Api> api;
+  // Unified ServeRuntime builder used by initial startup, live hot-swap, and swap failure rollback.
+  auto build_runtime = [&](const Args& runtime_args,
+                           std::unique_ptr<ServeRuntime> target,
+                           bool model_loaded,
+                           const std::function<void(ServeRuntime&, const std::string&)>& after_backends = {},
+                           ApiConfig* out_ac = nullptr) -> std::unique_ptr<ServeRuntime> {
+    if (!target) target = std::make_unique<ServeRuntime>();
+    if (!model_loaded) {
+      load_model(runtime_args, target->m, want_gpu);
+    }
+    std::string notes;
+    target->backends = make_backends(runtime_args, target->m, gpu, notes);
+    if (after_backends) after_backends(*target, notes);
+    target->sched = std::make_unique<Scheduler>(
+        *target->backends[0], sched_config(runtime_args, *target->backends[0], &target->m));
+    for (size_t r = 1; r < target->backends.size(); ++r) {
+      target->sched->add_replica(*target->backends[r]);
+    }
+    const ApiConfig ac = api_config(runtime_args, &target->m, target->backends[0].get());
+    if (out_ac) *out_ac = ac;
+    target->api = std::make_unique<Api>(
+        *target->sched, *target->m.tok, target->m.tmpl.get(), target->m.trie, ac);
+    return target;
   };
-  auto rt = std::make_unique<ServeRuntime>();
-  rt->m = std::move(m);
-  rt->backends = std::move(backends);
-  rt->sched = std::make_unique<Scheduler>(*rt->backends[0], sched_config(a, *rt->backends[0], &rt->m));
-  for (size_t r = 1; r < rt->backends.size(); ++r) rt->sched->add_replica(*rt->backends[r]);
-  const ApiConfig serve_ac = api_config(a, &rt->m, rt->backends[0].get());
-  rt->api = std::make_unique<Api>(*rt->sched, *rt->m.tok, rt->m.tmpl.get(), rt->m.trie, serve_ac);
+
+  ApiConfig serve_ac;
+  auto rt = build_runtime(
+      a_serve, std::move(init_rt), /*model_loaded=*/true,
+      [&](ServeRuntime& cur_rt, const std::string& notes) {
+        auto& backend = cur_rt.backends[0];
+        NoticeInput ni;
+        ni.probe = active_pr ? &*active_pr : nullptr;
+        ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a, &backend->info());
+        ni.backend = &backend->info();
+        ni.backend_notes = notes;
+        ni.mtp_found = backend->info().drafter;
+        ni.mtp_path = a.get("drafter", backend->info().drafter_path);
+        ni.mode = backend->info().mode;
+        if (cur_rt.m.mb) {
+          const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
+          plan::StateConfig sc;
+          sc.ctx = ni.plan_in.ctx;
+          sc.set_kv(km);
+          const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
+          uint64_t vram = 0;
+          for (const auto& c : ni.plan_in.cards) vram += c.vram;
+          const uint64_t eff_dense = ni.plan_in.dense;
+          if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);  // half of the VRAM remaining after dense weights
+        }
+        const Notice n = startup_notice(ni);
+        std::printf("%s", n.text.c_str());
+        if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
+        if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
+      },
+      &serve_ac);
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1416,75 +1399,212 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
   hc.access_log = a.get("access-log", "");
   HttpServer http(*rt->api, hc);
-  // v0.5.0 M6-C: Live Model Hot-Swap (`POST /v1/models/swap`)
+  // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
+  // and roll back to `cur_args` if backend/scheduler/API construction fails after teardown.
   Args cur_args = a_serve;
   http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
     const auto t0 = std::chrono::steady_clock::now();
+    auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
+      return HttpReply{status, "application/json",
+                       json{{"error", {{"message", msg}, {"type", type}}}}.dump(-1, ' ', false, json::error_handler_t::replace)};
+    };
+    // Phase 1: Parse and pre-validate request JSON before touching the running server.
+    json j;
     try {
       check_json_nesting_depth(body);
-      const json j = json::parse(body);
-      if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
-        return HttpReply{400, "application/json", R"({"error":{"message":"swap requires non-empty string 'model'","type":"invalid_request_error"}})"};
+      j = json::parse(body);
+    } catch (const std::exception& e) {
+      return swap_err(400, std::format("invalid JSON body: {}", e.what()), "invalid_request_error");
+    }
+    if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
+      return swap_err(400, "swap requires non-empty string 'model'", "invalid_request_error");
+    }
+    const std::string new_model = j["model"].get<std::string>();
+    if (want_gpu && !fs::exists(utf8_path(new_model))) {
+      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
+    }
+    Args next_a = cur_args;
+    next_a.opt.erase("model");
+    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+    else next_a.pos[0] = new_model;
+    next_a.opt.erase("model-id");
+    if (j.contains("model_id") && !j["model_id"].is_null()) {
+      if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
+        return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
       }
-      const std::string new_model = j["model"].get<std::string>();
-      if (want_gpu && !fs::exists(utf8_path(new_model))) {
-        return HttpReply{400, "application/json",
-                         json{{"error", {{"message", std::format("model file not found: {}", new_model)}, {"type", "invalid_request_error"}}}}.dump()};
+      next_a.opt["model-id"] = j["model_id"].get<std::string>();
+    }
+    if (j.contains("kv") && !j["kv"].is_null()) {
+      if (!j["kv"].is_string()) {
+        return swap_err(400, "'kv' must be a string", "invalid_request_error");
       }
-      Args next_a = cur_args;
-      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
-      else next_a.pos[0] = new_model;
-      next_a.opt.erase("model-id");
-      if (j.contains("model_id") && j["model_id"].is_string()) next_a.opt["model-id"] = j["model_id"].get<std::string>();
-      if (j.contains("kv") && j["kv"].is_string()) next_a.opt["kv"] = j["kv"].get<std::string>();
-      if (j.contains("drafter") && j["drafter"].is_string()) {
-        const std::string d = j["drafter"].get<std::string>();
-        if (d.empty() || d == "none" || d == "off") { next_a.opt.erase("drafter"); next_a.opt["no-drafter"] = "1"; }
-        else { next_a.opt.erase("no-drafter"); next_a.opt["drafter"] = d; }
+      const std::string kv_str = j["kv"].get<std::string>();
+      if (kv_str.empty()) {
+        next_a.opt.erase("kv");
+      } else {
+        if (kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
+          return swap_err(400, std::format("invalid 'kv' '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str),
+                          "invalid_request_error");
+        }
+        next_a.opt["kv"] = kv_str;
       }
-      if (j.contains("lora")) {
-        if (j["lora"].is_string()) {
-          const std::string l = j["lora"].get<std::string>();
-          if (l.empty()) next_a.opt.erase("lora");
-          else next_a.opt["lora"] = l;
-        } else if (j["lora"].is_array()) {
-          std::string joined;
-          for (const auto& it : j["lora"]) {
-            if (it.is_string() && !it.get<std::string>().empty()) {
-              if (!joined.empty()) joined += ",";
-              joined += it.get<std::string>();
-            }
+    }
+    if (j.contains("drafter") && !j["drafter"].is_null()) {
+      if (!j["drafter"].is_string()) {
+        return swap_err(400, "'drafter' must be a string", "invalid_request_error");
+      }
+      const std::string d = j["drafter"].get<std::string>();
+      if (d.empty() || d == "none" || d == "off") {
+        next_a.opt.erase("drafter");
+        next_a.opt["no-drafter"] = "1";
+      } else {
+        if (want_gpu && !spec::is_embedded_drafter_spec(d) && !fs::exists(utf8_path(d))) {
+          return swap_err(400, std::format("drafter file not found: {}", d), "invalid_request_error");
+        }
+        next_a.opt.erase("no-drafter");
+        next_a.opt["drafter"] = d;
+      }
+    }
+    if (j.contains("lora") && !j["lora"].is_null()) {
+      std::vector<std::string> raw_specs;
+      auto push_csv = [&](const std::string& raw) {
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+          if (!item.empty()) raw_specs.push_back(item);
+        }
+      };
+      if (j["lora"].is_string()) {
+        push_csv(j["lora"].get<std::string>());
+      } else if (j["lora"].is_array()) {
+        for (const auto& it : j["lora"]) {
+          if (!it.is_string()) {
+            return swap_err(400, "'lora' array elements must be strings", "invalid_request_error");
           }
-          if (joined.empty()) next_a.opt.erase("lora");
-          else next_a.opt["lora"] = joined;
+          push_csv(it.get<std::string>());
+        }
+      } else {
+        return swap_err(400, "'lora' must be a string or array of strings", "invalid_request_error");
+      }
+      std::string joined;
+      for (const auto& sp_raw : raw_specs) {
+        lora::LoraSpec sp;
+        try {
+          sp = lora::parse_lora_spec(sp_raw);
+        } catch (const std::exception& e) {
+          return swap_err(400, std::format("invalid 'lora' spec '{}': {}", sp_raw, e.what()), "invalid_request_error");
+        }
+        if (sp.path.empty()) {
+          return swap_err(400, std::format("invalid 'lora' spec '{}': empty path", sp_raw), "invalid_request_error");
+        }
+        if (want_gpu && !fs::exists(utf8_path(sp.path))) {
+          return swap_err(400, std::format("lora file not found: {}", sp.path), "invalid_request_error");
+        }
+        if (!joined.empty()) joined += ",";
+        joined += sp_raw;
+      }
+      if (joined.empty()) next_a.opt.erase("lora");
+      else next_a.opt["lora"] = joined;
+    }
+    auto parse_swap_int = [](const json& v, const char* key, int64_t lo, int64_t hi, int64_t& out, std::string& err) -> bool {
+      if (!v.is_number_integer()) {
+        err = std::format("'{}' must be an integer", key);
+        return false;
+      }
+      if (v.is_number_unsigned()) {
+        const uint64_t u = v.get<uint64_t>();
+        if (u < static_cast<uint64_t>(std::max<int64_t>(0, lo)) || u > static_cast<uint64_t>(hi)) {
+          err = std::format("'{}' {}: expected in [{}, {}]", key, u, lo, hi);
+          return false;
+        }
+        out = static_cast<int64_t>(u);
+        return true;
+      }
+      const int64_t iv = v.get<int64_t>();
+      if (iv < lo || iv > hi) {
+        err = std::format("'{}' {}: expected in [{}, {}]", key, iv, lo, hi);
+        return false;
+      }
+      out = iv;
+      return true;
+    };
+    if (j.contains("slots") && !j["slots"].is_null()) {
+      int64_t sv = 0;
+      std::string err;
+      if (!parse_swap_int(j["slots"], "slots", 1, 4096, sv, err)) {
+        return swap_err(400, err, "invalid_request_error");
+      }
+      next_a.opt["slots"] = std::to_string(sv);
+      next_a.opt.erase("requests");
+    }
+    if (j.contains("ctx") && !j["ctx"].is_null()) {
+      int64_t cv = 0;
+      std::string err;
+      if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
+        return swap_err(400, err, "invalid_request_error");
+      }
+      next_a.opt["ctx"] = std::to_string(cv);
+      next_a.opt.erase("max-context");
+    }
+
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
+    auto next_rt = std::make_unique<ServeRuntime>();
+    try {
+      load_model(next_a, next_rt->m, want_gpu);
+      (void)api_config(next_a, &next_rt->m, nullptr);
+      if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
+        if (!next_rt->m.mf || !next_rt->m.mb) {
+          fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
+        }
+        const auto& hp = next_rt->m.mb->hp;
+        if (spec::find_gguf_mtp_layer(*next_rt->m.mf, hp.n_layer) < 0) {
+          fail("drafter '{}' requested, but candidate model has no usable embedded MTP block", next_a.get("drafter"));
         }
       }
-      if (j.contains("slots") && j["slots"].is_number_integer()) next_a.opt["slots"] = std::to_string(j["slots"].get<int>());
-      if (j.contains("ctx") && j["ctx"].is_number_integer()) next_a.opt["ctx"] = std::to_string(j["ctx"].get<int>());
-      // Drain and tear down old runtime to free 100% of VRAM & RAM before loading the replacement model.
-      publish(nullptr);
-      if (rt) {
-        if (rt->sched) rt->sched->stop();
-        rt.reset();
-      }
-      auto next_rt = std::make_unique<ServeRuntime>();
-      load_model(next_a, next_rt->m, want_gpu);
-      std::string swap_notes;
-      next_rt->backends = make_backends(next_a, next_rt->m, gpu, swap_notes);
-      next_rt->sched = std::make_unique<Scheduler>(*next_rt->backends[0], sched_config(next_a, *next_rt->backends[0], &next_rt->m));
-      for (size_t r = 1; r < next_rt->backends.size(); ++r) next_rt->sched->add_replica(*next_rt->backends[r]);
-      next_rt->api = std::make_unique<Api>(*next_rt->sched, *next_rt->m.tok, next_rt->m.tmpl.get(), next_rt->m.trie,
-                                           api_config(next_a, &next_rt->m, next_rt->backends[0].get()));
-      rt = std::move(next_rt);
+    } catch (const std::exception& e) {
+      return swap_err(400, std::format("invalid swap target: {}", e.what()), "invalid_request_error");
+    }
+
+    // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
+    const std::vector<LoraAdapterState> prev_lora =
+        (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
+    publish(nullptr);
+    if (rt) {
+      if (rt->sched) rt->sched->stop();
+      rt.reset();
+    }
+    try {
+      rt = build_runtime(next_a, std::move(next_rt), /*model_loaded=*/true);
       cur_args = std::move(next_a);
       publish(rt->api.get());
-      const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      json out = {{"status", "swapped"}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
-      return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
-    } catch (const std::exception& e) {
-      return HttpReply{500, "application/json",
-                       json{{"error", {{"message", std::format("model swap failed: {}", e.what())}, {"type", "server_error"}}}}.dump()};
+    } catch (const std::exception& swap_ex) {
+      next_rt.reset();
+      std::string rollback_note;
+      try {
+        rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
+        if (!prev_lora.empty()) {
+          std::vector<std::pair<std::string, float>> restore_updates;
+          restore_updates.reserve(prev_lora.size());
+          for (size_t i = 0; i < prev_lora.size(); ++i) {
+            restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
+          }
+          const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
+          if (rst != LoraScaleStatus::Ok) {
+            fail("failed to restore previous LoRA scales across replicas during swap rollback");
+          }
+        }
+        publish(rt->api.get());
+        rollback_note = " (previous model restored)";
+      } catch (const std::exception& rb_ex) {
+        rt.reset();
+        publish(nullptr);
+        rollback_note = std::format(" (rollback failed: {})", rb_ex.what());
+      }
+      return swap_err(500, std::format("model swap failed: {}{}", swap_ex.what(), rollback_note), "server_error");
     }
+    const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    json out = {{"status", "swapped"}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
+    return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   });
   http.start();
   std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
@@ -1815,8 +1935,18 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
+  const std::optional<double> opt_top_nsigma = a.has("top-nsigma") ? std::optional<double>(a.getd("top-nsigma", 0.0)) : std::nullopt;
+  const std::optional<double> opt_xtc_prob = a.has("xtc-probability") ? std::optional<double>(a.getd("xtc-probability", 0.0)) : std::nullopt;
+  const std::optional<double> opt_xtc_thr = a.has("xtc-threshold") ? std::optional<double>(a.getd("xtc-threshold", 0.1)) : std::nullopt;
   const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
   const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
+  std::optional<spec::KoEnPenaltyConfig> opt_ko_en_penalty;
+  if (a.has("ko-en-penalty")) {
+    const std::string raw = a.get("ko-en-penalty");
+    if (raw.empty()) fail("--ko-en-penalty: value must not be empty");
+    opt_ko_en_penalty = spec::parse_ko_en_penalty_opt(raw, /*auto_default_on=*/false);
+  }
+  const bool chat_no_reuse = a.has("no-reuse");
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
@@ -1826,6 +1956,9 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_top_p && (*opt_top_p < 0.0 || *opt_top_p > 1.0)) fail("--top-p {}: expected in [0, 1]", *opt_top_p);
   if (opt_top_k && *opt_top_k < -1) fail("--top-k {}: expected >= -1", *opt_top_k);
   if (opt_min_p && (*opt_min_p < 0.0 || *opt_min_p > 1.0)) fail("--min-p {}: expected in [0, 1]", *opt_min_p);
+  if (opt_top_nsigma && (*opt_top_nsigma < 0.0 || *opt_top_nsigma > 100.0)) fail("--top-nsigma {}: expected in [0, 100]", *opt_top_nsigma);
+  if (opt_xtc_prob && (*opt_xtc_prob < 0.0 || *opt_xtc_prob > 1.0)) fail("--xtc-probability {}: expected in [0, 1]", *opt_xtc_prob);
+  if (opt_xtc_thr && (*opt_xtc_thr <= 0.0 || *opt_xtc_thr > 0.5)) fail("--xtc-threshold {}: expected in (0, 0.5]", *opt_xtc_thr);
   if (opt_rep_pen && (*opt_rep_pen <= 0.0 || *opt_rep_pen > 100.0)) fail("--repeat-penalty {}: expected in (0, 100]", *opt_rep_pen);
   if (opt_dry_mult && (*opt_dry_mult < 0.0 || *opt_dry_mult > 100.0)) fail("--dry-multiplier {}: expected in [0, 100]", *opt_dry_mult);
   if (opt_max_tokens && *opt_max_tokens < 1) fail("--max-tokens {}: expected >= 1", *opt_max_tokens);
@@ -1843,6 +1976,25 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   httplib::Headers hd;
   const std::string key = a.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
   if (!key.empty()) hd.emplace("Authorization", "Bearer " + key);
+  std::string remote_model = a.get("model-id", "");
+  if (remote_model.empty()) {
+    if (auto mres = cli.Get(base + "/models", hd); mres && mres->status == 200) {
+      try {
+        const json mj = json::parse(mres->body);
+        if (mj.contains("data") && mj["data"].is_array() && !mj["data"].empty() &&
+            mj["data"][0].is_object() && mj["data"][0].contains("id") && mj["data"][0]["id"].is_string()) {
+          remote_model = mj["data"][0]["id"].get<std::string>();
+        }
+      } catch (const std::exception&) {
+      }
+    }
+    if (remote_model.empty()) remote_model = "vx";
+  }
+  std::string disp_model;
+  disp_model.reserve(remote_model.size());
+  for (unsigned char ch : remote_model) {
+    if (ch >= 0x20 && ch != 0x7f) disp_model.push_back(static_cast<char>(ch));
+  }
   std::string system_prompt = a.get("system", "");
   json messages = json::array();
   if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
@@ -1864,7 +2016,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     }
     return "data:image/octet-stream;base64," + b64;
   };
-  std::printf("vx chat: %s:%d%s - /quit or /exit to leave, /reset to clear, /system <prompt>, /image <path>\n", host.c_str(), port, base.c_str());
+  std::printf("vx chat: %s:%d%s (model %s) - /quit or /exit to leave, /reset to clear, /system <prompt>, /image <path>\n",
+              host.c_str(), port, base.c_str(), disp_model.c_str());
   if (!pending_image_path.empty()) {
     std::printf("[attached image for next message: %s]\n", pending_image_path.c_str());
   }
@@ -1908,14 +2061,26 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     } else {
       messages.push_back({{"role", "user"}, {"content", line}});
     }
-    json body = {{"model", "vx"}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}};
+    json body = {{"model", remote_model}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}};
     if (a.has("no-think")) body["chat_template_kwargs"] = {{"enable_thinking", false}};
     if (opt_temp.has_value()) body["temperature"] = *opt_temp;
     if (opt_top_p.has_value()) body["top_p"] = *opt_top_p;
     if (opt_top_k.has_value()) body["top_k"] = *opt_top_k;
     if (opt_min_p.has_value()) body["min_p"] = *opt_min_p;
+    if (opt_top_nsigma.has_value()) body["top_nsigma"] = *opt_top_nsigma;
+    if (opt_xtc_prob.has_value()) body["xtc_probability"] = *opt_xtc_prob;
+    if (opt_xtc_thr.has_value()) body["xtc_threshold"] = *opt_xtc_thr;
     if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
     if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
+    if (opt_ko_en_penalty.has_value()) {
+      if (!opt_ko_en_penalty->enabled) {
+        body["vx_ko_en_penalty"] = 0.0;
+      } else {
+        body["vx_ko_en_penalty"] = static_cast<double>(opt_ko_en_penalty->penalty);
+        if (opt_ko_en_penalty->force) body["vx_ko_en_penalty_force"] = true;
+      }
+    }
+    if (chat_no_reuse) body["vx_reuse"] = false;
     if (opt_seed.has_value()) body["seed"] = *opt_seed;
     if (opt_max_tokens.has_value()) body["max_tokens"] = *opt_max_tokens;
     if (chat_no_relax) {
@@ -2033,13 +2198,15 @@ int cmd_ctl(const Args& a) {
     const uint64_t rid = std::stoull(raw_id);
     res = cli.Post(base + "/cancel", hd, json{{"request", rid}}.dump(), "application/json");
   } else if (what == "swap") {
-    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--lora PATH[:SCALE]] [--url ...]");
+    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--lora PATH[:SCALE]] [--model-id ID] [--slots N] [--ctx N] [--url ...]");
     cli.set_read_timeout(600, 0);
     json body = {{"model", a.pos[1]}};
     if (a.has("kv")) body["kv"] = a.get("kv");
     if (a.has("drafter")) body["drafter"] = a.get("drafter");
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
+    if (a.has("slots")) body["slots"] = a.geti("slots", 8);
+    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {
@@ -2108,7 +2275,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     const std::string kv_str = a.get("kv");
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = parse_kv_mode(kv_str);
-      if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
+      if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
     }
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
@@ -2469,6 +2636,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const int tr = a.geti("turns", 2);
     if (tr < 0) fail("vx bench: --turns must be >= 0, got {}", tr);
   }
+  if (a.has("each-item") && a.has("check-invariance")) {
+    fail("vx bench: --check-invariance cannot be combined with --each-item");
+  }
   ModelCtx m;
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
   load_model(a, m, want_gpu);
@@ -2509,14 +2679,111 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
   for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
-  const auto items = load_set(a, m);
+  auto split_by = [](const std::string& s, char d) {
+    std::vector<std::string> r;
+    size_t p = 0;
+    while (p <= s.size()) {
+      const size_t q = s.find(d, p);
+      if (q == std::string::npos) { r.push_back(s.substr(p)); break; }
+      r.push_back(s.substr(p, q - p));
+      p = q + 1;
+    }
+    return r;
+  };
+  std::vector<std::string> set_specs = a.has("set") ? split_by(a.get("set"), ';') : std::vector<std::string>{""};
+  std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
+  if (!out_specs.empty() && out_specs.size() != set_specs.size())
+    fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
+  if (!out_specs.empty()) {
+    auto norm_p = [](const std::string& raw) -> std::string {
+      if (raw.empty()) return {};
+      std::error_code ec;
+      fs::path ap = fs::absolute(utf8_path(raw), ec);
+      if (ec) ap = utf8_path(raw);
+      ec.clear();
+      const fs::path wp = fs::weakly_canonical(ap, ec);
+      return path_to_utf8(ec ? ap.lexically_normal() : wp);
+    };
+    std::set<std::string> seen_outs;
+    std::set<std::string> seen_sets;
+    for (const auto& sp_raw : set_specs) {
+      std::string sp = sp_raw;
+      std::error_code ec;
+      if (!sp.empty() && !fs::exists(utf8_path(sp), ec)) {
+        const size_t at_pos = sp.rfind('@');
+        if (at_pos != std::string::npos) {
+          const std::string n_part = sp.substr(at_pos + 1);
+          if (!n_part.empty() &&
+              std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; })) {
+            sp = sp.substr(0, at_pos);
+          }
+        }
+      }
+      if (!sp.empty()) seen_sets.insert(norm_p(sp));
+    }
+    for (const auto& op_raw : out_specs) {
+      if (op_raw.empty()) fail("vx bench: empty --out path segment");
+      const std::string np = norm_p(op_raw);
+      if (!seen_outs.insert(np).second) fail("vx bench: duplicate --out path '{}'", op_raw);
+      if (seen_sets.count(np)) fail("vx bench: --out path '{}' collides with --set input file", op_raw);
+    }
+  }
+  int total_mismatches = 0;
+  for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
+  SchedStats st_base = sched->stats();
+  SchedStats st_acc{};
+  auto accum_sched_delta = [](SchedStats& dst, const SchedStats& cur, const SchedStats& base) {
+    auto sub = [](uint64_t c, uint64_t b) -> uint64_t { return c >= b ? (c - b) : 0ULL; };
+    dst.windows += sub(cur.windows, base.windows);
+    dst.decode_rows += sub(cur.decode_rows, base.decode_rows);
+    dst.prefill_tokens += sub(cur.prefill_tokens, base.prefill_tokens);
+    dst.reuse_hits += sub(cur.reuse_hits, base.reuse_hits);
+    dst.est_window_us = cur.est_window_us;
+    dst.est_prefill_us_per_token = cur.est_prefill_us_per_token;
+    dst.lane_windows[0] += sub(cur.lane_windows[0], base.lane_windows[0]);
+    dst.lane_windows[1] += sub(cur.lane_windows[1], base.lane_windows[1]);
+    for (int sm = 0; sm < 4; ++sm) {
+      if (cur.stagger_mode[sm] >= 0) dst.stagger_mode[sm] = cur.stagger_mode[sm];
+    }
+  };
+  Args a_set = a;
+  std::vector<int> cur_parsed_ns = parsed_ns;
+  bool cur_has_n = a.has("n") || a.has("concurrency");
+  {
+    std::string sp = set_specs[set_idx];
+    std::error_code fs_ec;
+    const bool path_exists_as_is = !sp.empty() && std::filesystem::exists(utf8_path(sp), fs_ec);
+    const size_t at_pos = path_exists_as_is ? std::string::npos : sp.rfind('@');
+    if (at_pos != std::string::npos) {
+      const std::string n_part = sp.substr(at_pos + 1);
+      const bool looks_like_n_list =
+          !n_part.empty() &&
+          std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; });
+      if (looks_like_n_list) {
+        sp = sp.substr(0, at_pos);
+        cur_parsed_ns.clear();
+        for (const auto& ns_s : split_by(n_part, ',')) {
+          if (!ns_s.empty()) {
+            const int nv = parse_strict_int(ns_s, "--set@n");
+            if (nv < 1) fail("vx bench: --set@n values must be >= 1, got {}", nv);
+            cur_parsed_ns.push_back(nv);
+          }
+        }
+        if (cur_parsed_ns.empty()) fail("vx bench: --set@n must specify at least one integer >= 1");
+        cur_has_n = true;
+      }
+    }
+    a_set.opt["set"] = sp;
+    if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
+  }
+  const auto items = load_set(a_set, m);
   std::vector<int> ns;
-  for (int n_val : parsed_ns) {
-    if (!a.has("n") && !a.has("concurrency") && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
+  for (int n_val : cur_parsed_ns) {
+    if (!cur_has_n && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
     ns.push_back(n_val);
   }
   if (ns.empty()) ns.push_back(std::max(1, backends[0]->info().max_slots));
-  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"max_tokens", a.geti("max-tokens", 128)},
+  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"set", a_set.get("set", "")}, {"max_tokens", a.geti("max-tokens", 128)},
                  {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp},
                  {"relax_domain", rep_relax_domain}, {"runs", json::array()}};
   // alone: every item by itself (the invariance reference)
@@ -2533,6 +2800,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   int mismatches = 0;
+  uint64_t inv_comparisons = 0;
   if (a.has("each-item")) {
     report["items_summary"] = json::array();
     for (size_t it_i = 0; it_i < items.size(); ++it_i) {
@@ -2550,15 +2818,20 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         if (n_reps == 1 || rep > 0) {
           rep_steady.push_back(tps);
           rep_ttft.push_back(u.ttft_ms);
-          meas_tok += static_cast<uint64_t>(u.completion);
+          meas_tok += u.completion > 1 ? static_cast<uint64_t>(u.completion - 1) : 0;
           meas_win += dw;
         }
-        report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
-                                  {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
-                                  {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}});
-        if (const char* save = std::getenv("VX_BENCH_TOKEN_IDS"); save && *save == '1') {
-          report["runs"].back()["token_ids"] = r.toks.at(0);
+        json run_j = {{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
+                      {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
+                      {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}};
+        if (rep == n_reps - 1) {
+          run_j["sample_token_ids"] = r.toks[0];
+          if (m.tok) run_j["sample_text"] = m.tok->decode(r.toks[0]);
         }
+        if (const char* save = std::getenv("VX_BENCH_TOKEN_IDS"); save && *save == '1') {
+          run_j["token_ids"] = r.toks.at(0);
+        }
+        report["runs"].push_back(std::move(run_j));
       }
       auto svals = rep_steady;
       std::sort(svals.begin(), svals.end());
@@ -2580,6 +2853,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     if (a.get("replicas", "1") == "auto" && total_cards >= 2) {
       const int want_rep = resolve_replica_plan(a, m, gpu, n).n_rep;
       if (want_rep != static_cast<int>(backends.size())) {
+        accum_sched_delta(st_acc, sched->stats(), st_base);
         sched->stop();
         sched.reset();
         backends.clear();
@@ -2590,14 +2864,19 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                     backends[0]->info().mode.c_str(), notes.c_str());
         sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
         for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
+        st_base = sched->stats();
       }
     }
     std::vector<double> rep_steady, rep_overlap, rep_ttft;
+    uint64_t meas_tok = 0, meas_win = 0;
     for (int rep = 0; rep < n_reps; ++rep) {
       std::vector<size_t> pick;
       for (int i = 0; i < n; ++i)
         pick.push_back((item_idx >= 0 ? static_cast<size_t>(item_idx) : static_cast<size_t>(i)) % items.size());
+      const uint64_t w0 = sched->stats().windows;
       const RunOut r = run_batch(*sched, items, pick, a, -1, -1, false, prose_tab);
+      const uint64_t w1 = sched->stats().windows;
+      const uint64_t dw = (w1 > w0) ? (w1 - w0) : 0;
       uint64_t total = 0, dec_tokens = 0;
       double ttft = 0, max_ttft = 0, max_total = 0, dec = 0;
       std::vector<double> dec_rates;
@@ -2615,11 +2894,18 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         dec_rates.push_back(tps);
         bool same = true;
         if (inv) {
+          ++inv_comparisons;
           same = r.toks[k] == alone[k];
           if (!same) ++mismatches;
         }
-        reqs.push_back({{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
-                        {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])}, {"same_as_alone", same}});
+        json rq = {{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
+                   {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])},
+                   {"same_as_alone", inv ? json(same) : json(nullptr)}};
+        if (rep == n_reps - 1 && k < 2) {
+          rq["sample_token_ids"] = r.toks[k];
+          if (m.tok) rq["sample_text"] = m.tok->decode(r.toks[k]);
+        }
+        reqs.push_back(std::move(rq));
       }
       // All N short requests start decoding together only after the last prefill finishes at max_ttft (sched.cpp:626 pending_short_pf).
       const double overlap_dec_s = (max_total - max_ttft) / 1000.0;
@@ -2629,11 +2915,13 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         rep_steady.push_back(dec);
         rep_overlap.push_back(overlap_dec_tok_s);
         rep_ttft.push_back(ttft / n);
+        meas_tok += dec_tokens;
+        meas_win += dw;
       }
-      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, TTFT mean %.0f ms%s\n",
-                  n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, ttft / n,
+      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, win %llu, TTFT mean %.0f ms%s\n",
+                  n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, static_cast<unsigned long long>(dw), ttft / n,
                   inv ? std::format(", same as alone {}/{}", n - static_cast<int>(std::count_if(reqs.begin(), reqs.end(), [](const json& q) { return !q["same_as_alone"].get<bool>(); })), n).c_str() : "");
-      report["runs"].push_back({{"n", n}, {"rep", rep}, {"tokens", total}, {"wall_s", r.wall_ms / 1000.0},
+      report["runs"].push_back({{"n", n}, {"rep", rep}, {"tokens", total}, {"windows", dw}, {"wall_s", r.wall_ms / 1000.0},
                                 {"steady_sum_tok_s", dec}, {"steady_per_request_tok_s", dec / n},
                                 {"concurrent_decode_tok_s", overlap_dec_tok_s}, {"concurrent_decode_s", overlap_dec_s},
                                 {"concurrent_per_request_tok_s", overlap_dec_tok_s / n},
@@ -2650,12 +2938,15 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       const double pk_ov = *std::max_element(rep_overlap.begin(), rep_overlap.end());
       const double md_ov = med(rep_overlap);
       const double min_ttft = *std::min_element(rep_ttft.begin(), rep_ttft.end());
-      std::printf("N=%d GOLD (best-of-%zu, excl. warmup): peak steady %.2f tok/s (med %.2f, per-req %.2f), peak overlap-dec %.2f tok/s (med %.2f), min TTFT %.0f ms\n",
-                  n, rep_steady.size(), pk_st, md_st, pk_st / n, pk_ov, md_ov, min_ttft);
+      const double tok_per_win = meas_win > 0 ? static_cast<double>(meas_tok) / static_cast<double>(meas_win) : 0.0;
+      std::printf("N=%d GOLD (best-of-%zu, excl. warmup): peak steady %.2f tok/s (med %.2f, per-req %.2f), peak overlap-dec %.2f tok/s (med %.2f), tok/win=%.2f (%llu/%llu), min TTFT %.0f ms\n",
+                  n, rep_steady.size(), pk_st, md_st, pk_st / n, pk_ov, md_ov, tok_per_win,
+                  static_cast<unsigned long long>(meas_tok), static_cast<unsigned long long>(meas_win), min_ttft);
       report["summary"].push_back({{"n", n}, {"measured_reps", rep_steady.size()},
                                    {"peak_steady_tok_s", pk_st}, {"median_steady_tok_s", md_st},
                                    {"peak_overlap_dec_tok_s", pk_ov}, {"median_overlap_dec_tok_s", md_ov},
-                                   {"min_ttft_ms", min_ttft}});
+                                   {"tok_per_window", tok_per_win}, {"measured_tokens", meas_tok},
+                                   {"measured_windows", meas_win}, {"min_ttft_ms", min_ttft}});
     }
   }
   if (a.has("cancel-after")) {  // cancel the first of N requests after K tokens: the others must match their alone runs
@@ -2665,7 +2956,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       pick.push_back((item_idx >= 0 ? static_cast<size_t>(item_idx) : static_cast<size_t>(i)) % items.size());
     const RunOut r = run_batch(*sched, items, pick, a, 0, a.geti("cancel-after", 8), false, prose_tab);
     int same = 0;
-    for (size_t k = 1; k < pick.size(); ++k) same += !inv || r.toks[k] == alone[k];
+    for (size_t k = 1; k < pick.size(); ++k) {
+      if (inv) ++inv_comparisons;
+      same += !inv || r.toks[k] == alone[k];
+    }
     if (inv) mismatches += (n - 1) - same;
     const SchedStats st = sched->stats();
     std::printf("cancel: request 0 stopped after %zu tokens (%s), others same as alone %d/%d, scheduler active %d, cancelled %llu\n",
@@ -2687,6 +2981,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         const RunOut cold = run_batch(*sched, one, {0}, a, -1, -1, false, prose_tab);
         const RunOut warm = run_batch(*sched, one, {0}, a, -1, -1, true, prose_tab);
         const bool same = cold.toks[0] == warm.toks[0];
+        ++inv_comparisons;
         std::printf("turn %d of %s: prompt %zu tokens, TTFT without reuse %.0f ms, with reuse %.0f ms (%s, %d reused), tokens %s\n", turn, items[i].id.c_str(),
                     conv.prompt.size(), cold.usage[0].ttft_ms, warm.usage[0].ttft_ms, warm.usage[0].reuse_kind.c_str(), warm.usage[0].reused,
                     same ? "same" : "DIFFERENT");
@@ -2698,22 +2993,33 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
     report["turns"] = turns;
   }
-  const SchedStats st = sched->stats();
-  report["scheduler"] = {{"windows", st.windows}, {"decode_rows", st.decode_rows}, {"prefill_tokens", st.prefill_tokens},
-                         {"reuse_hits", st.reuse_hits}, {"est_window_us", st.est_window_us}, {"est_prefill_us_per_token", st.est_prefill_us_per_token},
-                         {"lane_windows", {st.lane_windows[0], st.lane_windows[1]}},
-                         {"stagger_mode", {st.stagger_mode[0], st.stagger_mode[1], st.stagger_mode[2], st.stagger_mode[3]}}};
-  report["invariance_mismatches"] = mismatches;
-  if (a.has("out")) {
-    std::ofstream o(utf8_path(a.get("out")));
-    if (!o) fail("vx bench: cannot write --out '{}'", a.get("out"));
-    o << report.dump(1);
-    if (!o) fail("vx bench: write failed for --out '{}'", a.get("out"));
-    std::printf("wrote %s\n", a.get("out").c_str());
+  accum_sched_delta(st_acc, sched->stats(), st_base);
+  report["scheduler"] = {{"windows", st_acc.windows},
+                         {"decode_rows", st_acc.decode_rows},
+                         {"prefill_tokens", st_acc.prefill_tokens},
+                         {"reuse_hits", st_acc.reuse_hits},
+                         {"est_window_us", st_acc.est_window_us},
+                         {"est_prefill_us_per_token", st_acc.est_prefill_us_per_token},
+                         {"lane_windows", {st_acc.lane_windows[0], st_acc.lane_windows[1]}},
+                         {"stagger_mode", {st_acc.stagger_mode[0], st_acc.stagger_mode[1],
+                                           st_acc.stagger_mode[2], st_acc.stagger_mode[3]}}};
+  const bool did_inv_check = inv_comparisons > 0;
+  report["invariance_checked"] = did_inv_check;
+  report["invariance_comparisons"] = inv_comparisons;
+  report["invariance_mismatches"] = did_inv_check ? json(mismatches) : json(nullptr);
+  total_mismatches += mismatches;
+  if (!out_specs.empty()) {
+    const std::string& out_p = out_specs[set_idx];
+    std::ofstream o(utf8_path(out_p));
+    if (!o) fail("vx bench: cannot write --out '{}'", out_p);
+    o << report.dump(1, ' ', false, json::error_handler_t::replace);
+    if (!o) fail("vx bench: write failed for --out '{}'", out_p);
+    std::printf("wrote %s\n", out_p.c_str());
+  }
+  if (did_inv_check) std::printf("invariance: %d mismatch(es)\n", mismatches);
   }
   sched->stop();
-  if (inv || n_turns >= 2) std::printf("invariance: %d mismatch(es)\n", mismatches);
-  return mismatches ? 3 : 0;
+  return total_mismatches ? 3 : 0;
 }
 
 // ---- vx fetch-mtp -------------------------------------------------------------------------------------------------------
@@ -3572,7 +3878,7 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
       if (!kv_str.empty() && kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
     if (cmd == "serve") return cmd_serve(a, gpu);
