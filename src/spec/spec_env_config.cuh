@@ -1450,7 +1450,8 @@ struct SpecEngine::Impl {
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
       cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
       if (cfg.dflash2_reserve_bytes == 0 && sc.allow_dflash2 && dflash2::live_enabled() &&
-          cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+          (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
+          !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
         const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
         if (d2m && !d2m->empty() && (!dflash2::checkpoint_is_dmtp(*d2m) || !sc.drafter.empty())) {
           const auto da = dflash2::resolve_env_device_assignment();

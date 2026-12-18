@@ -6856,13 +6856,13 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(tmp_root / "drafter_en");
         std::filesystem::create_directories(tmp_root / "drafter_plain");
         std::filesystem::create_directories(tmp_root / "gguf_dir");
-        auto touch_v = [](const std::filesystem::path& fp) {
+        auto touch_v = [](const std::filesystem::path& fp, int n_rows) {
           std::ofstream f(fp, std::ios::binary | std::ios::trunc);
-          f << "0\n1\n2\n3\n";
+          for (int i = 0; i < n_rows; ++i) f << i << "\n";
         };
-        touch_v(tmp_root / "drafter_en" / "vocab64k_en.txt");
-        touch_v(tmp_root / "gguf_dir" / "qwen4_enko_vocab128k_ids.txt");
-        touch_v(tmp_root / "gguf_dir" / "qwen4_en_vocab64k_ids.txt");
+        touch_v(tmp_root / "drafter_en" / "vocab64k_en.txt", 3);
+        touch_v(tmp_root / "gguf_dir" / "qwen4_enko_vocab128k_ids.txt", 6);
+        touch_v(tmp_root / "gguf_dir" / "qwen4_en_vocab64k_ids.txt", 4);
         const std::string got_coloc = vx::spec::dflash2::resolve_vocab_file_path(
             vx::platform::path_to_utf8(tmp_root / "drafter_en"), tmp_root / "gguf_dir",
             /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
@@ -6878,6 +6878,24 @@ int main(int argc, char** argv) {
             /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
         check(got_ko_def.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
               "PASS 56.3: default prefer_en_override=false must still select qwen4_enko_vocab128k_ids.txt");
+        check(vx::spec::dflash2::resolve_vocab_head_rows(
+                  vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                  2048, 248320, true, {}, true) == 4,
+              "PASS 56.3: resolve_vocab_head_rows must honor prefer_en_override=true");
+        check(vx::spec::dflash2::resolve_vocab_head_rows(
+                  vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                  2048, 248320, true, {}, false) == 6,
+              "PASS 56.3: resolve_vocab_head_rows default must read 128K file row count");
+        vx::spec::dflash2::CheckpointShape d2_sh_t{};
+        d2_sh_t.hidden_size = 2048;
+        d2_sh_t.vocab = 248320;
+        vx::spec::dflash2::DraftPlanOverride ov_en{};
+        ov_en.prefer_en_vocab = true;
+        const auto vp_en = vx::spec::dflash2::make_env_engine_vram_params(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), d2_sh_t, tmp_root / "gguf_dir",
+            8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_en);
+        check(vp_en.head_vocab_rows == 4,
+              "PASS 56.3: make_env_engine_vram_params must propagate plan_ov.prefer_en_vocab to head_vocab_rows");
         std::filesystem::remove_all(tmp_root, ec_rm);
       }
 

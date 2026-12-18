@@ -462,7 +462,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   // reference-check selection by default when S1 check runs (Unverified and Pending entries may run);
   // in Default-mode pure benchmark runs (--no-s1), default to --verify 0 so verified default kernels, fast_dflt,
   // and S3 auto_policy=1 match vx serve / vx bench unless --verify 1 is explicitly passed.
-  c.sel.verify = get(o, "verify", (has(o, "no-s1") && c.sel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+  c.sel.verify = get(o, "verify",
+                     (has(o, "no-s1") && (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset)) ? "0" : "1") != "0";
   if (has(o, "opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");  // lossy features asked for by name (e.g. kv_int8)
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
@@ -474,7 +475,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   // same (op, format) are left out (one bit class per mode)
   // hc3 2-limb is enabled by default in Default mode and needs the dense2 gate_up entries, so
   // Default mode leaves nothing out by default ("none"); reproducible / exact keep the S1 families
-  c.sel.disable = kern::split_selection_csv(get(o, "disable", c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+  c.sel.disable = kern::split_selection_csv(
+      get(o, "disable", (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) ? "none" : "*/dense2"),
+      "--disable");
   // S3's stage off by default when S1 check runs; in pure --no-s1 Default-mode runs, enable all tracks ("none") by default
   const std::string dflt_track_off = (has(o, "no-s1") && c.sel.mode == kern::Mode::Default && !c.sel.verify) ? "none" : "s3";
   if (get(o, "track-off", dflt_track_off) != "none") c.tracks_off = split(get(o, "track-off", dflt_track_off), ',');
@@ -598,8 +601,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
+  const bool d2_mode_ok = (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance;
   sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
-                     !exact_or_repro && !c.sel.verify;
+                     d2_mode_ok && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
     if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
@@ -2071,7 +2075,8 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
     if (!dflash2::enabled() || has(o, "no-drafter") || get(o, "policies", "") == "none" ||
-        s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
+        (s.cfg.sel.mode != kern::Mode::Default && !s.cfg.sel.lossless_preset) ||
+        s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
       s.sc.allow_dflash2 = false;
     }
     const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
@@ -2886,9 +2891,12 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       asel.mode = amp.mode;
       asel.fast_preset = amp.fast_preset;
       asel.lossless_preset = amp.lossless_alias;
-      asel.verify = get(a, "verify", (has(a, "no-s1") && asel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+      asel.verify = get(a, "verify",
+                        (has(a, "no-s1") && (asel.mode == kern::Mode::Default || asel.lossless_preset)) ? "0" : "1") != "0";
       if (has(a, "opt-in")) asel.opt_in = kern::split_selection_csv(get(a, "opt-in"), "--opt-in");
-      asel.disable = kern::split_selection_csv(get(a, "disable", asel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+      asel.disable = kern::split_selection_csv(
+          get(a, "disable", (asel.mode == kern::Mode::Default || asel.lossless_preset) ? "none" : "*/dense2"),
+          "--disable");
       if (is_no_relax(a) && std::find(asel.disable.begin(), asel.disable.end(), "relax") == asel.disable.end()) {
         if (asel.disable.size() == 1 && asel.disable[0] == "none") asel.disable[0] = "relax";
         else asel.disable.push_back("relax");

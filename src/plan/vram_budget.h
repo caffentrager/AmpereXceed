@@ -169,6 +169,7 @@ struct ModelVramPlanOptions {
   KvMode explicit_kv_mode = KvMode::F16;
   bool kv_explicit = false;
   bool allow_dflash2 = false;
+  bool prefer_en_vocab = false;
   std::string dflash2_model_dir{};
   std::vector<int> planned_stage_devs{};
   uint64_t stage_dense_for_hint = 0;

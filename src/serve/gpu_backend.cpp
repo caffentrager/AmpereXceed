@@ -448,12 +448,28 @@ class GpuBackend final : public Backend {
       if (sb.kv_per_token > 0) kv_b_per_tok = sb.kv_per_token;
       state_b_per_slot = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
     }
+    const std::string lg_opt_early = [&]() -> std::string {
+      if (o.count("lang-guard")) return o.at("lang-guard");
+      if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) return elg;
+      return "off";
+    }();
+    const std::string lp_opt_early = [&]() -> std::string {
+      if (o.count("lang-profile")) return o.at("lang-profile");
+      if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) return elp;
+      return "";
+    }();
+    spec::LangGuardMode lg_mode_early = spec::LangGuardMode::Off;
+    spec::LangGuardProfile lg_profile_early = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(lg_opt_early, lp_opt_early, lg_mode_early, lg_profile_early);
+    const bool prefer_en_vocab_early =
+        (lg_profile_early == spec::LangGuardProfile::En || lg_profile_early == spec::LangGuardProfile::Latin);
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
     const bool draft_enabled_opt = !o.count("no-drafter") && (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
     const bool d2_policy_ok =
         draft_enabled_opt &&
-        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
+        (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+        !c.sel.require_batch_invariance && !c.sel.verify;
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
     const bool allow_d2_env = d2_build_live && d2_policy_ok;
     if (allow_d2_env) {
@@ -504,7 +520,8 @@ class GpuBackend final : public Backend {
       const uint64_t d1_phys_vram = spec::dflash2::effective_draft_vram_bytes(
           d1_phys_dev, (itp != phys_vram_by_dev.end()) ? itp->second : 0ULL);
       const int cc1 = cc_major_for_dev(primary_dev >= 0 ? primary_dev : d1_phys_dev, c.card.cc_major);
-      const spec::dflash2::DraftPlanOverride ov1 = (primary_dev >= 0) ? plan_ov : spec::dflash2::DraftPlanOverride{};
+      spec::dflash2::DraftPlanOverride ov1 = (primary_dev >= 0) ? plan_ov : spec::dflash2::DraftPlanOverride{};
+      ov1.prefer_en_vocab = plan_ov.prefer_en_vocab;
       const auto vp1 = spec::dflash2::make_env_engine_vram_params(
           *d2_env, d2_shape_bgt, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, cur_slots, cur_ctx,
           d1_phys_vram, {}, out_type_d2, cc1, emb_rows_d2, out_rows_d2, 0ULL, model_hint, ov1);
@@ -543,7 +560,8 @@ class GpuBackend final : public Backend {
         const auto itp2 = phys_vram_by_dev.find(secondary_dev);
         const uint64_t d2_eff_vram = spec::dflash2::effective_draft_vram_bytes(
             secondary_dev, (itp2 != phys_vram_by_dev.end()) ? itp2->second : d1_phys_vram);
-        const spec::dflash2::DraftPlanOverride ov2 = (secondary_dev >= 0) ? plan_ov : spec::dflash2::DraftPlanOverride{};
+        spec::dflash2::DraftPlanOverride ov2 = (secondary_dev >= 0) ? plan_ov : spec::dflash2::DraftPlanOverride{};
+        ov2.prefer_en_vocab = plan_ov.prefer_en_vocab;
         vp2.q4_mode = spec::dflash2::env_q4_mode(vp2.cc_major, d2_eff_vram, vp2.use_q8, model_hint, ov2);
         vp2.host_emb = spec::dflash2::env_host_emb(d2_eff_vram, model_hint, ov2);
         vp2.host_cb = spec::dflash2::env_host_cb(d2_eff_vram, model_hint, ov2);
@@ -569,6 +587,7 @@ class GpuBackend final : public Backend {
     uint64_t vram_plan_total_dense_savings = 0ULL;
     plan::VramBudgetPlan vram_plan{};
     spec::dflash2::DraftPlanOverride vram_d2_plan{};
+    vram_d2_plan.prefer_en_vocab = prefer_en_vocab_early;
     spec::dflash2::ModelFootprintHint stage_d2_hint = make_d2_hint(mb.bytes.dense, mb.bytes.routed_expert);
     const std::optional<KvMode> initial_kv_mode = c.kv_mode;
     const uint64_t initial_kv_b_per_tok = kv_b_per_tok;
@@ -614,6 +633,7 @@ class GpuBackend final : public Backend {
       vp_opts.explicit_kv_mode = rkv.mode;
       vp_opts.kv_explicit = rkv.is_explicit;
       vp_opts.allow_dflash2 = allow_d2_env && d2_env && !d2_env->empty();
+      vp_opts.prefer_en_vocab = prefer_en_vocab_early;
       if (vp_opts.allow_dflash2) vp_opts.dflash2_model_dir = *d2_env;
       vp_opts.planned_stage_devs = has_multi_stages ? planned_stage_devs : std::vector<int>{c.device};
       vp_opts.stage_dense_for_hint = stg_dense_hint_now;
@@ -627,6 +647,7 @@ class GpuBackend final : public Backend {
       c.auto_head_rq.clear();
       vram_plan = {};
       vram_d2_plan = {};
+      vram_d2_plan.prefer_en_vocab = prefer_en_vocab_early;
       stage_d2_hint = make_d2_hint(stg_dense_hint_now, stg_exp_now);
 
       const plan::ModelVramPlanResult mvp = plan::evaluate_model_vram_plan(mf, mb, c.sel, vp_opts);
@@ -636,6 +657,7 @@ class GpuBackend final : public Backend {
       if (mvp.active) {
         vram_plan = mvp.plan;
         vram_d2_plan = mvp.dflash2_plan;
+        vram_d2_plan.prefer_en_vocab = prefer_en_vocab_early;
         if (vram_plan.max_rung_applied > 0) {
           if (!mvp.kv_explicit && vram_plan.kv_mode != gpu::resolve_kv_mode(c)) {
             c.kv_mode = vram_plan.kv_mode;
@@ -1451,21 +1473,7 @@ class GpuBackend final : public Backend {
                        "[vx serve] note: MTP drafter (embedded GGUF MTP / .vxd) not found; running target-only decode (pass --drafter <path.vxd|path.gguf|@embedded> to enable speculative decoding)\n");
         }
       }
-      const std::string lg_opt = [&]() -> std::string {
-        if (o.count("lang-guard")) return o.at("lang-guard");
-        if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) return elg;
-        return "off";
-      }();
-      const std::string lp_opt = [&]() -> std::string {
-        if (o.count("lang-profile")) return o.at("lang-profile");
-        if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) return elp;
-        return "";
-      }();
-      spec::LangGuardMode lg_preview_mode = spec::LangGuardMode::Off;
-      spec::LangGuardProfile lg_preview_profile = spec::LangGuardProfile::KoEn;
-      spec::parse_lang_guard_spec(lg_opt, lp_opt, lg_preview_mode, lg_preview_profile);
-      const bool prefer_en_vocab =
-          (lg_preview_profile == spec::LangGuardProfile::En || lg_preview_profile == spec::LangGuardProfile::Latin);
+      const bool prefer_en_vocab = prefer_en_vocab_early;
       auto resolve_auto_vocab = [&](const std::string& drafter_ref) -> std::string {
         const char* ev = std::getenv("VX_DRAFT_VOCAB");
         const std::string_view ev_sv = (ev && *ev) ? std::string_view(ev) : std::string_view{};
@@ -1515,7 +1523,7 @@ class GpuBackend final : public Backend {
           if (is_flash_next && prefer_128k) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
           if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
           if (is_qwen4_35b && prefer_128k) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
-          if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
+          if (is_qwen4_35b && lg_mode_early != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
           v_cands.push_back(dir / "vocab64k_ids.txt");
         }
         return pick_existing(v_cands);
@@ -1732,19 +1740,9 @@ class GpuBackend final : public Backend {
     // --lang-profile ko-en|en|latin|ko, optional --ban-mask <file>) and Korean-conversation-only
     // soft English prose penalty (--ko-en-penalty off|on|<float>|force[:<float>], VX_KO_EN_PENALTY).
     {
-      std::string lg_str = o.count("lang-guard") ? o.at("lang-guard") : "";
-      if (lg_str.empty()) {
-        if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
-        else lg_str = "off";
-      }
-      std::string lp_str = o.count("lang-profile") ? o.at("lang-profile") : "";
-      if (lp_str.empty()) {
-        if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
-      }
-      spec::LangGuardProfile lg_profile = spec::LangGuardProfile::KoEn;
-      spec::parse_lang_guard_spec(lg_str, lp_str, lg_mode_, lg_profile);
-      sc.dflash2_plan.prefer_en_vocab =
-          (lg_profile == spec::LangGuardProfile::En || lg_profile == spec::LangGuardProfile::Latin);
+      lg_mode_ = lg_mode_early;
+      const spec::LangGuardProfile lg_profile = lg_profile_early;
+      sc.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
 
       // Default OFF (opt-in via `--ko-en-penalty on|<float>` or `VX_KO_EN_PENALTY=on|<float>`).
       std::string ko_en_str = o.count("ko-en-penalty") ? o.at("ko-en-penalty") : "";
@@ -1921,6 +1919,7 @@ class GpuBackend final : public Backend {
         plan::ExtraKvCurve fb_d2_curve{};
         const uint64_t fb_dense = mb.bytes.dense > vram_plan_dense_savings ? (mb.bytes.dense - vram_plan_dense_savings) : 0ULL;
         sc.dflash2_plan = vram_d2_plan;
+        sc.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
         sc.dflash2_ep_world = 1;
         sc.dflash2_tp_devices = {c.device};
         sc.dflash2_model_hint = stage_d2_hint.total_model_vram_bytes > 0

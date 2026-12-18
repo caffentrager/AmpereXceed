@@ -544,8 +544,9 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
   const auto tap_dump_env = platform::env_utf8("VX_DFLASH2_TAP_DIR");
   const bool d2_tap_dump = tap_dump_env && !tap_dump_env->empty();
+  const bool d2_mode_ok = !exact_mode || sel.lossless_preset;
   const bool d2_tap_active =
-      opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible && !d2_tap_dump;
+      opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible && !d2_tap_dump;
   if (opts.prefill_allowed && !opts.tp_ep) {
     if (opts.prefill_workspace_bytes >= 0) {
       vbi.pf_2buf_bytes = static_cast<uint64_t>(opts.prefill_workspace_bytes);
@@ -613,7 +614,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.dflash2_vocab_explicit = (std::getenv("VX_DFLASH2_VOCAB") && *std::getenv("VX_DFLASH2_VOCAB"));
 
   // Co-resident DFlash2 / DMTP footprint & exact split savings (shared identically by vx plan, notice, and gpu_backend).
-  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible) {
+  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible) {
     std::vector<int> chk_devs = opts.planned_stage_devs;
     if (chk_devs.empty()) {
       for (size_t i = 0; i < n_stages; ++i) chk_devs.push_back(static_cast<int>(i));
@@ -636,10 +637,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
           mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
       const auto d2_sh = spec::dflash2::read_checkpoint_shape(d2_dir, mb.hp.n_embd, mb.hp.n_vocab);
       const int active_v = spec::dflash2::resolve_active_vocab(d2_sh.vocab, mb.hp.n_vocab, emb_rows, out_rows);
-      const int head_rows_128k =
-          spec::dflash2::resolve_vocab_head_rows(d2_dir, gguf_dir, d2_sh.hidden_size, active_v, true);
-      const int head_rows_64k =
-          spec::dflash2::resolve_vocab_head_rows(d2_dir, gguf_dir, d2_sh.hidden_size, active_v, false);
+      const int head_rows_128k = spec::dflash2::resolve_vocab_head_rows(
+          d2_dir, gguf_dir, d2_sh.hidden_size, active_v, true, {}, opts.prefer_en_vocab);
+      const int head_rows_64k = spec::dflash2::resolve_vocab_head_rows(
+          d2_dir, gguf_dir, d2_sh.hidden_size, active_v, false, {}, opts.prefer_en_vocab);
       auto vp_full = spec::dflash2::make_env_engine_vram_params(
           d2_dir, d2_sh, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
           64ULL << 30, {}, out_type, vbi.cc_major, emb_rows, out_rows);
@@ -693,7 +694,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   res.kv_explicit = vbi.kv_explicit;
   res.pf_bufs_explicit = vbi.pf_bufs_explicit;
   res.plan = compute_vram_budget_plan(vbi);
-  if (vbi.draft_full_bytes > 0) {
+  res.dflash2_plan.prefer_en_vocab = opts.prefer_en_vocab;
+  if (vbi.draft_full_bytes > 0 && !exact_mode && !reproducible) {
     res.dflash2_plan.active = true;
     res.dflash2_plan.host_emb = res.plan.dflash2_host_emb;
     res.dflash2_plan.host_cb = res.plan.dflash2_host_cb;
@@ -742,7 +744,9 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.cc_minor = cc_minor;
   opts.explicit_kv_mode = rkv.mode;
   opts.kv_explicit = rkv.is_explicit;
-  opts.allow_dflash2 = allow_dflash2 && sel.mode == kern::Mode::Default && !sel.require_batch_invariance && !sel.verify;
+  opts.allow_dflash2 =
+      allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
+      !sel.require_batch_invariance && !sel.verify;
   opts.planned_stage_devs = card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }

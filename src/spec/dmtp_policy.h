@@ -636,9 +636,11 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
 // Resolves output head vocabulary row count using the exact same file selection as dflash2_cuda.cu.
 inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                    int hidden_size, int active_vocab, bool prefer_128k,
-                                   const std::filesystem::path& exe_dir = {}) {
+                                   const std::filesystem::path& exe_dir = {},
+                                   bool prefer_en_override = false) {
   const int full_v = std::max(1, active_vocab);
-  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  const std::string vp =
+      resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir, prefer_en_override);
   if (vp.empty()) return full_v;
   const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
   return (n > 0) ? n : full_v;
@@ -788,7 +790,8 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
   p.out_rows = out_rows;
   const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
   const bool prefer_128k = plan_ov.active ? plan_ov.prefer_128k : auto_prefer_128k_vocab(draft_vram_bytes, hint);
-  p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
+  p.head_vocab_rows = resolve_vocab_head_rows(
+      model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir, plan_ov.prefer_en_vocab);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
   return p;
 }
