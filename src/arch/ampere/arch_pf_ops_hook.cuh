@@ -1046,7 +1046,7 @@ __global__ void __launch_bounds__(128, HILO ? 1 : 2) pf_qsa_attn_fa2_dense_amper
       } else {
         const __half* base_h = is_v ? p.v_tier_as<const __half>(is_ram) : p.k_tier_as<const __half>(is_ram);
         const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-        if (is_ram) {
+        if (has_ram) {
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;
@@ -1458,7 +1458,7 @@ __global__ void __launch_bounds__(128, HILO ? 2 : 3) pf_qsa_attn_sparse_ampere_k
       } else {
         const __half* base_h = is_v ? p.v_tier_as<const __half>(is_ram) : p.k_tier_as<const __half>(is_ram);
         const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-        if (is_ram) {
+        if (has_ram) {
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;
@@ -1829,7 +1829,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
       } else {
         const __half* base_h = is_v ? p.v_tier_as<const __half>(is_ram) : p.k_tier_as<const __half>(is_ram);
         const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-        if (is_ram) {
+        if (has_ram) {
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;

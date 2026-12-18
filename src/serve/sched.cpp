@@ -2592,7 +2592,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
       it.relax_r = spec::domain_relax_threshold(dom, r.g.sampler.relax_r, r.g.sampler.relax_r_prose);
     } else {
       const bool pr = r.g.sampler.prose && r.prose.prose();
-      it.relax_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
+      it.relax_r = pr ? (r.g.sampler.relax_r_prose >= 0.f ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r)
+                      : r.g.sampler.relax_r;
     }
     it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
   }

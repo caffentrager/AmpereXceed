@@ -22,6 +22,7 @@
 #include "offload/defer_queue.h"
 #include "offload/shared.h"
 #include "platform/platform.h"
+#include "quant/fitq.h"
 
 namespace vx::offload {
 class LayerDrainOwner;
@@ -61,6 +62,27 @@ inline bool e2_q8_gu(uint32_t t, bool allow_nl3 = false, bool allow_b32 = false)
   return allow_nl3 && (t == 51u || t == 52u || t == 53u || t == 56u || t == 57u);
 }
 inline bool e2_q8_dn(uint32_t t) { return t == 20u || t == 8u || t == 42u; }
+inline bool fitq_cpu_i8_env_on() {
+  const char* s = std::getenv("VX_FITQ_CPU_I8");
+  return !s || !*s || std::atoi(s) != 0;
+}
+inline bool fitq_q8_layer(uint32_t base_gu, uint32_t t_down, int d_model, bool fitq_env_on = fitq_cpu_i8_env_on()) {
+  if (!fitq_env_on) return false;
+  const bool gu_ok = quant::fitq::is_fitq(static_cast<int>(base_gu)) && d_model > 0 && (d_model % 128) == 0;
+  const bool dn_ok = quant::fitq::is_fitq(static_cast<int>(t_down));
+  return gu_ok || dn_ok;
+}
+// Unified CPU activation INT8 policy (E2 + FITQ): explicit `cpu_act=f32`, `--disable cpu-act-q8`,
+// `--disable s3`, Mode::Exact, and reproducible always force FP32 activations (`false`).
+inline bool resolve_cpu_act_q8(bool has_explicit_cpu_act, bool explicit_is_q8, bool reg_act_q8,
+                               bool any_e2_q8_layer, bool any_fitq_q8_layer,
+                               double fv, bool act_q8_auto_regime, bool act_q8_opt_in) noexcept {
+  if (!reg_act_q8) return false;
+  if (has_explicit_cpu_act) return explicit_is_q8 && (any_e2_q8_layer || any_fitq_q8_layer);
+  const bool e2_auto = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
+  const bool fitq_auto = any_fitq_q8_layer;
+  return e2_auto || fitq_auto;
+}
 
 struct CpuLaneConfig {
   std::vector<platform::LogicalCpu> p_cpus;   // grade-0 workers (one thread each)

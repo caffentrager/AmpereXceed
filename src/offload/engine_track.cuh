@@ -856,7 +856,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // cpu_act=q8 (lossy default-on in Default mode for 16 GB class / S5 tier / rule v0 when AVX2 is available; gated via Registry entry moe_cpu_act)
   const kern::Entry* act_e = e.pick("moe_cpu_act", kern::kAnyFormat, 1);
   const bool reg_act_q8 = act_e && act_e->impl == "cpu-act-q8" && offload::host_cpu_has_avx2() &&
-                          e.cfg.sel.mode == kern::Mode::Default &&
+                          !s.reproducible && e.cfg.sel.mode == kern::Mode::Default &&
                           !e.cfg.sel.has_disable("cpu-act-q8") &&
                           !e.cfg.sel.has_disable("s3", false);
   const bool act_q8_opt_in = e.cfg.sel.has_opt_in("cpu-act-q8") &&
@@ -2113,11 +2113,14 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
                                !e.cfg.sel.has_disable("s3", false);
     s.cfg.cpu.act_q8_b32 = offload::e2_q8_b32_on() && e.cfg.sel.has_opt_in("cpu-act-q8") && reg_act_q8;
     bool any_e2_q8_layer = false;
+    bool any_fitq_q8_layer = false;
     for (const auto& w : e.L) {
       const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu)));
       if (offload::e2_q8_gu(bt, s.cfg.cpu.act_q8_nl3, s.cfg.cpu.act_q8_b32) && offload::e2_q8_dn(w.t_down)) {
         any_e2_q8_layer = true;
-        break;
+      }
+      if (offload::fitq_q8_layer(bt, w.t_down, e.D.H)) {
+        any_fitq_q8_layer = true;
       }
     }
     const char* env_q8_act = std::getenv("VX_Q8_AUTO_ACT_Q8");
@@ -2129,11 +2132,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
         will_tier || q8_auto_act || (total_vram > 0 && total_vram <= (20ULL << 30)) ||
         gpu::link_below_hyst(e.cfg.device, e.link_gbs, 4.5, e.cfg.cached_h2d_gbs,
                              e.cfg.card.pcie_gen, e.cfg.card.pcie_width);
-    if (!o.count("cpu_act")) {
-      s.cfg.cpu.act_q8 = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in) && reg_act_q8;
-    } else if (!reg_act_q8 || !any_e2_q8_layer) {
-      s.cfg.cpu.act_q8 = false;
-    }
+    const bool has_cpu_act = o.count("cpu_act") != 0;
+    const bool explicit_q8 = has_cpu_act && (o.at("cpu_act") == "q8");
+    s.cfg.cpu.act_q8 = offload::resolve_cpu_act_q8(
+        has_cpu_act, explicit_q8, reg_act_q8, any_e2_q8_layer, any_fitq_q8_layer,
+        fv, act_q8_auto_regime, act_q8_opt_in);
     if (!will_tier && fv < 0.98) {
       const RamProbe rp_ap = ram_probe();
       const double avail_ap_gb = static_cast<double>(rp_ap.avail) / 1e9;

@@ -342,7 +342,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
       } else {
         const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
         const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-        if (is_ram) {
+        if (has_ram) {
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;
@@ -774,7 +774,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
         } else {
           const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
           const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-          if (is_ram) {
+          if (has_ram) {
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
               const int col = u * 64 + sl * 8;
@@ -1308,7 +1308,7 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
       } else {
         const __half* base_h = static_cast<const __half*>(is_v ? (is_ram ? qp.v_ram : qp.v) : (is_ram ? qp.k_ram : qp.k));
         const __half* src = base_h + bo + (valid ? (rb_dec + sl * 8) : 0);
-        if (is_ram) {
+        if (has_ram) {
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
             const int col = u * 64 + sl * 8;

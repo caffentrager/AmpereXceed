@@ -6486,8 +6486,12 @@ int main(int argc, char** argv) {
                 std::fabs(domain_relax_threshold(RelaxDomain::Code, 0.30f, 0.10f) - 0.45f) < 1e-6f &&
                 domain_relax_threshold(RelaxDomain::Json, 0.30f, 0.10f) == 0.0f &&
                 domain_relax_threshold(RelaxDomain::Reasoning, 0.30f, 0.10f) == 0.0f &&
-                domain_relax_threshold(RelaxDomain::Prose, 0.0f, 0.0f) == 0.0f,
-            "PASS 54.1: domain_relax_threshold must map Prose->0.10, Structured->0.25, Code->0.45, Json/Reasoning->0.0");
+                domain_relax_threshold(RelaxDomain::Prose, 0.0f, 0.0f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Prose, 0.30f, 0.0f) == 0.0f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Prose, 0.30f, -1.0f) - 0.30f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Structured, 0.30f, 0.0f) - 0.25f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Code, 0.30f, 0.0f) - 0.45f) < 1e-6f,
+            "PASS 54.1: domain_relax_threshold must honor explicit prose=0.0 lossless and unset prose<0 -> base_r");
 
       // 54.2: ProseTable::from_model + ProseState 5-domain classification across all transitions
       ScopedTempFile tmp_prose("vx_test_prose54.gguf");
@@ -6612,9 +6616,88 @@ int main(int argc, char** argv) {
         const auto [n_rr, n_rp, n_rd] = run_pol({{"mode", "fast"}, {"no-relax", "1"}});
         check(n_rr == 0.0f && n_rp < 0.0f && !n_rd,
               "PASS 54.3: --mode fast --no-relax must disable relax completely");
+        const auto [zp_rr, zp_rp, zp_rd] = run_pol({{"mode", "fast"}, {"relax-prose", "0"}});
+        check(std::fabs(zp_rr - 0.30f) < 1e-6f && zp_rp == 0.0f && zp_rd &&
+                  domain_relax_threshold(RelaxDomain::Prose, zp_rr, zp_rp) == 0.0f,
+              "PASS 54.3: --mode fast --relax-prose 0 must keep Prose strictly lossless (0.0) while preserving domain mode");
+        const auto [azp_rr, azp_rp, azp_rd] = run_pol({{"relax", "auto"}, {"relax-prose", "0"}});
+        check(std::fabs(azp_rr - 0.30f) < 1e-6f && azp_rp == 0.0f && azp_rd &&
+                  domain_relax_threshold(RelaxDomain::Prose, azp_rr, azp_rp) == 0.0f,
+              "PASS 54.3: --relax auto --relax-prose 0 must keep Prose strictly lossless (0.0)");
+        vx::spec::SamplerConfig sc_zp;
+        sc_zp.relax_r = zp_rr;
+        sc_zp.relax_r_prose = zp_rp;
+        sc_zp.relax_domain = zp_rd;
+        sc_zp.prose = tab54;
+        check(sc_zp.describe().find("prose=0,") != std::string::npos,
+              "PASS 54.3: SamplerConfig::describe() must report prose=0 when --relax-prose 0 is explicit");
+        vx::spec::SamplerConfig sc_inh;
+        sc_inh.relax_r = 0.30f;
+        sc_inh.relax_domain = true;
+        sc_inh.prose = tab54;
+        check(sc_inh.relax_r_prose < 0.f && sc_inh.describe().find("prose=0.3,") != std::string::npos,
+              "PASS 54.3: unset SamplerConfig::relax_r_prose (<0) must inherit relax_r=0.30");
       }
 
-      std::puts("PASS 54 5-domain adaptive relaxed acceptance (--mode fast / --relax auto) verified");
+      std::puts("PASS 54 5-domain adaptive relaxed acceptance (--mode fast / --relax auto / --relax-prose 0) verified");
+    }
+
+    // ---- PASS 55: Auto RAM-KV rebalance (never shrinks max_context) & unified FITQ/E2 CPU INT8 activation gate ----
+    {
+      // 55.1: Rebalance exact 12 GiB VRAM / 4 GiB RAM / 65,536-tok (1024-page) single-request scenario
+      const auto reb_tight = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/286);
+      check(reb_tight.usable_pages == 738 && reb_tight.usable_pages + 286 == 1024 &&
+                reb_tight.total_pages == 739 && !reb_tight.upfront_single,
+            "PASS 55.1: tight host RAM must top up VRAM pages so usable + ram never shrinks below max_pages");
+
+      // 55.2: Pinned RAM alloc failure / can_map==0 (actual_ram_pages=0) restores full VRAM upfront_single
+      const auto reb_fail = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/0);
+      check(reb_fail.usable_pages == 1024 && reb_fail.total_pages == 1024 && reb_fail.upfront_single,
+            "PASS 55.2: RAM KV allocation failure must restore full max_pages in VRAM with upfront_single=true");
+
+      // 55.3: Generous host RAM (393 + 631 == 1024) preserves 4% VRAM cap for expert residency
+      const auto reb_ok = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/631);
+      check(reb_ok.usable_pages == 393 && reb_ok.total_pages == 394 && !reb_ok.upfront_single,
+            "PASS 55.3: sufficient RAM pages must keep the 4% VRAM cap intact");
+
+      // 55.4: Non-auto-capped pools (explicit VX_KV_POOL_PAGES / multi-slot) must not be altered
+      const auto reb_noop = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/256, /*total_pages=*/257,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/false, /*actual_ram_pages=*/0);
+      check(reb_noop.usable_pages == 256 && reb_noop.total_pages == 257 && !reb_noop.upfront_single,
+            "PASS 55.4: explicit pool cap must not be overridden by auto RAM-KV rebalance");
+
+      // 55.5: Unified FITQ + E2 CPU INT8 activation gate (honors explicit cpu_act=f32, --disable cpu-act-q8, Exact/repro, VX_FITQ_CPU_I8=0)
+      check(vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                       static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 2048, true) &&
+                !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 2048, false) &&
+                !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::Q4_K),
+                                            static_cast<uint32_t>(vx::GgmlType::Q4_K), 2048, true),
+            "PASS 55.5: fitq_q8_layer must match FITQ types with env enabled and reject env=0 or non-FITQ");
+      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/true, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+                                             /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false),
+            "PASS 55.5: explicit cpu_act=f32 must disable FITQ CPU INT8 activations");
+      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/false,
+                                             /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false),
+            "PASS 55.5: --disable cpu-act-q8 / Exact / reproducible (reg_act_q8=false) must disable FITQ CPU INT8");
+      check(vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+                                            /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false),
+            "PASS 55.5: Default non-reproducible FITQ offload must enable CPU INT8 activations when permitted");
+      check(vx::offload::resolve_cpu_act_q8(/*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
+                                            /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false),
+            "PASS 55.5: explicit cpu_act=q8 on FITQ must enable CPU INT8 activations when reg_act_q8=true");
+      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+                                             /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false),
+            "PASS 55.5: non-FITQ E2 layers must preserve fv < 0.95 auto gate");
+
+      std::puts("PASS 55 auto RAM-KV rebalance and unified FITQ/E2 CPU INT8 activation gate verified");
     }
 
 #if defined(VX_HAVE_CUDA)

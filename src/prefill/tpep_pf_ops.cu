@@ -3566,6 +3566,14 @@ void pf_ampere_q8_imma_bind_ext_ws(int dev, const PfQ8ImmaExtWs* ws) {
 #endif
 }
 
+void pf_ampere_q8_imma_set_ext_protected(int dev, bool protect) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere_pf_imma_dense::set_ext_ws_protected(dev, protect);
+#else
+  (void)dev; (void)protect;
+#endif
+}
+
 bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,
                                  const int32_t* gfirst, const exec::RequestSlot* slots, kern::Pools p, int gl,
                                  const float* qkv, const float* conv_w, kern::Dims d, int n_rows,

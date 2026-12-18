@@ -244,6 +244,8 @@ struct Prefiller::Impl {
   uint8_t* scratch = nullptr;
   uint8_t* q8_imma_ws = nullptr;
   bool fitq_imma_ws_on = false;
+  bool ext_q8_aliases_pa = false;
+  bool pa_prepped_live = false;
   PfFitqImmaExtWs ext_fitq_ws{};
   PfGdnAmpereExtWs ext_gdn_ws{};
   PfQ8ImmaExtWs ext_q8_ws{};
@@ -612,6 +614,8 @@ struct Prefiller::Impl {
     ext_gdn_ws = {};
     ext_q8_ws = {};
     fitq_imma_ws_on = false;
+    ext_q8_aliases_pa = false;
+    pa_prepped_live = false;
     q8_imma_ws = nullptr;
     if (d_in) (void)cudaFree(d_in);
     if (h_in) (void)cudaFreeHost(h_in);
@@ -1020,11 +1024,13 @@ struct Prefiller::Impl {
         q8_imma_ws = nullptr;
         ext_q8_ws.base = PA.h;
         ext_q8_ws.bytes = pa_h_bytes;
+        ext_q8_aliases_pa = true;
       } else {
         const size_t alloc_b = std::max<size_t>(q8_x_bytes, align256(s * kmax * sizeof(__half)) + size_t{4096});
         q8_imma_ws = alloc<uint8_t>(alloc_b);
         ext_q8_ws.base = q8_imma_ws;
         ext_q8_ws.bytes = alloc_b;
+        ext_q8_aliases_pa = false;
       }
     }
     // scratch union: hc_ple (normed+mw+sigb), gdn (with Ampere GDN ws & ob2 alias), qsa, moe (with FITQ IMMA ws)
@@ -1259,12 +1265,24 @@ struct Prefiller::Impl {
     const Entry* e = I.reg.find("pf_gemm_hilo", T_F32, 1, I.cfg.card, I.cfg.sel);
     return e && e->impl == "tc22";
   }
+  void release_pa_ext_ws() {
+    if (ext_q8_aliases_pa && pa_prepped_live) {
+      pa_prepped_live = false;
+      if (!device_shared()) pf_ampere_q8_imma_set_ext_protected(I.cfg.device, false);
+    }
+  }
   void prep(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, int hilo_override = -1) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
     pf_tpep_cublas_invalidate_x(I.cfg.device);
     pb.raw_x = x;
     pb.raw_ldx = ldx;
-    if (pb.h == PA.h) pf_tpep_cublas_invalidate_x(I.cfg.device);
+    if (pb.h == PA.h) {
+      pf_tpep_cublas_invalidate_x(I.cfg.device);
+      if (ext_q8_aliases_pa) {
+        pa_prepped_live = true;
+        if (!device_shared()) pf_ampere_q8_imma_set_ext_protected(I.cfg.device, true);
+      }
+    }
     const bool need_lo = hilo_override >= 0 ? (hilo_override != 0) : eff_hilo();
     pf_prep_x_kernel<<<n, 256, 0, cs>>>(x, ldx, K, n, pb.h, need_lo ? pb.l : nullptr, pb.s, pb.sum);
     VX_CK(cudaGetLastError());
@@ -1310,6 +1328,7 @@ struct Prefiller::Impl {
   bool prep_dense(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, size_t max_w_elems,
                   bool all_native_ok, bool all_cublas_ok, bool preserve_ag_x = false) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
+    if (pb.h == PA.h) release_pa_ext_ws();
     if (!preserve_ag_x) pf_tpep_cublas_invalidate_x(I.cfg.device);
     if ((ldx & 3) == 0 && !device_shared() &&
         ((tpep && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70()) &&
@@ -1403,6 +1422,7 @@ struct Prefiller::Impl {
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0));
     const int step = (pa_hch_cap > 0 && n > pa_hch_cap) ? pa_hch_cap : n;
     const bool use_f16_io = skip_norm ? norm_is_f16 : (want_xhi && (step == n) && can_hc_f16_io(h, n));
+    release_pa_ext_ws();
     if (!skip_norm) {
       if (fast_glue) {
         pf_hc_norm_f16_fused(I.cfg.device, hdr, hy, h.norm, D, n, normed, want_xhi && (step == n), cs, use_f16_io);
@@ -1444,6 +1464,7 @@ struct Prefiller::Impl {
       } else {
         gemm(h.up, PA, n, mw, D.HCH);
       }
+      release_pa_ext_ws();
       if (fast_glue) {
         pf_hc_mix_f16_fused(I.cfg.device, hdr, mw, normed, D, n, mixed, want_xhi, cs, mw_is_f16 && use_f16_io);
       } else {
@@ -1457,6 +1478,7 @@ struct Prefiller::Impl {
                  float* wire_out, float* fp32_loc_out) {
     const bool fast_glue = !pf_repro_or_exact() && ((D.H & 3) == 0);
     const bool want_xhi = fast_glue && !eff_hilo();
+    release_pa_ext_ws();
     if (fast_glue) {
       pf_hc_norm_f16_fused(I.cfg.device, hdr, hy_loc, h.norm, D, n_loc, normed, want_xhi, cs);
     } else {
@@ -2622,6 +2644,7 @@ struct Prefiller::Impl {
         const bool ob2_fused_xhi = !pf_repro_or_exact() && D.vd == 128;
         const size_t w_out_e = static_cast<size_t>(w.out.nrows) * static_cast<size_t>(w.out.ncols);
         const bool w_out_native = w_native_dense_ok(w.out);
+        release_pa_ext_ws();
         const bool w_out_cublas = w_cublas_dense_ok(w.out);
         const bool skip_ob2_f32 =
             ob2_fused_xhi && !eff_hilo() && !dbg &&
@@ -2810,6 +2833,7 @@ struct Prefiller::Impl {
       } else if (tpep) {
         pf_tpep_allreduce_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, cs);
       } else if (fuse_attn_inj_ffn_norm) {
+        release_pa_ext_ws();
         pf_inject_hc_norm_f16_fused(I.cfg.device, hk, ybuf, inj, w.hc_ffn.norm, D, n, hy, normed,
                                     !eff_hilo(), cs, ffn_hc_f16_io);
       } else if (!pf_repro_or_exact() && ((D.H & 3) == 0)) {
@@ -3006,6 +3030,7 @@ struct Prefiller::Impl {
         const int fs = w.gate_sh.nrows;
         gemm(w.gate_sh, PA, n_f, gs, fs);
         gemm(w.up_sh, PA, n_f, us, fs);
+        release_pa_ext_ws();
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
@@ -3129,6 +3154,7 @@ struct Prefiller::Impl {
         const int fs = w.gate_sh.nrows;
         gemm(w.gate_sh, PA, n_f, gs, fs);
         gemm(w.up_sh, PA, n_f, us, fs);
+        release_pa_ext_ws();
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
@@ -3757,6 +3783,7 @@ struct Prefiller::Impl {
         }
       }
     } cublas_active_guard(I.cfg.device, R.fast_cublas_on);
+    pa_prepped_live = false;
     struct RunExtWsGuard {
       int dev = -1;
       bool bound = false;

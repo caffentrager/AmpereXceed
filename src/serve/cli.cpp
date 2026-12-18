@@ -2349,6 +2349,10 @@ RunOut run_batch(Scheduler& s, const std::vector<BenchItem>& items, const std::v
         g.sampler.relax_domain = cli_rd;
       } else {
         g.sampler.relax_r_prose = cli_rr;
+        if (prose_tab) {
+          g.sampler.prose = prose_tab;
+          g.sampler.relax_domain = cli_rd;
+        }
       }
     }
     g.seed = static_cast<uint64_t>(a.geti64("seed", 1)) + 1000003ull * pick[k];  // the item's seed: the same alone and together

@@ -23,6 +23,9 @@ bool is_active(int dev, int cc, bool cublas_available);
 // Bind / unbind external S4 workspace slice (zero cudaMalloc in hot path).
 void bind_ext_ws(int dev, void* base, size_t bytes);
 
+// Protect / unprotect the currently bound external S4 workspace slice (e.g. when aliased to live PA.h).
+void set_ext_ws_protected(int dev, bool protect);
+
 // Invalidate cached dynamic INT8 X and external FP16 X registration for `dev`.
 void invalidate_x_cache(int dev);
 

@@ -23,7 +23,7 @@ enum class RelaxDomain : uint8_t {
 // `p(t) >= R * p_max` (higher R = stricter; 0.0 = strictly lossless exact argmax).
 inline float domain_relax_threshold(RelaxDomain d, float base_r, float prose_r) {
   if (base_r <= 0.f && prose_r <= 0.f) return 0.f;
-  const float eff_prose = (prose_r > 0.f) ? prose_r : base_r;
+  const float eff_prose = (prose_r >= 0.f) ? prose_r : base_r;
   switch (d) {
     case RelaxDomain::Prose: return eff_prose;
     case RelaxDomain::Structured: return (base_r > 0.f) ? std::min(base_r, 0.25f) : 0.f;

@@ -325,7 +325,7 @@ SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, boo
     if (raw_rp < -1.0 || raw_rp > 1.0) fail("{}--relax-prose {}: expected value in [-1, 1]", ctx, raw_rp);
   }
   out.explicit_relax = has(o, "relax") && (relax_is_auto || raw_rr > 0.0);
-  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp >= 0.0;
+  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp > 0.0;
   if (no_relax && (out.explicit_relax || out.explicit_relax_prose || opt_in_relax)) {
     fail("{}--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax", ctx);
   }
@@ -858,7 +858,9 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     if (cfg.relax_domain && cfg.prose) {
       return domain_relax_threshold(prose[idx].domain(cfg.grammar != nullptr), cfg.relax_r, cfg.relax_r_prose);
     }
-    return (cfg.prose && prose[idx].prose()) ? cfg.relax_r_prose : cfg.relax_r;
+    return (cfg.prose && prose[idx].prose())
+               ? (cfg.relax_r_prose >= 0.f ? cfg.relax_r_prose : cfg.relax_r)
+               : cfg.relax_r;
   };
   se.set_device_sampler(dsampler);
   std::vector<PhiloxDecider> decs;

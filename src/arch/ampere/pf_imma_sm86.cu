@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
@@ -4017,6 +4018,9 @@ struct DevState {
   size_t xsc_cap = 0;
   void* ext_base = nullptr;
   size_t ext_bytes = 0;
+  bool ext_protected = false;
+  bool graph_pinned = false;
+  std::vector<void*> retired_bufs;  // old scratch allocations kept alive once CUDA Graph capture may hold their addresses
   int32_t* act_x_qs = nullptr;
   float* act_x_sc = nullptr;
   const float* last_raw_x = nullptr;
@@ -4085,13 +4089,22 @@ int env_q8_kernel_mode(bool pref_f16_acc = true) {
   return pref_f16_acc ? 4 : 1;
 }
 
+void release_or_retire_locked(DevState& D, void* ptr) {
+  if (!ptr) return;
+  if (D.graph_pinned) {
+    D.retired_bufs.push_back(ptr);
+  } else {
+    (void)cudaFree(ptr);
+  }
+}
+
 bool ensure_ws_locked(DevState& D, int n_tok, int K, bool allow_malloc, int32_t*& out_qs, float*& out_sc) {
   const size_t xqs_need = static_cast<size_t>(n_tok) * static_cast<size_t>(K >> 2);
   const size_t xsc_need = static_cast<size_t>(n_tok) * static_cast<size_t>(K >> 5);
   const size_t xqs_b = ((xqs_need * sizeof(int32_t)) + 255ull) & ~255ull;
   const size_t xsc_b = ((xsc_need * sizeof(float)) + 255ull) & ~255ull;
   if (D.ext_base) {
-    if (xqs_b + xsc_b > D.ext_bytes) return false;  // Stay strictly inside budgeted external S4 workspace
+    if (D.ext_protected || xqs_b + xsc_b > D.ext_bytes) return false;  // Stay strictly inside budgeted external S4 workspace
     uint8_t* ep = reinterpret_cast<uint8_t*>(D.ext_base);
     out_qs = reinterpret_cast<int32_t*>(ep);
     out_sc = reinterpret_cast<float*>(ep + xqs_b);
@@ -4112,7 +4125,7 @@ bool ensure_ws_locked(DevState& D, int n_tok, int K, bool allow_malloc, int32_t*
           (void)cudaGetLastError();
           return false;
         }
-        if (ptr) (void)cudaFree(ptr);
+        release_or_retire_locked(D, ptr);
         ptr = np;
         cap = need;
         return true;
@@ -4187,7 +4200,7 @@ bool ensure_x_f16_locked(DevState& D, const vx::kern::PfGemmArgs& a, cudaStream_
   const size_t need_bytes = ((need_elems * sizeof(__half)) + 255ull) & ~255ull;
   __half* dst = nullptr;
   if (D.ext_base) {
-    if (need_bytes > D.ext_bytes) return false;  // stay strictly inside budgeted Prefiller workspace; caller falls back to INT8 IMMA
+    if (D.ext_protected || need_bytes > D.ext_bytes) return false;  // stay strictly inside budgeted Prefiller workspace; caller falls back to INT8 IMMA
     dst = reinterpret_cast<__half*>(D.ext_base);
   } else {
     if (D.xf16_cap < need_elems) {
@@ -4202,7 +4215,7 @@ bool ensure_x_f16_locked(DevState& D, const vx::kern::PfGemmArgs& a, cudaStream_
         (void)cudaGetLastError();
         return false;
       }
-      if (D.x_f16_buf) (void)cudaFree(D.x_f16_buf);
+      release_or_retire_locked(D, D.x_f16_buf);
       D.x_f16_buf = np;
       D.xf16_cap = need_elems;
       D.last_f16_raw_x = nullptr;
@@ -4266,7 +4279,7 @@ bool try_launch_q8_fwht_imma_locked(DevState& D, const vx::kern::PfGemmArgs& a, 
   int m_chunk = a.M;
 
   if (D.ext_base) {
-    if (x_tot_b + 512ull >= D.ext_bytes) return false;
+    if (D.ext_protected || x_tot_b + 512ull >= D.ext_bytes) return false;
     const size_t rem_b = D.ext_bytes - x_tot_b;
     const size_t row_need = static_cast<size_t>(a.K) + sizeof(float);
     const size_t max_rows = (rem_b > 512ull) ? ((rem_b - 512ull) / row_need) : 0ull;
@@ -4305,7 +4318,7 @@ bool try_launch_q8_fwht_imma_locked(DevState& D, const vx::kern::PfGemmArgs& a, 
           (void)cudaGetLastError();
           return false;
         }
-        if (ptr) (void)cudaFree(ptr);
+        release_or_retire_locked(D, ptr);
         ptr = np;
         cap = need;
         return true;
@@ -4434,7 +4447,7 @@ bool try_launch_q8_fwht_b128_imma_locked(DevState& D, const vx::kern::PfGemmArgs
   int m_chunk = a.M;
 
   if (D.ext_base) {
-    if (x_tot_b + 512ull >= D.ext_bytes) return false;
+    if (D.ext_protected || x_tot_b + 512ull >= D.ext_bytes) return false;
     const size_t rem_b = D.ext_bytes - x_tot_b;
     const size_t row_need = static_cast<size_t>(a.K) + nb128 * sizeof(float);
     const size_t max_rows = (rem_b > 512ull) ? ((rem_b - 512ull) / row_need) : 0ull;
@@ -4473,7 +4486,7 @@ bool try_launch_q8_fwht_b128_imma_locked(DevState& D, const vx::kern::PfGemmArgs
           (void)cudaGetLastError();
           return false;
         }
-        if (ptr) (void)cudaFree(ptr);
+        release_or_retire_locked(D, ptr);
         ptr = np;
         cap = need;
         return true;
@@ -4811,11 +4824,26 @@ void bind_ext_ws(int dev, void* base, size_t bytes) {
   std::lock_guard<std::mutex> lk(D.mu);
   D.ext_base = base;
   D.ext_bytes = base ? bytes : 0;
+  D.ext_protected = false;
   D.last_raw_x = nullptr;
   D.last_f16_raw_x = nullptr;
   D.last_fwht_raw_x = nullptr;
   D.ext_f16_raw_x = nullptr;
   D.ext_f16_ptr = nullptr;
+}
+
+void set_ext_ws_protected(int dev, bool protect) {
+  if (dev < 0 || dev >= 64) return;
+  auto& D = dev_state(dev);
+  std::lock_guard<std::mutex> lk(D.mu);
+  D.ext_protected = protect;
+  if (protect) {
+    D.last_raw_x = nullptr;
+    D.last_f16_raw_x = nullptr;
+    D.last_fwht_raw_x = nullptr;
+    D.ext_f16_raw_x = nullptr;
+    D.ext_f16_ptr = nullptr;
+  }
 }
 
 void invalidate_x_cache(int dev) {
@@ -4864,7 +4892,7 @@ __half* acquire_x_f16(int dev, const float* raw_x, int64_t raw_ldx, int n_tok, i
   std::lock_guard<std::mutex> lk(D.mu);
   const size_t need_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
   const size_t need_bytes = ((need_elems * sizeof(__half)) + 255ull) & ~255ull;
-  if (!D.ext_base || need_bytes > D.ext_bytes) return nullptr;
+  if (!D.ext_base || D.ext_protected || need_bytes > D.ext_bytes) return nullptr;
   __half* dst = reinterpret_cast<__half*>(D.ext_base);
   D.act_x_f16 = dst;
   D.ext_f16_raw_x = raw_x;
@@ -4897,26 +4925,50 @@ void prewarm_capture_ws(int dev, int n_tok, int K) {
   auto& D = dev_state(dev);
   std::lock_guard<std::mutex> lk(D.mu);
   ensure_smem_carveout(dev);
-  int32_t* qs = nullptr;
-  float* sc = nullptr;
-  (void)ensure_ws_locked(D, n_tok, K, true, qs, sc);
-  if (!D.ext_base) {
-    const size_t need_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
-    const size_t need_bytes = ((need_elems * sizeof(__half)) + 255ull) & ~255ull;
-    if (D.xf16_cap < need_elems) {
-      size_t free_b = 0, tot_b = 0;
-      if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= need_bytes + (32ULL << 20)) {
-        __half* np = nullptr;
-        if (cudaMalloc(&np, need_bytes) == cudaSuccess) {
-          if (D.x_f16_buf) (void)cudaFree(D.x_f16_buf);
-          D.x_f16_buf = np;
-          D.xf16_cap = need_elems;
-        } else {
+  D.graph_pinned = true;
+  // Pre-allocate internal capture scratch buffers (D.x_qs, D.x_sc, D.x_f16_buf) at the caller's max bucket size.
+  // Any subsequent growth while graph_pinned == true retires old pointers instead of freeing them so earlier
+  // captured CUDA Graphs never retain freed device addresses.
+  const size_t xqs_need = static_cast<size_t>(n_tok) * static_cast<size_t>(K >> 2);
+  const size_t xsc_need = static_cast<size_t>(n_tok) * static_cast<size_t>(K >> 5);
+  if (D.xqs_cap < xqs_need || D.xsc_cap < xsc_need) {
+    size_t free_b = 0, tot_b = 0;
+    const size_t need_b = xqs_need * sizeof(int32_t) + xsc_need * sizeof(float);
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= need_b + (32ULL << 20)) {
+      auto grow_cap = [&](auto*& ptr, size_t& cap, size_t need) -> bool {
+        if (cap >= need) return true;
+        using T = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
+        T* np = nullptr;
+        if (cudaMalloc(&np, need * sizeof(T)) != cudaSuccess) {
           (void)cudaGetLastError();
+          return false;
         }
+        release_or_retire_locked(D, ptr);
+        ptr = np;
+        cap = need;
+        return true;
+      };
+      (void)grow_cap(D.x_qs, D.xqs_cap, xqs_need);
+      (void)grow_cap(D.x_sc, D.xsc_cap, xsc_need);
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  const size_t need_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
+  const size_t need_bytes = ((need_elems * sizeof(__half)) + 255ull) & ~255ull;
+  if (D.xf16_cap < need_elems) {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= need_bytes + (32ULL << 20)) {
+      __half* np = nullptr;
+      if (cudaMalloc(&np, need_bytes) == cudaSuccess) {
+        release_or_retire_locked(D, D.x_f16_buf);
+        D.x_f16_buf = np;
+        D.xf16_cap = need_elems;
       } else {
         (void)cudaGetLastError();
       }
+    } else {
+      (void)cudaGetLastError();
     }
   }
   D.last_raw_x = nullptr;

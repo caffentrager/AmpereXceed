@@ -2231,6 +2231,7 @@ struct Engine::Impl {
     }();
     int64_t env_ram_pages = 0;
     if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) env_ram_pages = std::max<int64_t>(0, std::atoll(erp));
+    bool auto_capped_single_vram = false;
     if (paged_on) {
       int env_pool_pages = cfg.kv_pool_pages;
       if (env_pool_pages <= 0) {
@@ -2264,6 +2265,7 @@ struct Engine::Impl {
             usable_pages = std::clamp<int64_t>(vram_cap_p, 64, D.max_pages - 1);
             total_pages = usable_pages + 1;
             upfront_single = false;
+            auto_capped_single_vram = true;
           }
         }
       } else {
@@ -2326,46 +2328,14 @@ struct Engine::Impl {
         }
       }
     }
-    P.n_vram_pages = std::max<int64_t>(1, total_pages);
-    P.n_ram_pages = 0;
-    P.n_pages_total = P.n_vram_pages;
-    P.gdn_state = dalloc<float>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
-    {
-      const bool default_non_repro = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
-      const bool opt_gdn_fp16 = !cfg.sel.has_disable("gdn-fp16") && cfg.sel.has_opt_in("gdn-fp16");
-      const char* env_gf16 = std::getenv("VX_GDN_STATE_FP16");
-      const bool env_off = env_gf16 && *env_gf16 &&
-                           (std::string_view(env_gf16) == "0" || std::string_view(env_gf16) == "off" ||
-                            std::string_view(env_gf16) == "false");
-      if (default_non_repro && opt_gdn_fp16 && !env_off && n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
-          !cfg.track_opts.count("s2")) {
-        P.gdn_state_f16 = dalloc<__half>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
-      }
-    }
-    P.gdn_conv = dalloc<float>(static_cast<size_t>(R) * n_gdn * 3 * D.conv_dim, &pool_bytes);
-    P.ple_hist = dalloc<float>(static_cast<size_t>(R) * 9 * D.HCH, &pool_bytes);
-    const uint64_t kv_begin = pool_bytes;
-    P.raw_keys = dalloc<float>(static_cast<size_t>(R) * n_qsa * 4 * D.ix_dim, &pool_bytes);
-    const size_t n_kv_elems = static_cast<size_t>(n_qsa) * P.n_vram_pages * D.page * D.kv_heads * D.hd;
-    P.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
-    P.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
     if (P.kv_mode == KvMode::Int8 || P.kv_mode == KvMode::K16V8 || P.kv_mode == KvMode::K8V4) {
       if (D.hd % kKvQ8Group) fail("gpu: quantized KV store needs a head dim multiple of {} (model: {})", kKvQ8Group, D.hd);
     }
     if (P.kv_mode == KvMode::Q4 || P.kv_mode == KvMode::K8V4) {
       if (D.hd != 256) fail("gpu: q4/k8v4 KV store requires head dim 256 (model: {})", D.hd);
     }
-    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_kv_elems)); ksb > 0) {
-      P.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb, &pool_bytes));
-    }
-    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_kv_elems)); vsb > 0) {
-      P.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb, &pool_bytes));
-    }
-    if (qjl_on && P.kv_mode == KvMode::Q4) {
-      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_kv_elems)); qjlb > 0) {
-        P.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb, &pool_bytes));
-      }
-    }
+    P.n_ram_pages = 0;
+    size_t ram_alloc_bytes = 0;
     if (ram_pages > 0 && n_qsa > 0) {
       const size_t n_ram_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(ram_pages) * D.page * D.kv_heads * D.hd;
       auto free_ram_partial = [&]() {
@@ -2411,19 +2381,61 @@ struct Engine::Impl {
         P.v_scale_ram = reinterpret_cast<__half*>(d_vs_ram);
         P.k_qjl_ram = reinterpret_cast<uint32_t*>(d_qjl_ram);
         P.n_ram_pages = ram_pages;
-        P.n_pages_total = P.n_vram_pages + P.n_ram_pages;
-        std::fprintf(stderr,
-                     "gpu: [KV-RAM] active sparse QSA KvTier::Ram enabled: vram_pages=%lld (%.1f MB) + ram_pages=%lld (%.1f MB pinned mapped), pooled_vram=%.1f MB -> max_active=%lld toks\n",
-                     static_cast<long long>(usable_pages),
-                     static_cast<double>(usable_pages) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
-                     static_cast<long long>(P.n_ram_pages),
-                     static_cast<double>(rkb + rvb + rksb + rvsb + rqjlb) / 1048576.0,
-                     static_cast<double>(P.n_pages_total) * static_cast<double>(pooled_page_bytes) / 1048576.0,
-                     static_cast<long long>((usable_pages + P.n_ram_pages) * D.page));
+        ram_alloc_bytes = rkb + rvb + rksb + rvsb + rqjlb;
       } else {
         free_ram_partial();
         std::fprintf(stderr, "gpu: [KV-RAM] pinned mapped host allocation for %lld RAM pages failed; continuing VRAM-only\n",
                      static_cast<long long>(ram_pages));
+      }
+    }
+    if (auto_capped_single_vram) {
+      const AutoRamKvRebalance reb = rebalance_auto_ram_kv(
+          D.max_pages, usable_pages, total_pages, upfront_single, auto_capped_single_vram, P.n_ram_pages);
+      usable_pages = reb.usable_pages;
+      total_pages = reb.total_pages;
+      upfront_single = reb.upfront_single;
+    }
+    P.n_vram_pages = std::max<int64_t>(1, total_pages);
+    P.n_pages_total = P.n_vram_pages + P.n_ram_pages;
+    if (P.n_ram_pages > 0) {
+      std::fprintf(stderr,
+                   "gpu: [KV-RAM] active sparse QSA KvTier::Ram enabled: vram_pages=%lld (%.1f MB) + ram_pages=%lld (%.1f MB pinned mapped), pooled_vram=%.1f MB -> max_active=%lld toks\n",
+                   static_cast<long long>(usable_pages),
+                   static_cast<double>(usable_pages) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+                   static_cast<long long>(P.n_ram_pages),
+                   static_cast<double>(ram_alloc_bytes) / 1048576.0,
+                   static_cast<double>(P.n_pages_total) * static_cast<double>(pooled_page_bytes) / 1048576.0,
+                   static_cast<long long>((usable_pages + P.n_ram_pages) * D.page));
+    }
+    P.gdn_state = dalloc<float>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
+    {
+      const bool default_non_repro = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+      const bool opt_gdn_fp16 = !cfg.sel.has_disable("gdn-fp16") && cfg.sel.has_opt_in("gdn-fp16");
+      const char* env_gf16 = std::getenv("VX_GDN_STATE_FP16");
+      const bool env_off = env_gf16 && *env_gf16 &&
+                           (std::string_view(env_gf16) == "0" || std::string_view(env_gf16) == "off" ||
+                            std::string_view(env_gf16) == "false");
+      if (default_non_repro && opt_gdn_fp16 && !env_off && n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+          !cfg.track_opts.count("s2")) {
+        P.gdn_state_f16 = dalloc<__half>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
+      }
+    }
+    P.gdn_conv = dalloc<float>(static_cast<size_t>(R) * n_gdn * 3 * D.conv_dim, &pool_bytes);
+    P.ple_hist = dalloc<float>(static_cast<size_t>(R) * 9 * D.HCH, &pool_bytes);
+    const uint64_t kv_begin = pool_bytes;
+    P.raw_keys = dalloc<float>(static_cast<size_t>(R) * n_qsa * 4 * D.ix_dim, &pool_bytes);
+    const size_t n_kv_elems = static_cast<size_t>(n_qsa) * P.n_vram_pages * D.page * D.kv_heads * D.hd;
+    P.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
+    P.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_kv_elems)); ksb > 0) {
+      P.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb, &pool_bytes));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_kv_elems)); vsb > 0) {
+      P.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb, &pool_bytes));
+    }
+    if (qjl_on && P.kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_kv_elems)); qjlb > 0) {
+        P.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb, &pool_bytes));
       }
     }
     P.pooled = dalloc<float>(static_cast<size_t>(n_qsa) * P.n_pages_total * (D.page / D.ix_ratio) * D.ix_dim, &pool_bytes);
@@ -3716,7 +3728,10 @@ struct Engine::Impl {
     const bool auto_pf_hi = pf_host::pf_hi_auto_default(cfg.card.cc_major, cfg.card.cc_minor, cfg.sel);
     const int use_hilo = (cfg.sel.has_opt_in("pf_hi") || auto_pf_hi) ? 0 : 1;
 #if defined(CX_ARCH_PACK_AMPERE)
-    if (use_hilo == 0 && (w.type == T_Q8_0 || w.type == T_BF16 || w.type == T_F16)) {
+    // Device-global ampere_pf_imma_dense scratch/cache belongs exclusively to the primary engine stream `st`.
+    // Side streams (tp_sh_st / pf_r_sh_st running parallel shared-expert GEMMs) stay on their own isolated `pb` (`pf_r_prep[1..2]`).
+    const bool primary_stream = (s == st) && (!tp_sh_st || s != tp_sh_st) && (!pf_r_sh_st || s != pf_r_sh_st);
+    if (primary_stream && use_hilo == 0 && (w.type == T_Q8_0 || w.type == T_BF16 || w.type == T_F16)) {
       if (prepared_k != -2 - w.ncols) {
         vx::arch::ampere_pf_imma_dense::invalidate_x_cache(cfg.device);
       }
@@ -5005,12 +5020,21 @@ struct Engine::Impl {
     run_step(Step::Output, c);
   }
 
+  int max_capture_rows_ceiling(int R) const {
+    int cap_r = std::max(R, pf_r_gemm_on ? pf_r_max_rows : 0);
+    for (int k = 0; k < kWindowKinds; ++k) {
+      if (!kind_buckets[k].empty()) cap_r = std::max(cap_r, kind_buckets[k].back());
+    }
+    return cap_r;
+  }
+
   void prewarm_pf_r_for_capture(int R) {
 #if defined(CX_ARCH_PACK_AMPERE)
-    if (R >= pf_r_min_rows()) {
+    const int target_r = max_capture_rows_ceiling(R);
+    if (target_r >= pf_r_min_rows() || target_r > 16) {
       const int k_max = std::max(pf_r_kmax, D.HCH);
       if (k_max > 0 && (k_max & 31) == 0) {
-        vx::arch::ampere_pf_imma_dense::prewarm_capture_ws(cfg.device, R, k_max);
+        vx::arch::ampere_pf_imma_dense::prewarm_capture_ws(cfg.device, target_r, k_max);
       }
     }
 #else
@@ -5142,13 +5166,13 @@ struct Engine::Impl {
       if (first_stage && last_stage) return;
       std::fprintf(stderr, "[vx] note: VX_NO_S1_GRAPHS=1 ignored on pipeline stage [%d..%d)\n", cfg.layer_begin, cfg.layer_end);
     }
+    prewarm_pf_r_for_capture(0);
     for (int k = 0; k < kWindowKinds; ++k) {  // kind_buckets: set at load, before the buffers (rows_cap)
       if (external_spec && k == static_cast<int>(WindowKind::Tree)) continue;
       // Attached S2 stages execute exclusively via WindowKind::Tree; skip eager Decode graph capture
       // to save ~180-300 MB/GPU of CUDA Graph exec metadata (window_graph() still captures lazily on demand).
       if (cfg.spec_stage && k == static_cast<int>(WindowKind::Decode)) continue;
       for (int R : kind_buckets[k]) {
-        prewarm_pf_r_for_capture(R);
         for (int timed = 0; timed < (cfg.timing ? 2 : 1); ++timed) {
           (timed ? tgraphs : graphs)[{k, R}] = capture_exec([&] {
             enqueue_window(static_cast<WindowKind>(k), R, timed != 0);
