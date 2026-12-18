@@ -79,7 +79,17 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
 
   auto cur_kv_bytes = [&]() -> uint64_t {
     if (p.kv_mode == KvMode::Q4 && in.kv_q4_bytes > 0) return in.kv_q4_bytes;
+    if (p.kv_mode == KvMode::K8V4) {
+      if (in.kv_k8v4_bytes > 0) return in.kv_k8v4_bytes;
+      if (in.kv_int8_bytes > 0 && in.kv_q4_bytes > 0) return (in.kv_int8_bytes + in.kv_q4_bytes) / 2ULL;
+      return (in.kv_fp16_bytes * 2ULL) / 5ULL;
+    }
     if (p.kv_mode == KvMode::Int8 && in.kv_int8_bytes > 0) return in.kv_int8_bytes;
+    if (p.kv_mode == KvMode::K16V8) {
+      if (in.kv_k16v8_bytes > 0) return in.kv_k16v8_bytes;
+      if (in.kv_int8_bytes > 0) return (in.kv_fp16_bytes + in.kv_int8_bytes) / 2ULL;
+      return (in.kv_fp16_bytes * 3ULL) / 4ULL;
+    }
     if (p.kv_mode == KvMode::K32V16) {
       return in.kv_k32_bytes > 0 ? in.kv_k32_bytes : ((in.kv_fp16_bytes * 3ULL) / 2ULL);
     }
@@ -301,7 +311,7 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
   return finalize();
 }
 
-RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf) {
+RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf, int n_main_layers) {
   RqEligibleBytes out{};
   for (const auto* ti : mf.tensors()) {
     if (!ti || ti->type != static_cast<uint32_t>(GgmlType::Q8_0) || ti->shape.size() < 2) continue;
@@ -311,6 +321,20 @@ RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf) {
     if (nm == "output.weight" || nm == "output") {
       out.head += ti->nbytes;
       continue;
+    }
+    // Engine::Impl only loads/requantizes main body layers [0, n_main_layers); embedded MTP layer tensors
+    // (blk.<n_layer>.* or mtp.*) are never requantized by VX_DENSE_RQ.
+    if (nm.starts_with("mtp.")) continue;
+    if (n_main_layers > 0 && nm.starts_with("blk.")) {
+      size_t p = 4;
+      int blk_idx = 0;
+      bool has_digit = false;
+      while (p < nm.size() && nm[p] >= '0' && nm[p] <= '9') {
+        has_digit = true;
+        if (blk_idx < 1'000'000) blk_idx = blk_idx * 10 + (nm[p] - '0');
+        ++p;
+      }
+      if (has_digit && p < nm.size() && nm[p] == '.' && blk_idx >= n_main_layers) continue;
     }
     if (nm.find("hc_") != std::string_view::npos || nm.find("ffn_gate_inp") != std::string_view::npos ||
         nm.find("indexer") != std::string_view::npos || nm.find("token_embd") != std::string_view::npos ||
@@ -394,7 +418,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const bool multi = n_stages > 1;
   const double min_share = multi ? std::clamp(opts.min_stage_share, 0.01, 1.0) : 1.0;
 
-  const RqEligibleBytes full_rq = count_rq_eligible_bytes(mf);
+  const RqEligibleBytes full_rq = count_rq_eligible_bytes(mf, mb.hp.n_layer);
   res.rq_eligible.dense =
       multi ? static_cast<uint64_t>(static_cast<double>(full_rq.dense) * min_share) : full_rq.dense;
   res.rq_eligible.head = multi ? 0ULL : full_rq.head;
@@ -490,9 +514,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
     return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
   };
   vbi.kv_fp16_bytes = tot_toks * kv_tok_for_mode(KvMode::F16);
+  vbi.kv_k16v8_bytes = tot_toks * kv_tok_for_mode(KvMode::K16V8);
   vbi.kv_k32_bytes = tot_toks * kv_tok_for_mode(KvMode::K32V16);
   vbi.kv_f32_bytes = tot_toks * kv_tok_for_mode(KvMode::F32);
   vbi.kv_int8_bytes = tot_toks * kv_tok_for_mode(KvMode::Int8);
+  vbi.kv_k8v4_bytes = tot_toks * kv_tok_for_mode(KvMode::K8V4);
   vbi.kv_q4_bytes = tot_toks * kv_tok_for_mode(KvMode::Q4);
   {
     StateConfig kc_s;
@@ -509,6 +535,17 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.runtime_fixed_bytes =
       tp_ep_cliff ? std::min<uint64_t>(opts.avail_vram_bytes / 4, 1'680'000'000ULL)
                   : (multi ? 900'000'000ULL : 650'000'000ULL);
+  std::string d2_dir = opts.dflash2_model_dir;
+  if (opts.allow_dflash2 && d2_dir.empty()) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL"); d2_env && !d2_env->empty()) {
+      d2_dir = *d2_env;
+    }
+  }
+  const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
+  const auto tap_dump_env = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+  const bool d2_tap_dump = tap_dump_env && !tap_dump_env->empty();
+  const bool d2_tap_active =
+      opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible && !d2_tap_dump;
   if (opts.prefill_allowed && !opts.tp_ep) {
     if (opts.prefill_workspace_bytes >= 0) {
       vbi.pf_2buf_bytes = static_cast<uint64_t>(opts.prefill_workspace_bytes);
@@ -527,8 +564,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       p2.bufs = 2;
       gpu::PfConfig p1 = p2;
       p1.bufs = 1;
-      vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p2, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
-      vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(mb, p1, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min));
+      vbi.pf_2buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(
+          mb, p2, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min, false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap_active));
+      vbi.pf_1buf_bytes = static_cast<uint64_t>(gpu::pf_host::pf_workspace_bytes(
+          mb, p1, eff_ctx, eff_slots, -1, eff_cc_maj, eff_cc_min, false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap_active));
       double layer_max = 0.0;
       for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
       const PfBufEnv pbe = resolve_pf_buf_env(layer_max, opts.avail_vram_bytes);
@@ -574,13 +613,6 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.dflash2_vocab_explicit = (std::getenv("VX_DFLASH2_VOCAB") && *std::getenv("VX_DFLASH2_VOCAB"));
 
   // Co-resident DFlash2 / DMTP footprint & exact split savings (shared identically by vx plan, notice, and gpu_backend).
-  std::string d2_dir = opts.dflash2_model_dir;
-  if (opts.allow_dflash2 && d2_dir.empty()) {
-    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL"); d2_env && !d2_env->empty()) {
-      d2_dir = *d2_env;
-    }
-  }
-  const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
   if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible) {
     std::vector<int> chk_devs = opts.planned_stage_devs;
     if (chk_devs.empty()) {

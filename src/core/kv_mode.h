@@ -4,6 +4,7 @@
 // while --kv f16|k32|f32|i8, VX_KV_DTYPE, or --mode exact can switch KV precision at runtime
 // within a single binary without recompiling.
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 
@@ -78,6 +79,12 @@ inline constexpr uint32_t kKvQjlWordsPerHead = 9u;
 inline constexpr uint64_t kKvQjlBytesPerHead = static_cast<uint64_t>(kKvQjlWordsPerHead) * sizeof(uint32_t);
 VX_KV_HD inline constexpr uint64_t kv_qjl_span_bytes(KvMode m, uint64_t elems) {
   return (m == KvMode::Q4) ? ((elems >> 8) * kKvQjlBytesPerHead) : 0ULL;
+}
+
+// Host-side runtime query for TurboQuant 1-bit QJL K-cache sidecar (enabled by default for KvMode::Q4; VX_KV_QJL=0 disables).
+inline bool kv_qjl_env_enabled() {
+  const char* e = std::getenv("VX_KV_QJL");
+  return !e || !*e || std::atoi(e) != 0;
 }
 
 // Unified byte offsets and lengths for a KV slice [elem_off, elem_off + elems).

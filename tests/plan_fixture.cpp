@@ -19,6 +19,7 @@
 #include "quant/nvfp4.h"
 #include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
+#include "gpu/kv_page_pool.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
@@ -28,11 +29,13 @@
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
+#include "spec/prose.h"
 #include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
@@ -165,13 +168,14 @@ void scrub_vx_environment() {
 }
 
 struct TestKv {
-  enum Kind { Str, I32, F32, I32Arr };
+  enum Kind { Str, I32, F32, I32Arr, StrArr };
   std::string key;
   Kind kind = I32;
   std::string s;
   int32_t i = 0;
   float f = 0.0f;
   std::vector<int32_t> ints;
+  std::vector<std::string> strs;
 
   static TestKv str(std::string k, std::string v) {
     TestKv kv;
@@ -199,6 +203,13 @@ struct TestKv {
     kv.key = std::move(k);
     kv.kind = I32Arr;
     kv.ints = std::move(v);
+    return kv;
+  }
+  static TestKv str_arr(std::string k, std::vector<std::string> v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = StrArr;
+    kv.strs = std::move(v);
     return kv;
   }
 };
@@ -274,6 +285,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
         push_u32(static_cast<uint32_t>(vx::gguf::ValueType::I32));
         push_u64(static_cast<uint64_t>(kv.ints.size()));
         for (int32_t x : kv.ints) push_i32(x);
+        break;
+      case TestKv::StrArr:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        push_u64(static_cast<uint64_t>(kv.strs.size()));
+        for (const auto& sv : kv.strs) push_str(sv);
         break;
     }
   }
@@ -6261,6 +6278,468 @@ int main(int argc, char** argv) {
             "PASS 51.4: scale=0 cleanly disables adapter without reloading");
 
       std::puts("PASS 51 v0.5.0 M6 HOBBIT mixed-precision offload & Runtime LoRA adapter math verified");
+    }
+
+    // PASS 52: Pack C2 Active Sparse QSA KvTier::Ram KvPagePool invariants (VRAM-first, RAM spill, KvTier tagging, COW, lent-tail isolation)
+    {
+      vx::gpu::KvPagePool kp;
+      constexpr int n_slots = 2, n_qsa = 2, max_pg = 6, pg_toks = 64;
+      constexpr int vram_usable = 2, vram_total = 3, sink_pg = 2, ram_base = 3, ram_pg = 4;
+      std::vector<int32_t> hbt(static_cast<size_t>(n_slots * n_qsa * max_pg), 0);
+      kp.init(n_slots, n_qsa, max_pg, pg_toks, vram_usable, vram_total + ram_pg, sink_pg, false, hbt.data(),
+              ram_base, ram_pg);
+      check(kp.total_usable_pages() == vram_usable + ram_pg && kp.free_page_count() == vram_usable + ram_pg &&
+                kp.free_vram_page_count() == vram_usable,
+            "PASS 52.1: KvPagePool VRAM+RAM initial capacity counts");
+      std::vector<std::pair<int32_t, int32_t>> copies;
+      int uploads = 0;
+      auto copy_fn = [&](int32_t d, int32_t s) { copies.push_back({d, s}); };
+      auto up_fn = [&](int) { ++uploads; };
+      // Request 0 needs 4 pages (256 tokens): pages 0,1 must be VRAM (0,1), pages 2,3 must spill to RAM (3,4).
+      kp.ensure_pages(0, 256, 0, copy_fn, up_fn);
+      const auto p0 = kp.get_slot_pages(0, 4);
+      check(p0.size() == 4 && p0[0] == 0 && p0[1] == 1 && p0[2] == 3 && p0[3] == 4,
+            "PASS 52.2: VRAM pages allocated first, overflow spills to RAM [3,4]");
+      check(!kp.is_ram_phys(p0[0]) && !kp.is_ram_phys(p0[1]) && kp.is_ram_phys(p0[2]) && kp.is_ram_phys(p0[3]),
+            "PASS 52.2: is_ram_phys classification exact");
+      check(kp.highest_used_page() == 1, "PASS 52.2: highest_used_page strictly tracks VRAM pages (< usable_pages)");
+      // Verify block-table entries encode KvTier::Vram for pages 0..1 and KvTier::Ram for pages 2..3 with unified phys ID.
+      for (int q = 0; q < n_qsa; ++q) {
+        const size_t base = static_cast<size_t>(q * max_pg);
+        const uint32_t e0 = static_cast<uint32_t>(hbt[base + 0]);
+        const uint32_t e2 = static_cast<uint32_t>(hbt[base + 2]);
+        const uint32_t e4 = static_cast<uint32_t>(hbt[base + 4]);
+        check(vx::exec::kv_tier(e0) == vx::exec::KvTier::Vram && vx::exec::kv_slot(e0) == 0u,
+              "PASS 52.3: VRAM page block-table entry");
+        check(vx::exec::kv_tier(e2) == vx::exec::KvTier::Ram && vx::exec::kv_slot(e2) == 3u,
+              "PASS 52.3: RAM page block-table entry carries KvTier::Ram + unified phys ID");
+        check(vx::exec::kv_tier(e4) == vx::exec::KvTier::Vram && vx::exec::kv_slot(e4) == static_cast<uint32_t>(sink_pg),
+              "PASS 52.3: unmapped page points to VRAM sink_page");
+      }
+      // Share slot 0 pages with slot 1, then trigger COW on RAM page 3 -> allocates fresh RAM page 5 and copies (5 <- 4).
+      kp.install_pages(1, p0, up_fn);
+      kp.ensure_pages(1, 256, 192, copy_fn, up_fn);
+      const auto p1 = kp.get_slot_pages(1, 4);
+      check(p1.size() == 4 && p1[2] == 3 && p1[3] == 5 && copies.size() == 1 && copies[0].first == 5 && copies[0].second == 4,
+            "PASS 52.4: COW on shared RAM page copies to fresh RAM page");
+      // Release both slots -> all VRAM and RAM pages return to their respective free lists.
+      kp.release_slot(0, 0, up_fn);
+      kp.release_slot(1, 0, up_fn);
+      check(kp.free_vram_page_count() == vram_usable && kp.free_page_count() == vram_usable + ram_pg &&
+                kp.highest_used_page() == -1,
+            "PASS 52.5: release_slot returns VRAM and RAM pages cleanly to separate pools");
+      std::puts("PASS 52 Pack C2 Active Sparse QSA KvTier::Ram KvPagePool invariants verified");
+    }
+
+    // PASS 53: v0.5.1 GitHub Issues #28, #29, #30 regressions (Q4 QJL env gating, K16V8/K8V4 VramBudgetInput,
+    //          Q4 QJL state_bytes, MTP exclusion in count_rq_eligible_bytes, DFlash2 prefill tap in pf_workspace_bytes,
+    //          and compact 1-buf 960 MB S4 prefill step-down on 8 GB 128K)
+    {
+      // 53.1 (#28): kv_qjl_env_enabled() defaults true and honors VX_KV_QJL=0/1 dynamically
+      {
+        ScopedEnv e_unset("VX_KV_QJL", nullptr);
+        check(vx::kv_qjl_env_enabled(), "PASS 53.1: kv_qjl_env_enabled defaults true when VX_KV_QJL is unset");
+        ScopedEnv e_off("VX_KV_QJL", "0");
+        check(!vx::kv_qjl_env_enabled(), "PASS 53.1: VX_KV_QJL=0 disables QJL");
+        ScopedEnv e_on("VX_KV_QJL", "1");
+        check(vx::kv_qjl_env_enabled(), "PASS 53.1: VX_KV_QJL=1 enables QJL");
+      }
+
+      // 53.2 (#29a): compute_vram_budget_plan must use kv_k8v4_bytes & kv_k16v8_bytes instead of falling back to FP16
+      {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = 7'000'000'000ULL;  // 8 GB card usable VRAM where 128K K8V4 keeps >=1.5 GB expert cache, while 128K FP16 overflows
+        in.dense_bytes = 2'650'000'000ULL;
+        in.dense_rq_eligible_bytes = 1'490'000'000ULL;
+        in.head_rq_eligible_bytes = 320'000'000ULL;
+        in.routed_expert_bytes = 10'000'000'000ULL;
+        in.kv_fp16_bytes = 3'422'552'064ULL;    // 128K FP16 (~3.42 GB) -> overflows and triggers lossy Rung 5b
+        in.kv_k16v8_bytes = 2'600'000'000ULL;
+        in.kv_int8_bytes = 1'790'000'000ULL;
+        in.kv_k8v4_bytes = 1'237'319'680ULL;    // 128K K8V4 (~1.24 GB) -> fits cleanly with >=1.5 GB base expert cache
+        in.kv_q4_bytes = 1'017'118'720ULL;
+        in.gdn_state_fp32_bytes = 118'100'000ULL;
+        in.gdn_state_fp16_bytes = 59'050'000ULL;
+        in.runtime_fixed_bytes = 650'000'000ULL;
+        in.pf_2buf_bytes = 1'150'000'000ULL;
+        in.pf_1buf_bytes = 880'000'000ULL;
+        in.slots = 1;
+        in.ctx = 131072;
+        in.kv_explicit = true;
+        in.explicit_kv_mode = vx::KvMode::K8V4;
+
+        const VramBudgetPlan p_k8v4 = compute_vram_budget_plan(in);
+        VramBudgetInput in_f16_cmp = in;
+        in_f16_cmp.explicit_kv_mode = vx::KvMode::F16;
+        const VramBudgetPlan p_f16_cmp = compute_vram_budget_plan(in_f16_cmp);
+        check(p_k8v4.kv_mode == vx::KvMode::K8V4 &&
+                  p_k8v4.dense_rq == DenseRqAuto::None &&
+                  p_k8v4.head_rq == DenseRqAuto::None &&
+                  p_f16_cmp.dense_rq != DenseRqAuto::None &&
+                  p_k8v4.planned_non_expert_bytes < in.vram_avail_bytes,
+              "PASS 53.2: explicit K8V4 128K must use kv_k8v4_bytes and avoid spurious Rung 5b dense_rq/head_rq");
+
+        VramBudgetInput in_k16 = in;
+        in_k16.vram_avail_bytes = 9'000'000'000ULL;
+        in_k16.explicit_kv_mode = vx::KvMode::K16V8;
+        const VramBudgetPlan p_k16 = compute_vram_budget_plan(in_k16);
+        VramBudgetInput in_f16 = in_k16;
+        in_f16.explicit_kv_mode = vx::KvMode::F16;
+        const VramBudgetPlan p_f16 = compute_vram_budget_plan(in_f16);
+        check(p_k16.kv_mode == vx::KvMode::K16V8 &&
+                  p_k16.planned_non_expert_bytes < p_f16.planned_non_expert_bytes &&
+                  (p_f16.planned_non_expert_bytes - p_k16.planned_non_expert_bytes) >= 700'000'000ULL,
+              "PASS 53.2: explicit K16V8 must use kv_k16v8_bytes instead of kv_fp16_bytes");
+      }
+
+      // 53.3 (#29b): state_bytes(KvMode::Q4) includes exact TurboQuant QJL sidecar (720 B/tok on Qwen4) when enabled
+      {
+        StateShape ss{};
+        ss.n_qsa = 10; ss.kv_heads = 2; ss.key_len = 256; ss.value_len = 256; ss.ix_dim = 128; ss.ix_ratio = 4;
+        StateConfig sc{};
+        sc.ctx = 131072; sc.requests = 1; sc.set_kv(vx::KvMode::Q4);
+        ScopedEnv e_on("VX_KV_QJL", "1");
+        const StateBytes sb_on = state_bytes(ss, sc);
+        ScopedEnv e_off("VX_KV_QJL", "0");
+        const StateBytes sb_off = state_bytes(ss, sc);
+        check(sb_on.kv_per_token - sb_off.kv_per_token == 720ULL &&
+                  sb_on.kv_per_request - sb_off.kv_per_request == 720ULL * 131072ULL,
+              "PASS 53.3: state_bytes(Q4) must add exact 720 B/tok (90 MiB @ 128K) QJL sidecar when VX_KV_QJL != 0");
+      }
+
+      // 53.4 (#29c): count_rq_eligible_bytes(mf, n_main_layers) must exclude embedded MTP tensors (blk.<n_layer>.* / mtp.*)
+      {
+        ScopedTempFile tmp("vx_test_rq_mtp.gguf");
+        // Q8_0: 34 bytes / 32 elements -> [256, 256] = 272 * 256 = 69,632 bytes per tensor.
+        constexpr uint64_t kQ8MatBytes = 272ULL * 256ULL;
+        const std::vector<TestTensorSpec> specs = {
+            {"blk.0.attn_q.weight", {256, 256}, 8u /*Q8_0*/, 0ULL},
+            {"blk.39.attn_q.weight", {256, 256}, 8u /*Q8_0*/, kQ8MatBytes},
+            {"blk.40.attn_q.weight", {256, 256}, 8u /*Q8_0*/, 2ULL * kQ8MatBytes},
+            {"blk.40.ffn_gate_shexp.weight", {256, 256}, 8u /*Q8_0*/, 3ULL * kQ8MatBytes},
+            {"mtp.proj.weight", {256, 256}, 8u /*Q8_0*/, 4ULL * kQ8MatBytes},
+            {"output.weight", {256, 256}, 8u /*Q8_0*/, 5ULL * kQ8MatBytes},
+        };
+        write_test_gguf(tmp.path, {TestKv::str("general.architecture", "qwen4exp")}, specs,
+                        static_cast<size_t>(6ULL * kQ8MatBytes));
+        const auto mf = vx::gguf::ModelFiles::open(tmp.path);
+        const RqEligibleBytes rq = count_rq_eligible_bytes(mf, /*n_main_layers=*/40);
+        check(rq.dense == 2ULL * kQ8MatBytes && rq.head == kQ8MatBytes,
+              "PASS 53.4: count_rq_eligible_bytes must exclude embedded MTP layer blk.40.* and mtp.* tensors");
+      }
+
+      // 53.5 (#30a): pf_workspace_bytes must account for DFlash2 d2_pf_tap [C, 5, H] fp16 when dflash2_tap=true
+      {
+        vx::model::ModelBinding mb{};
+        mb.hp.n_layer = 40; mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.hc_low_rank = 64;
+        mb.hp.n_head = 16; mb.hp.n_head_kv = 2; mb.hp.key_length = 256;
+        mb.hp.indexer_heads = 4; mb.hp.indexer_key_length = 128;
+        mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_group = 16; mb.hp.ssm_dt_rank = 32;
+        mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.expert_ff = 512; mb.hp.shared_ff = 512;
+        mb.hp.n_vocab = 248320;
+        mb.hp.compress_ratios.assign(40, 0);
+        for (int i = 3; i < 40; i += 4) mb.hp.compress_ratios[static_cast<size_t>(i)] = 4;
+        mb.bytes.routed_expert_per_layer.assign(40, 268'000'000ULL);
+        vx::gpu::PfConfig pf53{};
+        pf53.chunk = 16384; pf53.sub = 2048; pf53.bufs = 1; pf53.hilo = false;
+        const double ws_no_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 16384, 1, -1.0, 8, 6, false, "80,86", false);
+        const double ws_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 16384, 1, -1.0, 8, 6, false, "80,86", true);
+        const double exp_delta = 16384.0 * 5.0 * 2048.0 * 2.0 + 4096.0;  // +320 MiB + 4 KiB
+        check(std::fabs((ws_tap - ws_no_tap) - exp_delta) < 1.0,
+              "PASS 53.5: pf_workspace_bytes(dflash2_tap=true) must add exact C*5*H*2+4096 bytes (+320 MiB @ C=16384)");
+        pf53.chunk = 4096; pf53.sub = 1024;
+        const double ws4_no = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 131072, 1, -1.0, 8, 6, false, "80,86", false);
+        const double ws4_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf53, 131072, 1, -1.0, 8, 6, false, "80,86", true);
+        const double exp4_delta = 4096.0 * 5.0 * 2048.0 * 2.0 + 4096.0;  // +80 MiB + 4 KiB
+        check(std::fabs((ws4_tap - ws4_no) - exp4_delta) < 1.0,
+              "PASS 53.5: pf_workspace_bytes(dflash2_tap=true) must scale with C (+80 MiB @ C=4096)");
+      }
+
+      // 53.6 (#30b): compact 1-buf 960 MB S4 prefill floor rescues S4 on 6.34 GB 8 GB WDDM @ 128K K8V4
+      {
+        const uint64_t vram_3070 = 6'340'000'000ULL;
+        const uint64_t stg_dense = 3'450'000'000ULL;
+        const uint64_t rt_fixed = 500'000'000ULL;
+        const uint64_t kv_k8v4_tok = 9440ULL;  // Qwen4 K8V4 (10*2*(256+128+8+16) + 1280)
+        const uint64_t state_slot = 118'100'000ULL;
+        const auto fit_1100 = resolve_kv_budget(vram_3070, stg_dense, 1'100'000'000ULL, rt_fixed, 0ULL,
+                                                kv_k8v4_tok, state_slot, 1, 131072, true, true, false);
+        const auto fit_960 = resolve_kv_budget(vram_3070, stg_dense, 960'000'000ULL, rt_fixed, 0ULL,
+                                               kv_k8v4_tok, state_slot, 1, 131072, true, true, false);
+        check(fit_1100.disable_s4_prefill && !fit_960.disable_s4_prefill,
+              "PASS 53.6: compact 960 MB 1-buf S4 floor must keep S4 enabled on 6.34 GB @ 128K K8V4 where 1.10 GB failed");
+      }
+
+      std::puts("PASS 53 v0.5.1 GitHub Issues #28/#29/#30 regressions verified");
+    }
+
+    // PASS 54: 5-domain adaptive relaxed acceptance (--mode fast / --relax auto) + domain threshold & CLI policy tests
+    {
+      using vx::spec::ProseState;
+      using vx::spec::ProseTable;
+      using vx::spec::RelaxDomain;
+      using vx::spec::domain_relax_threshold;
+
+      // 54.1: domain_relax_threshold exact per-domain thresholds (Prose=0.10, Structured=0.25, Code=0.45, Json/Reasoning=0.0)
+      check(std::fabs(domain_relax_threshold(RelaxDomain::Prose, 0.30f, 0.10f) - 0.10f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Structured, 0.30f, 0.10f) - 0.25f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Code, 0.30f, 0.10f) - 0.45f) < 1e-6f &&
+                domain_relax_threshold(RelaxDomain::Json, 0.30f, 0.10f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Reasoning, 0.30f, 0.10f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Prose, 0.0f, 0.0f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Prose, 0.30f, 0.0f) == 0.0f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Prose, 0.30f, -1.0f) - 0.30f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Structured, 0.30f, 0.0f) - 0.25f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Code, 0.30f, 0.0f) - 0.45f) < 1e-6f,
+            "PASS 54.1: domain_relax_threshold must honor explicit prose=0.0 lossless and unset prose<0 -> base_r");
+
+      // 54.2: ProseTable::from_model + ProseState 5-domain classification across all transitions
+      ScopedTempFile tmp_prose("vx_test_prose54.gguf");
+      // Tokens: 0="hello", 1="|", 2="```", 3="python", 4="{", 5="}", 6="<think>", 7="</think>", 8="12345", 9="world"
+      const std::vector<std::string> vocab54 = {
+          "hello", "|", "```", "python", "{", "}", "<think>", "</think>", "12345", "world"};
+      // Mark <think> (6) and </think> (7) as control tokens (token_type=3) to verify tagging occurs before control skip!
+      const std::vector<int32_t> ttypes54 = {1, 1, 1, 1, 1, 1, 3, 3, 1, 1};
+      write_test_gguf(tmp_prose.path,
+                      {TestKv::str("general.architecture", "qwen4exp"),
+                       TestKv::str_arr("tokenizer.ggml.tokens", vocab54),
+                       TestKv::i32_arr("tokenizer.ggml.token_type", ttypes54)},
+                      {}, 0);
+      const auto mf54 = vx::gguf::ModelFiles::open(tmp_prose.path);
+      const auto tab54 = ProseTable::from_model(mf54);
+      check(tab54 && tab54->think_tag.size() == vocab54.size() &&
+                tab54->think_tag[6] == 1 && tab54->think_tag[7] == 2,
+            "PASS 54.2: ProseTable::from_model must tag control tokens <think>=1 and </think>=2");
+
+      // (a) Natural prose + grammar override -> Json (0.0)
+      {
+        ProseState st_prose(tab54);
+        for (int k = 0; k < 20; ++k) st_prose.push(k % 2 == 0 ? 0 : 9);
+        check(st_prose.domain(false) == RelaxDomain::Prose &&
+                  st_prose.domain(true) == RelaxDomain::Json,
+              "PASS 54.2a: natural words classify as Prose; active grammar overrides to Json (0.0)");
+      }
+      // (b) Markdown table (pipes > 1) -> Structured (0.25)
+      {
+        ProseState st_md(tab54);
+        st_md.push(1);
+        st_md.push(0);
+        st_md.push(1);
+        st_md.push(9);
+        check(st_md.domain(false) == RelaxDomain::Structured,
+              "PASS 54.2b: markdown pipes classify as Structured (0.25)");
+      }
+      // (c) Code fence ```python ... ``` -> Code (0.45), closing restores Prose
+      {
+        ProseState st_code(tab54);
+        for (int k = 0; k < 20; ++k) st_code.push(0);
+        st_code.push(2);  // ``` (run=3)
+        st_code.push(3);  // python (toggles in_fence=1)
+        check(st_code.domain(false) == RelaxDomain::Code && !st_code.prose(),
+              "PASS 54.2c: inside ``` code fence must classify as Code (0.45)");
+        st_code.push(2);  // closing ```
+        st_code.push(0);  // next prose token toggles in_fence=0
+        check(st_code.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2c: closing ``` fence must return to Prose");
+      }
+      // (d) Free JSON {...} -> Json (0.0), closing restores Prose
+      {
+        ProseState st_json(tab54);
+        st_json.push(4);  // {
+        st_json.push(0);
+        check(st_json.domain(false) == RelaxDomain::Json && !st_json.prose(),
+              "PASS 54.2d: open JSON brace depth > 0 must classify as Json (0.0)");
+        st_json.push(5);  // }
+        check(st_json.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2d: balanced JSON brace must leave Json domain");
+      }
+      // (e) <think>...</think> (including prompt-synced open <think> and stray brace isolation) -> Reasoning (0.0)
+      {
+        ProseState st_th(tab54);
+        st_th.sync_prompt_think({0, 6}, false);  // prompt ends with open <think>
+        check(st_th.domain(false) == RelaxDomain::Reasoning && !st_th.prose(),
+              "PASS 54.2e: prompt-opened <think> must start in Reasoning (0.0)");
+        st_th.push(4);  // stray '{' inside <think> must NOT pollute post-</think> answer
+        st_th.push(8);  // digits inside <think> must NOT pollute post-</think> answer
+        check(st_th.domain(false) == RelaxDomain::Reasoning,
+              "PASS 54.2e: tokens inside <think> stay in Reasoning (0.0)");
+        st_th.push(7);  // </think>
+        st_th.push(0);  // "hello"
+        check(st_th.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2e: </think> must reset stray think state and restore clean answer domain");
+      }
+      // (f) Digit-dense math outside <think> (>=25% digits with >=8 nonspace) -> Reasoning (0.0)
+      {
+        ProseState st_math(tab54);
+        st_math.push(8);  // "12345"
+        st_math.push(8);  // "12345" (10/10 digits = 100% >= 25%)
+        check(st_math.domain(false) == RelaxDomain::Reasoning,
+              "PASS 54.2f: digit-dense output (>=25% digits) must classify as Reasoning (0.0)");
+      }
+      // (g) All-backtick fence ``` followed immediately by '{' then '}' then closing ``` must NOT leak brace_depth
+      {
+        ProseState st_fb(tab54);
+        for (int k = 0; k < 20; ++k) st_fb.push(0);
+        st_fb.push(2);  // ``` (all=1, run=3)
+        st_fb.push(4);  // '{' immediately inside fence: must toggle in_fence=1 BEFORE brace_depth!
+        check(st_fb.domain(false) == RelaxDomain::Code && st_fb.brace_depth == 0,
+              "PASS 54.2g: '{' right after ``` must enter Code without leaking brace_depth");
+        st_fb.push(5);  // '}' inside fence
+        st_fb.push(2);  // closing ```
+        st_fb.push(0);  // prose resumes
+        check(st_fb.domain(false) == RelaxDomain::Prose && st_fb.brace_depth == 0,
+              "PASS 54.2g: closing ``` after fenced JSON example must cleanly return to Prose");
+      }
+
+      // 54.3: resolve_serve_relax_defaults policy matrix (default=lossless, fast=domain, --relax auto=domain, explicit numeric=legacy 2-tier)
+      {
+        ScopedEnv e_dr("VX_DEFAULT_RELAX", "");
+        auto run_pol = [](std::map<std::string, std::string> opts) {
+          vx::kern::Selection sel54 = vx::serve::build_serve_selection(opts);
+          float rr = -1.f, rp = -1.f;
+          bool rd = false;
+          vx::serve::resolve_serve_relax_defaults(opts, sel54, rr, rp, &rd);
+          return std::tuple<float, float, bool>{rr, rp, rd};
+        };
+        const auto [d_rr, d_rp, d_rd] = run_pol({});
+        check(d_rr == 0.0f && d_rp < 0.0f && !d_rd,
+              "PASS 54.3: --mode default must stay strictly lossless (relax=0.0, domain=false)");
+        const auto [f_rr, f_rp, f_rd] = run_pol({{"mode", "fast"}});
+        check(std::fabs(f_rr - 0.30f) < 1e-6f && std::fabs(f_rp - 0.10f) < 1e-6f && f_rd,
+              "PASS 54.3: --mode fast must activate 5-domain adaptive relax (0.30/0.10/domain=true)");
+        const auto [a_rr, a_rp, a_rd] = run_pol({{"relax", "auto"}});
+        check(std::fabs(a_rr - 0.30f) < 1e-6f && std::fabs(a_rp - 0.10f) < 1e-6f && a_rd,
+              "PASS 54.3: --relax auto must activate 5-domain adaptive relax (0.30/0.10/domain=true)");
+        const auto [e_rr, e_rp, e_rd] = run_pol({{"relax", "0.30"}});
+        check(std::fabs(e_rr - 0.30f) < 1e-6f && std::fabs(e_rp - 0.10f) < 1e-6f && !e_rd,
+              "PASS 54.3: explicit numeric --relax 0.30 must keep legacy 2-tier mode (domain=false)");
+        const auto [n_rr, n_rp, n_rd] = run_pol({{"mode", "fast"}, {"no-relax", "1"}});
+        check(n_rr == 0.0f && n_rp < 0.0f && !n_rd,
+              "PASS 54.3: --mode fast --no-relax must disable relax completely");
+        const auto [zp_rr, zp_rp, zp_rd] = run_pol({{"mode", "fast"}, {"relax-prose", "0"}});
+        check(std::fabs(zp_rr - 0.30f) < 1e-6f && zp_rp == 0.0f && zp_rd &&
+                  domain_relax_threshold(RelaxDomain::Prose, zp_rr, zp_rp) == 0.0f,
+              "PASS 54.3: --mode fast --relax-prose 0 must keep Prose strictly lossless (0.0) while preserving domain mode");
+        const auto [azp_rr, azp_rp, azp_rd] = run_pol({{"relax", "auto"}, {"relax-prose", "0"}});
+        check(std::fabs(azp_rr - 0.30f) < 1e-6f && azp_rp == 0.0f && azp_rd &&
+                  domain_relax_threshold(RelaxDomain::Prose, azp_rr, azp_rp) == 0.0f,
+              "PASS 54.3: --relax auto --relax-prose 0 must keep Prose strictly lossless (0.0)");
+        vx::spec::SamplerConfig sc_zp;
+        sc_zp.relax_r = zp_rr;
+        sc_zp.relax_r_prose = zp_rp;
+        sc_zp.relax_domain = zp_rd;
+        sc_zp.prose = tab54;
+        check(sc_zp.describe().find("prose=0,") != std::string::npos,
+              "PASS 54.3: SamplerConfig::describe() must report prose=0 when --relax-prose 0 is explicit");
+        vx::spec::SamplerConfig sc_inh;
+        sc_inh.relax_r = 0.30f;
+        sc_inh.relax_domain = true;
+        sc_inh.prose = tab54;
+        check(sc_inh.relax_r_prose < 0.f && sc_inh.describe().find("prose=0.3,") != std::string::npos,
+              "PASS 54.3: unset SamplerConfig::relax_r_prose (<0) must inherit relax_r=0.30");
+      }
+
+      std::puts("PASS 54 5-domain adaptive relaxed acceptance (--mode fast / --relax auto / --relax-prose 0) verified");
+    }
+
+    // ---- PASS 55: Auto RAM-KV rebalance (never shrinks max_context) & unified FITQ/E2 CPU INT8 activation gate ----
+    {
+      // 55.1: Rebalance exact 12 GiB VRAM / 4 GiB RAM / 65,536-tok (1024-page) single-request scenario
+      const auto reb_tight = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/286);
+      check(reb_tight.usable_pages == 738 && reb_tight.usable_pages + 286 == 1024 &&
+                reb_tight.total_pages == 739 && !reb_tight.upfront_single,
+            "PASS 55.1: tight host RAM must top up VRAM pages so usable + ram never shrinks below max_pages");
+
+      // 55.2: Pinned RAM alloc failure / can_map==0 (actual_ram_pages=0) restores full VRAM upfront_single
+      const auto reb_fail = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/0);
+      check(reb_fail.usable_pages == 1024 && reb_fail.total_pages == 1024 && reb_fail.upfront_single,
+            "PASS 55.2: RAM KV allocation failure must restore full max_pages in VRAM with upfront_single=true");
+
+      // 55.3: Generous host RAM (393 + 631 == 1024) preserves 4% VRAM cap for expert residency
+      const auto reb_ok = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/393, /*total_pages=*/394,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/true, /*actual_ram_pages=*/631);
+      check(reb_ok.usable_pages == 393 && reb_ok.total_pages == 394 && !reb_ok.upfront_single,
+            "PASS 55.3: sufficient RAM pages must keep the 4% VRAM cap intact");
+
+      // 55.4: Non-auto-capped pools (explicit VX_KV_POOL_PAGES / multi-slot) must not be altered
+      const auto reb_noop = vx::gpu::rebalance_auto_ram_kv(
+          /*max_pages=*/1024, /*usable_pages=*/256, /*total_pages=*/257,
+          /*upfront_single=*/false, /*auto_capped_single_vram=*/false, /*actual_ram_pages=*/0);
+      check(reb_noop.usable_pages == 256 && reb_noop.total_pages == 257 && !reb_noop.upfront_single,
+            "PASS 55.4: explicit pool cap must not be overridden by auto RAM-KV rebalance");
+
+      // 55.5: Unified FITQ + E2 CPU INT8 activation gate (separated flags; honors cpu_act=f32, --disable cpu-act-q8, Exact/repro, VX_FITQ_CPU_I8=0)
+      check(vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                       static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 2048, true) &&
+                !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 2048, false) &&
+                !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::Q4_K),
+                                            static_cast<uint32_t>(vx::GgmlType::Q4_K), 2048, true),
+            "PASS 55.5: fitq_q8_layer must match FITQ types with env enabled and reject env=0 or non-FITQ");
+      const auto pol_f32 = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/true, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_f32.e2 && !pol_f32.fitq && !pol_f32.any(),
+            "PASS 55.5: explicit cpu_act=f32 must disable both E2 and FITQ CPU INT8 activations");
+      const auto pol_dis = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/false,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_dis.e2 && !pol_dis.fitq && !pol_dis.any(),
+            "PASS 55.5: --disable cpu-act-q8 / Exact / reproducible (reg_act_q8=false) must disable both E2 and FITQ");
+      const auto pol_fitq_only = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_fitq_only.e2 && pol_fitq_only.fitq,
+            "PASS 55.5: Default non-reproducible FITQ-only offload must enable FITQ INT8 without enabling E2");
+      const auto pol_fitq_exp = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_fitq_exp.e2 && pol_fitq_exp.fitq,
+            "PASS 55.5: explicit cpu_act=q8 on FITQ-only model must enable act_q8_fitq");
+      const auto pol_mixed = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_mixed.e2 && pol_mixed.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false must NOT bypass E2 INT8 gate");
+      const auto pol_e2_hi = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_e2_hi.e2 && !pol_e2_hi.fitq,
+            "PASS 55.5: non-FITQ E2 layers must preserve fv < 0.95 auto gate");
+
+      // 55.6: MoeStage::Impl::load() finalizer keeps FITQ-only INT8 alive and preserves E2/FITQ isolation
+      {
+        vx::offload::CpuLaneConfig cfg_fitq_only;
+        cfg_fitq_only.act_q8 = pol_fitq_only.e2;
+        cfg_fitq_only.act_q8_fitq = pol_fitq_only.fitq;
+        vx::offload::finalize_cpu_act_q8(cfg_fitq_only, /*e2_q8_built=*/true, /*simd_ok=*/true,
+                                         /*any_e2_offload=*/false, /*any_fitq_offload=*/true);
+        check(!cfg_fitq_only.act_q8 && cfg_fitq_only.act_q8_fitq,
+              "PASS 55.6: FITQ-only model must retain act_q8_fitq=true after MoeStage finalizer");
+
+        vx::offload::CpuLaneConfig cfg_no_e2_build;
+        cfg_no_e2_build.act_q8 = true;
+        cfg_no_e2_build.act_q8_fitq = true;
+        vx::offload::finalize_cpu_act_q8(cfg_no_e2_build, /*e2_q8_built=*/false, /*simd_ok=*/true,
+                                         /*any_e2_offload=*/true, /*any_fitq_offload=*/true);
+        check(!cfg_no_e2_build.act_q8 && cfg_no_e2_build.act_q8_fitq,
+              "PASS 55.6: e2_q8_built=false must only gate E2 act_q8, not FITQ act_q8_fitq");
+
+        vx::offload::CpuLaneConfig cfg_no_simd;
+        cfg_no_simd.act_q8 = true;
+        cfg_no_simd.act_q8_fitq = true;
+        vx::offload::finalize_cpu_act_q8(cfg_no_simd, /*e2_q8_built=*/true, /*simd_ok=*/false,
+                                         /*any_e2_offload=*/true, /*any_fitq_offload=*/true);
+        check(!cfg_no_simd.act_q8 && !cfg_no_simd.act_q8_fitq,
+              "PASS 55.6: simd_ok=false must disable both E2 and FITQ INT8 paths");
+      }
+
+      std::puts("PASS 55 auto RAM-KV rebalance and separated FITQ/E2 CPU INT8 activation gate verified");
     }
 
 #if defined(VX_HAVE_CUDA)

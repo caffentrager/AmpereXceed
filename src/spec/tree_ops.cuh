@@ -718,25 +718,26 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     const float vv = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     if (cert) {
       const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
-      const int64_t k = kern::kv_index(d, p, ql, page_id, pos % d.page, j);
+      bool is_ram = false;
+      const int64_t k = kern::kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
       if constexpr (KvTypes<KM>::k_is_int8) {
-        kern::kvq8_store_row(p.k_as<int8_t>(), p.k_scale, k, x[i], sh);
+        kern::kvq8_store_row(p.k_tier_as<int8_t>(is_ram), p.k_scale_tier(is_ram), k, x[i], sh);
       } else if constexpr (KvTypes<KM>::k_is_q4) {
         kern::kvq4_hadamard256_inplace(x, i);
         const float k_rot = x[i];
-        const float k_hat = kern::kvq4_store_row_nohad(p.k_as<uint8_t>(), p.k_scale_u8(), k, k_rot);
-        if (p.k_qjl) kern::kvq4_store_qjl_256(p.k_qjl, k >> 8, k_rot, k_hat, x);
+        const float k_hat = kern::kvq4_store_row_nohad(p.k_tier_as<uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), k, k_rot);
+        if (uint32_t* qjl_p = p.k_qjl_tier(is_ram)) kern::kvq4_store_qjl_256(qjl_p, k >> 8, k_rot, k_hat, x);
       } else {
         using KT = typename KvTypes<KM>::k_t;
-        kern::kv_put(p.k_as<KT>()[k + i], x[i]);
+        kern::kv_put(p.k_tier_as<KT>(is_ram)[k + i], x[i]);
       }
       if constexpr (KvTypes<KM>::v_is_int8) {
-        kern::kvq8_store_row(p.v_as<int8_t>(), p.v_scale, k, vv, sh);
+        kern::kvq8_store_row(p.v_tier_as<int8_t>(is_ram), p.v_scale_tier(is_ram), k, vv, sh);
       } else if constexpr (KvTypes<KM>::v_is_q4) {
-        (void)kern::kvq4_store_row_nohad(p.v_as<uint8_t>(), p.v_scale_u8(), k, vv);
+        (void)kern::kvq4_store_row_nohad(p.v_tier_as<uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), k, vv);
       } else {
         using VT = typename KvTypes<KM>::v_t;
-        kern::kv_put(p.v_as<VT>()[k + i], vv);
+        kern::kv_put(p.v_tier_as<VT>(is_ram)[k + i], vv);
       }
     } else {
       const int64_t k = (sidx(ql, sc.n_slots, tr.slot) * d.kv_heads + j) * d.hd;
@@ -962,22 +963,54 @@ __global__ void __launch_bounds__(256) tree_qsa_scores_kernel(const WindowHeader
   if (lane == 0) scores[static_cast<int64_t>(r) * d.max_blocks + b] = s / sqrtf(static_cast<float>(d.ix_dim)) + (b_min > 0 ? 1e-30f : 0.f);
 }
 
-// K / V of token ti for row r: element index in the committed pages (page = true) or in the scratch slot of the
-// ancestor holding that position
-__device__ __forceinline__ int64_t kv_at(bool& page, const Row* rows, const TreeRow* trows, const int32_t* anc, const TreeRow& tr,
-                                         const Pools& p, const RequestSlot& rs, int ql, int ti, int j, const Dims& d, const Scratch& sc) {
+// K / V of token ti for row r: element index in the committed pages (tier = 1 VRAM / 2 RAM) or in scratch (tier = 0).
+__device__ __forceinline__ int64_t kv_at(uint8_t& tier, const Row* rows, const TreeRow* trows, const int32_t* anc, const TreeRow& tr,
+                                         const Pools& p, const RequestSlot& rs, int ql, int ti, int j, const Dims& d, const Scratch& sc,
+                                         bool has_ram = true) {
   int e = -1;
-  page = ti < tr.base;
+  bool page = ti < tr.base;
   if (!page) {
     e = anc_at(anc, tr, ti);
     page = e >= 0 && certain(rows[e]);
   }
   if (page) {
     const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
-    return kern::kv_index(d, p, ql, page_id, ti % d.page, j);
+    if (!has_ram) {
+      tier = 1;
+      return kern::kv_index(d, p, ql, page_id, ti % d.page, j);
+    }
+    bool is_ram = false;
+    const int64_t off = kern::kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram);
+    tier = is_ram ? uint8_t{2} : uint8_t{1};
+    return off;
   }
+  tier = 0;
   const int slot = e >= 0 ? trows[e].slot : -1 - e;
   return (sidx(ql, sc.n_slots, slot) * d.kv_heads + j) * d.hd;
+}
+
+template <class T>
+__device__ __forceinline__ const T* tree_k_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.k_as<const T>() : p.k_tier_as<const T>(tier == 2);
+}
+template <class T>
+__device__ __forceinline__ const T* tree_v_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.v_as<const T>() : p.v_tier_as<const T>(tier == 2);
+}
+__device__ __forceinline__ const __half* tree_ks_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.k_scale : p.k_scale_tier(tier == 2);
+}
+__device__ __forceinline__ const __half* tree_vs_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.v_scale : p.v_scale_tier(tier == 2);
+}
+__device__ __forceinline__ const uint8_t* tree_ksu8_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.k_scale_u8() : p.k_scale_u8_tier(tier == 2);
+}
+__device__ __forceinline__ const uint8_t* tree_vsu8_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.v_scale_u8() : p.v_scale_u8_tier(tier == 2);
+}
+__device__ __forceinline__ const uint32_t* tree_kqjl_ptr(const Pools& p, const Scratch& sc, uint8_t tier) {
+  return tier == 0 ? sc.k_qjl : p.k_qjl_tier(tier == 2);
 }
 
 // ops.cuh qsa_attn_kernel with K / V per token from pages or scratch (ancestor-only: the selection only lists the
@@ -1008,27 +1041,32 @@ __global__ void __launch_bounds__(256) tree_qsa_attn_kernel(const WindowHeader* 
   if constexpr (KvTypes<KM>::k_is_q4) {
     if (p.k_qjl) kern::kvq4_prep_q_qjl_warp8(qv, qjl, lane);
   }
+  const bool has_ram = (p.n_ram_pages > 0);
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
-    bool pg;
-    const int64_t e_base = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc);
+    uint8_t pg;
+    const int64_t e_base = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc, has_ram);
     const int64_t e = e_base + lane * 8;
     float s = 0.f;
     if constexpr (KvTypes<KM>::k_is_int8) {  // int8 store: code * scale (kern/kv_q8.cuh)
       float kf8[8];
-      kern::kvq8_load8(pg ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), pg ? p.k_scale : sc.k_scale, e, kf8);
+      const int8_t* kp = has_ram ? tree_k_ptr<int8_t>(p, sc, pg) : (pg ? p.k_as<const int8_t>() : sc.k_as<const int8_t>());
+      const __half* ks = has_ram ? tree_ks_ptr(p, sc, pg) : (pg ? p.k_scale : sc.k_scale);
+      kern::kvq8_load8(kp, ks, e, kf8);
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
     } else if constexpr (KvTypes<KM>::k_is_q4) {
       float kf8[8];
-      kern::kvq4_load8(pg ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), pg ? p.k_scale_u8() : sc.k_scale_u8(), e, kf8);
+      const uint8_t* kp = has_ram ? tree_k_ptr<uint8_t>(p, sc, pg) : (pg ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>());
+      const uint8_t* ks = has_ram ? tree_ksu8_ptr(p, sc, pg) : (pg ? p.k_scale_u8() : sc.k_scale_u8());
+      kern::kvq4_load8(kp, ks, e, kf8);
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
-      const uint32_t* qjl_ptr = pg ? p.k_qjl : sc.k_qjl;
+      const uint32_t* qjl_ptr = has_ram ? tree_kqjl_ptr(p, sc, pg) : (pg ? p.k_qjl : sc.k_qjl);
       if (qjl_ptr) s += kern::kvq4_dot_qjl_warp8(qjl_ptr, e_base >> 8, qjl, lane);
     } else {
       using KT = typename KvTypes<KM>::k_t;
-      const KT* kr = (pg ? p.k_as<const KT>() : sc.k_as<const KT>()) + e;
+      const KT* kr = (has_ram ? tree_k_ptr<KT>(p, sc, pg) : (pg ? p.k_as<const KT>() : sc.k_as<const KT>())) + e;
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kern::kv_get(kr[k]), s);
     }
@@ -1062,15 +1100,20 @@ __global__ void __launch_bounds__(256) tree_qsa_attn_kernel(const WindowHeader* 
 #pragma unroll 4
   for (int t = 0; t < n; ++t) {
     const int ti = tok[t];
-    bool pg;
-    const int64_t e = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc) + tid;
+    uint8_t pg;
+    const int64_t e = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc, has_ram) + tid;
     if constexpr (KvTypes<KM>::v_is_int8) {
-      acc = fmaf(scr[t], kern::kvq8_get(pg ? p.v_as<const int8_t>() : sc.v_as<const int8_t>(), pg ? p.v_scale : sc.v_scale, e), acc);
+      const int8_t* vp = has_ram ? tree_v_ptr<int8_t>(p, sc, pg) : (pg ? p.v_as<const int8_t>() : sc.v_as<const int8_t>());
+      const __half* vs = has_ram ? tree_vs_ptr(p, sc, pg) : (pg ? p.v_scale : sc.v_scale);
+      acc = fmaf(scr[t], kern::kvq8_get(vp, vs, e), acc);
     } else if constexpr (KvTypes<KM>::v_is_q4) {
-      acc = fmaf(scr[t], kern::kvq4_get(pg ? p.v_as<const uint8_t>() : sc.v_as<const uint8_t>(), pg ? p.v_scale_u8() : sc.v_scale_u8(), e), acc);
+      const uint8_t* vp = has_ram ? tree_v_ptr<uint8_t>(p, sc, pg) : (pg ? p.v_as<const uint8_t>() : sc.v_as<const uint8_t>());
+      const uint8_t* vs = has_ram ? tree_vsu8_ptr(p, sc, pg) : (pg ? p.v_scale_u8() : sc.v_scale_u8());
+      acc = fmaf(scr[t], kern::kvq4_get(vp, vs, e), acc);
     } else {
       using VT = typename KvTypes<KM>::v_t;
-      acc = fmaf(scr[t], kern::kv_get((pg ? p.v_as<const VT>() : sc.v_as<const VT>())[e]), acc);
+      const VT* vp = has_ram ? tree_v_ptr<VT>(p, sc, pg) : (pg ? p.v_as<const VT>() : sc.v_as<const VT>());
+      acc = fmaf(scr[t], kern::kv_get(vp[e]), acc);
     }
   }
   const float gate = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + h * 2 * d.hd + d.hd + tid];
@@ -1132,7 +1175,7 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
                                                                   Scratch sc) {
   __shared__ float scs[QG][C];  // scores, then exp(score - max)
   __shared__ int64_t koff[C];   // element offset of token t's K / V row
-  __shared__ bool kpg[C];       // in the pages (else in the scratch)
+  __shared__ uint8_t kpg[C];    // 0 = scratch, 1 = VRAM pages, 2 = RAM pages
   __shared__ float mx[QG], sm[QG];
   const int chunk = blockIdx.x, j = blockIdx.y, r = blockIdx.z;
   if (r >= hdr->n_rows) return;
@@ -1144,9 +1187,10 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
   const RequestSlot rs = slots[rows[r].req];
   const TreeRow tr = trows[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride + t0;
+  const bool has_ram = (p.n_ram_pages > 0);
   if (tid < nt) {
-    bool pg;
-    koff[tid] = kv_at(pg, rows, trows, anc, tr, p, rs, ql, SELF ? t0 + tid : tok[tid], j, d, sc);
+    uint8_t pg;
+    koff[tid] = kv_at(pg, rows, trows, anc, tr, p, rs, ql, SELF ? t0 + tid : tok[tid], j, d, sc, has_ram);
     kpg[tid] = pg;
   }
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
@@ -1163,36 +1207,74 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
     }
   }
   __syncthreads();
-  for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
-    const int t2 = t + 8 < nt ? t + 8 : t;
-    float kf[8], kg[8];
-    if constexpr (KvTypes<KM>::k_is_int8) {
-      kern::kvq8_load8(kpg[t] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t] ? p.k_scale : sc.k_scale, koff[t] + 8 * lane, kf);
-      kern::kvq8_load8(kpg[t2] ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), kpg[t2] ? p.k_scale : sc.k_scale, koff[t2] + 8 * lane, kg);
-    } else if constexpr (KvTypes<KM>::k_is_q4) {
-      kern::kvq4_load8(kpg[t] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t] + 8 * lane, kf);
-      kern::kvq4_load8(kpg[t2] ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), kpg[t2] ? p.k_scale_u8() : sc.k_scale_u8(), koff[t2] + 8 * lane, kg);
-    } else {
-      using KT = typename KvTypes<KM>::k_t;
-      kern::dense::kv_load8((kpg[t] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t] + 8 * lane, kf);
-      kern::dense::kv_load8((kpg[t2] ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t2] + 8 * lane, kg);
-    }
-#pragma unroll
-    for (int h = 0; h < QG; ++h) {
-      float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-      for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
-      if constexpr (KvTypes<KM>::k_is_q4) {
-        const uint32_t* qjl1 = kpg[t] ? p.k_qjl : sc.k_qjl;
-        const uint32_t* qjl2 = kpg[t2] ? p.k_qjl : sc.k_qjl;
-        if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjl[h], lane);
-        if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjl[h], lane);
+  if (!has_ram) {
+    for (int t = w; t < nt; t += 16) {  // fast 2-tier VRAM/scratch path (exact v0.5.0 SASS, 0 RAM pointer regs)
+      const int t2 = t + 8 < nt ? t + 8 : t;
+      const bool p1 = kpg[t] != 0, p2 = kpg[t2] != 0;
+      float kf[8], kg[8];
+      if constexpr (KvTypes<KM>::k_is_int8) {
+        kern::kvq8_load8(p1 ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), p1 ? p.k_scale : sc.k_scale, koff[t] + 8 * lane, kf);
+        kern::kvq8_load8(p2 ? p.k_as<const int8_t>() : sc.k_as<const int8_t>(), p2 ? p.k_scale : sc.k_scale, koff[t2] + 8 * lane, kg);
+      } else if constexpr (KvTypes<KM>::k_is_q4) {
+        kern::kvq4_load8(p1 ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), p1 ? p.k_scale_u8() : sc.k_scale_u8(), koff[t] + 8 * lane, kf);
+        kern::kvq4_load8(p2 ? p.k_as<const uint8_t>() : sc.k_as<const uint8_t>(), p2 ? p.k_scale_u8() : sc.k_scale_u8(), koff[t2] + 8 * lane, kg);
+      } else {
+        using KT = typename KvTypes<KM>::k_t;
+        kern::dense::kv_load8((p1 ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t] + 8 * lane, kf);
+        kern::dense::kv_load8((p2 ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t2] + 8 * lane, kg);
       }
-      s = kern::group_sum<32>(s);
-      u = kern::group_sum<32>(u);
-      if (lane == h) {
-        scs[h][t] = s * scale;
-        if (t2 != t) scs[h][t2] = u * scale;
+#pragma unroll
+      for (int h = 0; h < QG; ++h) {
+        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+        if constexpr (KvTypes<KM>::k_is_q4) {
+          const uint32_t* qjl1 = p1 ? p.k_qjl : sc.k_qjl;
+          const uint32_t* qjl2 = p2 ? p.k_qjl : sc.k_qjl;
+          if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjl[h], lane);
+          if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjl[h], lane);
+        }
+        s = kern::group_sum<32>(s);
+        u = kern::group_sum<32>(u);
+        if (lane == h) {
+          scs[h][t] = s * scale;
+          if (t2 != t) scs[h][t2] = u * scale;
+        }
+      }
+    }
+  } else {
+    for (int t = w; t < nt; t += 16) {  // 3-tier VRAM/RAM/scratch path
+      const int t2 = t + 8 < nt ? t + 8 : t;
+      const uint8_t p1 = kpg[t], p2 = kpg[t2];
+      float kf[8], kg[8];
+      if constexpr (KvTypes<KM>::k_is_int8) {
+        kern::kvq8_load8(tree_k_ptr<int8_t>(p, sc, p1), tree_ks_ptr(p, sc, p1), koff[t] + 8 * lane, kf);
+        kern::kvq8_load8(tree_k_ptr<int8_t>(p, sc, p2), tree_ks_ptr(p, sc, p2), koff[t2] + 8 * lane, kg);
+      } else if constexpr (KvTypes<KM>::k_is_q4) {
+        kern::kvq4_load8(tree_k_ptr<uint8_t>(p, sc, p1), tree_ksu8_ptr(p, sc, p1), koff[t] + 8 * lane, kf);
+        kern::kvq4_load8(tree_k_ptr<uint8_t>(p, sc, p2), tree_ksu8_ptr(p, sc, p2), koff[t2] + 8 * lane, kg);
+      } else {
+        using KT = typename KvTypes<KM>::k_t;
+        kern::dense::kv_load8(tree_k_ptr<KT>(p, sc, p1) + koff[t] + 8 * lane, kf);
+        kern::dense::kv_load8(tree_k_ptr<KT>(p, sc, p2) + koff[t2] + 8 * lane, kg);
+      }
+#pragma unroll
+      for (int h = 0; h < QG; ++h) {
+        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+        if constexpr (KvTypes<KM>::k_is_q4) {
+          const uint32_t* qjl1 = tree_kqjl_ptr(p, sc, p1);
+          const uint32_t* qjl2 = tree_kqjl_ptr(p, sc, p2);
+          if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjl[h], lane);
+          if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjl[h], lane);
+        }
+        s = kern::group_sum<32>(s);
+        u = kern::group_sum<32>(u);
+        if (lane == h) {
+          scs[h][t] = s * scale;
+          if (t2 != t) scs[h][t2] = u * scale;
+        }
       }
     }
   }
@@ -1215,25 +1297,51 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
   float o[QG];
 #pragma unroll
   for (int h = 0; h < QG; ++h) o[h] = 0.f;
-  for (int u0 = 0; u0 < nt; u0 += 8) {  // tokens in order; their 8 loads are issued before the FMAs
-    float v[8];
+  if (!has_ram) {
+    for (int u0 = 0; u0 < nt; u0 += 8) {  // fast 2-tier VRAM/scratch path
+      float v[8];
 #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int t = u0 + u;
-      if constexpr (KvTypes<KM>::v_is_int8) {
-        v[u] = t < nt ? kern::kvq8_get(kpg[t] ? p.v_as<const int8_t>() : sc.v_as<const int8_t>(), kpg[t] ? p.v_scale : sc.v_scale, koff[t] + tid) : 0.f;
-      } else if constexpr (KvTypes<KM>::v_is_q4) {
-        v[u] = t < nt ? kern::kvq4_get(kpg[t] ? p.v_as<const uint8_t>() : sc.v_as<const uint8_t>(), kpg[t] ? p.v_scale_u8() : sc.v_scale_u8(), koff[t] + tid) : 0.f;
-      } else {
-        using VT = typename KvTypes<KM>::v_t;
-        v[u] = t < nt ? kern::kv_get((kpg[t] ? p.v_as<const VT>() : sc.v_as<const VT>())[koff[t] + tid]) : 0.f;
+      for (int u = 0; u < 8; ++u) {
+        const int t = u0 + u;
+        if constexpr (KvTypes<KM>::v_is_int8) {
+          v[u] = t < nt ? kern::kvq8_get(kpg[t] ? p.v_as<const int8_t>() : sc.v_as<const int8_t>(),
+                                         kpg[t] ? p.v_scale : sc.v_scale, koff[t] + tid) : 0.f;
+        } else if constexpr (KvTypes<KM>::v_is_q4) {
+          v[u] = t < nt ? kern::kvq4_get(kpg[t] ? p.v_as<const uint8_t>() : sc.v_as<const uint8_t>(),
+                                         kpg[t] ? p.v_scale_u8() : sc.v_scale_u8(), koff[t] + tid) : 0.f;
+        } else {
+          using VT = typename KvTypes<KM>::v_t;
+          v[u] = t < nt ? kern::kv_get((kpg[t] ? p.v_as<const VT>() : sc.v_as<const VT>())[koff[t] + tid]) : 0.f;
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        if (u0 + u >= nt) break;
+#pragma unroll
+        for (int h = 0; h < QG; ++h) o[h] = fmaf(scs[h][u0 + u], v[u], o[h]);
       }
     }
+  } else {
+    for (int u0 = 0; u0 < nt; u0 += 8) {  // 3-tier VRAM/RAM/scratch path
+      float v[8];
 #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      if (u0 + u >= nt) break;
+      for (int u = 0; u < 8; ++u) {
+        const int t = u0 + u;
+        if constexpr (KvTypes<KM>::v_is_int8) {
+          v[u] = t < nt ? kern::kvq8_get(tree_v_ptr<int8_t>(p, sc, kpg[t]), tree_vs_ptr(p, sc, kpg[t]), koff[t] + tid) : 0.f;
+        } else if constexpr (KvTypes<KM>::v_is_q4) {
+          v[u] = t < nt ? kern::kvq4_get(tree_v_ptr<uint8_t>(p, sc, kpg[t]), tree_vsu8_ptr(p, sc, kpg[t]), koff[t] + tid) : 0.f;
+        } else {
+          using VT = typename KvTypes<KM>::v_t;
+          v[u] = t < nt ? kern::kv_get(tree_v_ptr<VT>(p, sc, kpg[t])[koff[t] + tid]) : 0.f;
+        }
+      }
 #pragma unroll
-      for (int h = 0; h < QG; ++h) o[h] = fmaf(scs[h][u0 + u], v[u], o[h]);
+      for (int u = 0; u < 8; ++u) {
+        if (u0 + u >= nt) break;
+#pragma unroll
+        for (int h = 0; h < QG; ++h) o[h] = fmaf(scs[h][u0 + u], v[u], o[h]);
+      }
     }
   }
   const int64_t pb = (static_cast<int64_t>(r) * d.kv_heads + j) * max_chunks + chunk;
@@ -1726,45 +1834,46 @@ __global__ void __launch_bounds__(256) commit_qsa_kernel(int n_req, const Commit
     const int pos = en.pos;
     const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
     for (int j = 0; j < d.kv_heads; ++j) {
-      const int64_t dst = kern::kv_index(d, p, ql, page_id, pos % d.page, j);
+      bool is_ram = false;
+      const int64_t dst = kern::kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
       const int64_t src = (sidx(ql, sc.n_slots, en.slot) * d.kv_heads + j) * d.hd;
       if constexpr (KvTypes<KM>::k_is_q4) {
         for (int e = i; e < (d.hd >> 1); e += blockDim.x) {
-          p.k_as<uint8_t>()[(dst >> 1) + e] = sc.k_as<const uint8_t>()[(src >> 1) + e];
+          p.k_tier_as<uint8_t>(is_ram)[(dst >> 1) + e] = sc.k_as<const uint8_t>()[(src >> 1) + e];
         }
         for (int e = i; e < (d.hd >> 4); e += blockDim.x) {
-          p.k_scale_u8()[(dst >> 4) + e] = sc.k_scale_u8()[(src >> 4) + e];
+          p.k_scale_u8_tier(is_ram)[(dst >> 4) + e] = sc.k_scale_u8()[(src >> 4) + e];
         }
-        if (p.k_qjl && sc.k_qjl) {
+        if (uint32_t* qjl_dst = p.k_qjl_tier(is_ram); qjl_dst && sc.k_qjl) {
           for (int e = i; e < static_cast<int>(kKvQjlWordsPerHead); e += blockDim.x) {
-            p.k_qjl[(dst >> 8) * static_cast<int64_t>(kKvQjlWordsPerHead) + e] =
+            qjl_dst[(dst >> 8) * static_cast<int64_t>(kKvQjlWordsPerHead) + e] =
                 sc.k_qjl[(src >> 8) * static_cast<int64_t>(kKvQjlWordsPerHead) + e];
           }
         }
       } else {
         for (int e = i; e < d.hd; e += blockDim.x) {
-          p.k_as<KT>()[dst + e] = sc.k_as<const KT>()[src + e];
+          p.k_tier_as<KT>(is_ram)[dst + e] = sc.k_as<const KT>()[src + e];
         }
         if constexpr (KvTypes<KM>::k_is_int8) {
           for (int e = i; e < d.hd / kern::kKvQ8Group; e += blockDim.x) {
-            p.k_scale[(dst >> 6) + e] = sc.k_scale[(src >> 6) + e];
+            p.k_scale_tier(is_ram)[(dst >> 6) + e] = sc.k_scale[(src >> 6) + e];
           }
         }
       }
       if constexpr (KvTypes<KM>::v_is_q4) {
         for (int e = i; e < (d.hd >> 1); e += blockDim.x) {
-          p.v_as<uint8_t>()[(dst >> 1) + e] = sc.v_as<const uint8_t>()[(src >> 1) + e];
+          p.v_tier_as<uint8_t>(is_ram)[(dst >> 1) + e] = sc.v_as<const uint8_t>()[(src >> 1) + e];
         }
         for (int e = i; e < (d.hd >> 4); e += blockDim.x) {
-          p.v_scale_u8()[(dst >> 4) + e] = sc.v_scale_u8()[(src >> 4) + e];
+          p.v_scale_u8_tier(is_ram)[(dst >> 4) + e] = sc.v_scale_u8()[(src >> 4) + e];
         }
       } else {
         for (int e = i; e < d.hd; e += blockDim.x) {
-          p.v_as<VT>()[dst + e] = sc.v_as<const VT>()[src + e];
+          p.v_tier_as<VT>(is_ram)[dst + e] = sc.v_as<const VT>()[src + e];
         }
         if constexpr (KvTypes<KM>::v_is_int8) {
           for (int e = i; e < d.hd / kern::kKvQ8Group; e += blockDim.x) {
-            p.v_scale[(dst >> 6) + e] = sc.v_scale[(src >> 6) + e];
+            p.v_scale_tier(is_ram)[(dst >> 6) + e] = sc.v_scale[(src >> 6) + e];
           }
         }
       }
@@ -1827,10 +1936,10 @@ __global__ void commit_ple_kernel(int n_req, const CommitReq* creq, const Commit
   }
 }
 
-// [TG-2] Fused single-GPU commit_conv + commit_ple + d_pend HCH copy in one kernel launch.
+// [TG-2] Fused single-GPU commit_conv + commit_ple + d_pend HCH copy in one kernel launch (FP32 or FP16 gx scratch).
 __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
     int n_req, const CommitReq* creq, const CommitEntry* ce, const RequestSlot* slots, Pools p, Dims d, Scratch sc,
-    float* d_pend, const float* hyper, int pend_stride) {
+    float* d_pend, const float* hyper, int pend_stride, const __half* __restrict__ gx_f16 = nullptr) {
   const int q = blockIdx.z;
   if (q >= n_req) return;
   const CommitReq cr = creq[q];
@@ -1843,7 +1952,12 @@ __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const int k = cr.n - 3 + j;
-      v[j] = k >= 0 ? sc.gx[sidx(by, sc.n_slots, ce[cr.off + k].slot) * d.conv_dim + idx] : hist[(3 + k) * d.conv_dim + idx];
+      if (k >= 0) {
+        const int64_t off = sidx(by, sc.n_slots, ce[cr.off + k].slot) * d.conv_dim + idx;
+        v[j] = gx_f16 ? __half2float(gx_f16[off]) : sc.gx[off];
+      } else {
+        v[j] = hist[(3 + k) * d.conv_dim + idx];
+      }
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j) hist[j * d.conv_dim + idx] = v[j];

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.5.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.5.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -587,6 +587,9 @@ if(VX_CUDA)
     src/gpu/engine_s1_gemv.cu
     src/gpu/engine_dense_gemv_store.cu
     src/gpu/engine_dense_gemv_inject.cu
+    src/gpu/engine_dense_gemv_inject_ss4.cu
+    src/gpu/engine_dense_gemv_inject_t16.cu
+    src/gpu/engine_dense_gemv_inject_t16_ss4.cu
     src/gpu/engine_dense_gemv_combine.cu
     src/gpu/engine_dense_gdn_input.cu
     src/gpu/engine_dense_expert.cu

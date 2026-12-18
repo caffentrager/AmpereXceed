@@ -244,6 +244,8 @@ struct Prefiller::Impl {
   uint8_t* scratch = nullptr;
   uint8_t* q8_imma_ws = nullptr;
   bool fitq_imma_ws_on = false;
+  bool ext_q8_aliases_pa = false;
+  bool pa_prepped_live = false;
   PfFitqImmaExtWs ext_fitq_ws{};
   PfGdnAmpereExtWs ext_gdn_ws{};
   PfQ8ImmaExtWs ext_q8_ws{};
@@ -612,6 +614,8 @@ struct Prefiller::Impl {
     ext_gdn_ws = {};
     ext_q8_ws = {};
     fitq_imma_ws_on = false;
+    ext_q8_aliases_pa = false;
+    pa_prepped_live = false;
     q8_imma_ws = nullptr;
     if (d_in) (void)cudaFree(d_in);
     if (h_in) (void)cudaFreeHost(h_in);
@@ -1012,10 +1016,22 @@ struct Prefiller::Impl {
     }
     auto align256 = [](size_t b) -> size_t { return (b + 255ull) & ~255ull; };
     if (dev_ok && ws_pol.q8_imma_ws) {
+      // Reuse PA.h (67.1 MiB at s=4096, kmax=8192) which is unused when native Ampere dense kernels skip prep_dense().
+      // Saves 37.75 MiB VRAM AND gives 2x headroom so FP16 X (2B/elem) and acquire_x_f16 succeed at K=8192!
       const size_t q8_x_bytes = align256(s * kmax) + align256(s * (kmax >> 5) * sizeof(float)) + 4096ull;
-      q8_imma_ws = alloc<uint8_t>(q8_x_bytes);
-      ext_q8_ws.base = q8_imma_ws;
-      ext_q8_ws.bytes = q8_x_bytes;
+      const size_t pa_h_bytes = pa_elems * sizeof(__half);
+      if (PA.h && pa_h_bytes >= q8_x_bytes) {
+        q8_imma_ws = nullptr;
+        ext_q8_ws.base = PA.h;
+        ext_q8_ws.bytes = pa_h_bytes;
+        ext_q8_aliases_pa = true;
+      } else {
+        const size_t alloc_b = std::max<size_t>(q8_x_bytes, align256(s * kmax * sizeof(__half)) + size_t{4096});
+        q8_imma_ws = alloc<uint8_t>(alloc_b);
+        ext_q8_ws.base = q8_imma_ws;
+        ext_q8_ws.bytes = alloc_b;
+        ext_q8_aliases_pa = false;
+      }
     }
     // scratch union: hc_ple (normed+mw+sigb), gdn (with Ampere GDN ws & ob2 alias), qsa, moe (with FITQ IMMA ws)
     size_t gdn = 0, qsa = 0, moe = 0, hc_ple = 0;
@@ -1249,11 +1265,24 @@ struct Prefiller::Impl {
     const Entry* e = I.reg.find("pf_gemm_hilo", T_F32, 1, I.cfg.card, I.cfg.sel);
     return e && e->impl == "tc22";
   }
+  void release_pa_ext_ws() {
+    if (ext_q8_aliases_pa && pa_prepped_live) {
+      pa_prepped_live = false;
+      if (!device_shared()) pf_ampere_q8_imma_set_ext_protected(I.cfg.device, false);
+    }
+  }
   void prep(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, int hilo_override = -1) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
     pf_tpep_cublas_invalidate_x(I.cfg.device);
     pb.raw_x = x;
     pb.raw_ldx = ldx;
+    if (pb.h == PA.h) {
+      pf_tpep_cublas_invalidate_x(I.cfg.device);
+      if (ext_q8_aliases_pa) {
+        pa_prepped_live = true;
+        if (!device_shared()) pf_ampere_q8_imma_set_ext_protected(I.cfg.device, true);
+      }
+    }
     const bool need_lo = hilo_override >= 0 ? (hilo_override != 0) : eff_hilo();
     pf_prep_x_kernel<<<n, 256, 0, cs>>>(x, ldx, K, n, pb.h, need_lo ? pb.l : nullptr, pb.s, pb.sum);
     VX_CK(cudaGetLastError());
@@ -1299,6 +1328,7 @@ struct Prefiller::Impl {
   bool prep_dense(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, size_t max_w_elems,
                   bool all_native_ok, bool all_cublas_ok, bool preserve_ag_x = false) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
+    if (pb.h == PA.h) release_pa_ext_ws();
     if (!preserve_ag_x) pf_tpep_cublas_invalidate_x(I.cfg.device);
     if ((ldx & 3) == 0 && !device_shared() &&
         ((tpep && I.cfg.card.cc_major >= 7 && !pf_repro_or_exact()) || pf_fast_sm70()) &&
@@ -1392,6 +1422,7 @@ struct Prefiller::Impl {
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0));
     const int step = (pa_hch_cap > 0 && n > pa_hch_cap) ? pa_hch_cap : n;
     const bool use_f16_io = skip_norm ? norm_is_f16 : (want_xhi && (step == n) && can_hc_f16_io(h, n));
+    release_pa_ext_ws();
     if (!skip_norm) {
       if (fast_glue) {
         pf_hc_norm_f16_fused(I.cfg.device, hdr, hy, h.norm, D, n, normed, want_xhi && (step == n), cs, use_f16_io);
@@ -1433,6 +1464,7 @@ struct Prefiller::Impl {
       } else {
         gemm(h.up, PA, n, mw, D.HCH);
       }
+      release_pa_ext_ws();
       if (fast_glue) {
         pf_hc_mix_f16_fused(I.cfg.device, hdr, mw, normed, D, n, mixed, want_xhi, cs, mw_is_f16 && use_f16_io);
       } else {
@@ -1446,6 +1478,7 @@ struct Prefiller::Impl {
                  float* wire_out, float* fp32_loc_out) {
     const bool fast_glue = !pf_repro_or_exact() && ((D.H & 3) == 0);
     const bool want_xhi = fast_glue && !eff_hilo();
+    release_pa_ext_ws();
     if (fast_glue) {
       pf_hc_norm_f16_fused(I.cfg.device, hdr, hy_loc, h.norm, D, n_loc, normed, want_xhi, cs);
     } else {
@@ -2611,6 +2644,7 @@ struct Prefiller::Impl {
         const bool ob2_fused_xhi = !pf_repro_or_exact() && D.vd == 128;
         const size_t w_out_e = static_cast<size_t>(w.out.nrows) * static_cast<size_t>(w.out.ncols);
         const bool w_out_native = w_native_dense_ok(w.out);
+        release_pa_ext_ws();
         const bool w_out_cublas = w_cublas_dense_ok(w.out);
         const bool skip_ob2_f32 =
             ob2_fused_xhi && !eff_hilo() && !dbg &&
@@ -2708,7 +2742,7 @@ struct Prefiller::Impl {
             R.idx_ev.push_back(idx_e1);
             VX_CK(cudaEventRecord(idx_e0, cs));
           }
-          if (bk.nb > D.ix_top_blocks && cfg.idx_tc && I.cfg.card.cc_major >= 7 && D.ix_heads == 4) {  // v2: certified tensor-core selection (pf_idx.cuh)
+          if (bk.nb > D_qsa.ix_top_blocks && cfg.idx_tc && I.cfg.card.cc_major >= 7 && D.ix_heads == 4) {  // v2: certified tensor-core selection (pf_idx.cuh)
             int& cv = conv[static_cast<size_t>(bk.req) * I.n_qsa + w.ql];
             if (bk.nb > cv) {
               pf_idx_p16_kernel<<<((bk.nb - cv) * 32 + 255) / 256, 256, 0, cs>>>(I.d_slots, bk.req, I.P, w.ql, cv, bk.nb, D, ist, iflag);
@@ -2799,6 +2833,7 @@ struct Prefiller::Impl {
       } else if (tpep) {
         pf_tpep_allreduce_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, cs);
       } else if (fuse_attn_inj_ffn_norm) {
+        release_pa_ext_ws();
         pf_inject_hc_norm_f16_fused(I.cfg.device, hk, ybuf, inj, w.hc_ffn.norm, D, n, hy, normed,
                                     !eff_hilo(), cs, ffn_hc_f16_io);
       } else if (!pf_repro_or_exact() && ((D.H & 3) == 0)) {
@@ -2995,6 +3030,7 @@ struct Prefiller::Impl {
         const int fs = w.gate_sh.nrows;
         gemm(w.gate_sh, PA, n_f, gs, fs);
         gemm(w.up_sh, PA, n_f, us, fs);
+        release_pa_ext_ws();
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
@@ -3118,6 +3154,7 @@ struct Prefiller::Impl {
         const int fs = w.gate_sh.nrows;
         gemm(w.gate_sh, PA, n_f, gs, fs);
         gemm(w.up_sh, PA, n_f, us, fs);
+        release_pa_ext_ws();
         const bool hs_fused_xhi = !pf_repro_or_exact() && ((fs & 3) == 0);
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
@@ -3746,6 +3783,7 @@ struct Prefiller::Impl {
         }
       }
     } cublas_active_guard(I.cfg.device, R.fast_cublas_on);
+    pa_prepped_live = false;
     struct RunExtWsGuard {
       int dev = -1;
       bool bound = false;
@@ -5216,6 +5254,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
         cfg.sel_rows = std::min(cfg.sel_rows, 64);
       }
+      const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn_idx = [&](int c, int s, bool idx_tc_on) {
         PfConfig tc = cfg;
         tc.chunk = c;
@@ -5223,7 +5262,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.idx_tc = idx_tc_on;
         return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
                                            e.cfg.card.cc_major, e.cfg.card.cc_minor,
-                                           e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device));
+                                           e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device),
+                                           pf_host::kPfCompiledCudaArchs, d2_tap);
       };
       auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
@@ -5429,10 +5469,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double live_cap = static_cast<double>(cur_free - (144ULL << 20));
       if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
     }
+    const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
     while (has_live_budget &&
            pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max,
                                        e.cfg.card.cc_major, e.cfg.card.cc_minor,
-                                       e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device)) > reserve_budget_b) {
+                                       e.cfg.shared_device || pf_tpep_device_shared(e.cfg.device),
+                                       pf_host::kPfCompiledCudaArchs, d2_tap) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }
@@ -5618,11 +5660,16 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (ws_bytes(s, s) > budget_bytes) continue;
-    int lo = 1, hi = std::max(1, (max_rows + s - 1) / s);  // chunk = min(s x k, max_rows), the largest k that fits
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) / 2;
-      if (ws_bytes(std::min(s * mid, max_rows), s) <= budget_bytes) lo = mid;
-      else hi = mid - 1;
+    int lo = 1;
+    // Only amortize chunk > sub when expert streaming is actually active; on All-VRAM GPUs (link_s_per_pass == 0,
+    // stream_layers == 0), keeping chunk == sub (R.nsub == 1) saves hyper VRAM and keeps fuse_moe_next_norm ON at 16K+!
+    if (link_s_per_pass > 0.0 || stream_layers > 0) {
+      int hi = std::max(1, (max_rows + s - 1) / s);  // chunk = min(s x k, max_rows), the largest k that fits
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (ws_bytes(std::min(s * mid, max_rows), s) <= budget_bytes) lo = mid;
+        else hi = mid - 1;
+      }
     }
     const int c = std::min(s * lo, max_rows);
     const double first = stream_layers > 0 ? link_s_per_pass / stream_layers : 0.0;  // a pass waits for its first layer

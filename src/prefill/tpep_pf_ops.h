@@ -101,6 +101,7 @@ struct PfQ8ImmaExtWs {
   size_t bytes = 0;
 };
 void pf_ampere_q8_imma_bind_ext_ws(int dev, const PfQ8ImmaExtWs* ws);
+void pf_ampere_q8_imma_set_ext_protected(int dev, bool protect);
 
 // Stage A4 hook: optional Ampere transposed head-major GDN conv (returns false -> default pf_gdn_conv_tiled_kernel).
 bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,

@@ -118,7 +118,8 @@ inline PfArchWsPolicy pf_arch_ws_policy(int cc_major, int cc_minor, bool hilo, b
 inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfConfig& p, int max_context, int max_requests,
                           double layer_max_bytes = -1, int cc_major = 0, int cc_minor = 0,
                           bool shared_device = false,
-                          const char* compiled_archs_csv = kPfCompiledCudaArchs) {
+                          const char* compiled_archs_csv = kPfCompiledCudaArchs,
+                          bool dflash2_tap = false) {
   const auto& h = mb.hp;
   const double H = h.n_embd, HCH = static_cast<double>(h.n_embd) * h.hc_count, ff = h.expert_ff, used = h.n_expert_used;
   const int C = std::min(p.chunk, max_context), S = std::min(p.sub, C);
@@ -222,7 +223,9 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const int nsub_max = std::max(1, (C + std::max(1, S) - 1) / std::max(1, S));
   const double pass_in = static_cast<double>(C) * (embd_stride + ple_stride + 32.0) + nsub_max * 4096.0 + 65536.0;
   const double gdn_bak = static_cast<double>(std::max(1, max_requests)) * h.ssm_inner * h.ssm_state * 4.0;
-  return static_cast<double>(C) * HCH * 4 + pass_in + fixed_sub + q8_imma_b + moe_prep_b + scratch_b +
+  // Prefiller::Impl::alloc_workspace allocates d2_pf_tap [C, kNumTapLayers(=5), H] fp16 when DFlash2 live tapping is active.
+  const double d2_tap_b = dflash2_tap ? (static_cast<double>(C) * 5.0 * H * 2.0 + 4096.0) : 0.0;
+  return static_cast<double>(C) * HCH * 4 + d2_tap_b + pass_in + fixed_sub + q8_imma_b + moe_prep_b + scratch_b +
          p.bufs * layer_max + sel + head + idx + gdn_bak + 64e6;
 }
 

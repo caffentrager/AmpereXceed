@@ -25,7 +25,17 @@ std::string SamplerConfig::describe() const {
   if (dry_multiplier > 0.f) s += std::format(" dry(m={:g},b={:g},len={})", dry_multiplier, dry_base, dry_allowed_length);
   if (!logit_bias.empty()) s += std::format(" logit_bias({})", logit_bias.size());
   if (grammar) s += " grammar";
-  if (relaxed()) s += prose ? std::format(" relax(R={:g},prose R={:g})", relax_r, relax_r_prose) : std::format(" relax(R={:g})", relax_r);
+  if (relaxed()) {
+    const float eff_prose = (relax_r_prose >= 0.f) ? relax_r_prose : relax_r;
+    if (relax_domain && prose) {
+      s += std::format(" relax(domain:prose={:g},struct={:g},code={:g},json/think=0)",
+                       eff_prose,
+                       relax_r > 0.f ? std::min(relax_r, 0.25f) : 0.f,
+                       relax_r > 0.f ? std::max(relax_r, 0.45f) : 0.f);
+    } else {
+      s += prose ? std::format(" relax(R={:g},prose R={:g})", relax_r, eff_prose) : std::format(" relax(R={:g})", relax_r);
+    }
+  }
   s += std::format(" seed={}", seed);
   return s;
 }

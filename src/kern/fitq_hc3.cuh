@@ -1542,16 +1542,16 @@ inline bool use_fitq_imma(int dev, int cc, int rows) {
   if (m == 0 || cc < 80 || !compiled_fitq_imma_sm80(dev)) return false;
   static const int min_r = [] {
     const char* s = std::getenv("VX_FITQ_IMMA_MIN_R");
-    return (s && *s) ? std::max(1, std::atoi(s)) : 32;
+    return (s && *s) ? std::max(1, std::atoi(s)) : 65;
   }();
-  // Physical A100 sm_80 sweep: on 512E/256E MoE at R<=16, active experts average nc=1..2 tokens, so the 8-CTA/SM
-  // cp.async dp4a fused pair beats 8-col IMMA by ~1.8x! IMMA activates at R>=32 (tunable via VX_FITQ_IMMA_MIN_R).
+  // On 256E/512E MoE at R<=64, active experts average nc=1..2 tokens, so the fused 16B cp.async DP4A pair beats
+  // unfused 4B-cp.async 8-col IMMA; IMMA activates at R>=65 (tunable via VX_FITQ_IMMA_MIN_R).
   return (m == 2) || (rows >= min_r);
 }
 
 inline bool use_fitq_ampere_fused_pair(int dev, int cc, int rows, int n_ff) {
   return cc >= 80 && fitq_ampere_r1_enabled() && !use_fitq_imma(dev, cc, rows) &&
-         compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 31 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
+         compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 64 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
 }
 
 inline int fitq_amp_nc_for_rows(int rows, int sms = 0) {

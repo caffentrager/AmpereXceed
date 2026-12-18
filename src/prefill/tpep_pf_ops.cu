@@ -1321,6 +1321,7 @@ __global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
   const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
+  const int64_t base_off_ram = kv_base_ram(d, p, ql, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;
   const int pmask = d.page - 1;
   const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
@@ -1337,33 +1338,37 @@ __global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
       const int pg = p2 ? (ti >> pshift) : (ti / d.page);
       const int rem = p2 ? (ti & pmask) : (ti % d.page);
       const int page_id = page_of(bt[pg]);
-      row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+      const bool rm = p.is_ram_page(page_id);
+      const int tier_pid = rm ? (page_id - static_cast<int>(p.vram_pages_stride())) : page_id;
+      const long long rb = static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep);
+      row_base = rm ? ~rb : rb;
     }
     row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
 #pragma unroll
     for (int u = 0; u < 4; ++u) pk[u] = make_uint4(0u, 0u, 0u, 0u), pv[u] = make_uint4(0u, 0u, 0u, 0u);
     if (valid) {
-      const int64_t row_off = static_cast<int64_t>(row_base) + sl * 8;
-      const int64_t e0 = base_off + row_off;
+      const bool is_ram = (p.k_ram != nullptr) && (row_base < 0);
+      const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+      const int64_t e0 = (is_ram ? base_off_ram : base_off) + rb_dec + sl * 8;
       if constexpr (KvTypes<KM>::k_is_int8) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pk[u] = kvq8_half8(p.k_as<const int8_t>(), p.k_scale, e0 + 64 * u);
+        for (int u = 0; u < 4; ++u) pk[u] = kvq8_half8(p.k_tier_as<const int8_t>(is_ram), p.k_scale_tier(is_ram), e0 + 64 * u);
       } else if constexpr (KvTypes<KM>::k_is_q4) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pk[u] = kvq4_half8(p.k_as<const uint8_t>(), p.k_scale_u8(), e0 + 64 * u);
+        for (int u = 0; u < 4; ++u) pk[u] = kvq4_half8(p.k_tier_as<const uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), e0 + 64 * u);
       } else {
-        const uint4* kp = reinterpret_cast<const uint4*>(p.k_as<const __half>() + e0);
+        const uint4* kp = reinterpret_cast<const uint4*>(p.k_tier_as<const __half>(is_ram) + e0);
 #pragma unroll
         for (int u = 0; u < 4; ++u) pk[u] = __ldg(kp + 8 * u);
       }
       if constexpr (KvTypes<KM>::v_is_int8) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pv[u] = kvq8_half8(p.v_as<const int8_t>(), p.v_scale, e0 + 64 * u);
+        for (int u = 0; u < 4; ++u) pv[u] = kvq8_half8(p.v_tier_as<const int8_t>(is_ram), p.v_scale_tier(is_ram), e0 + 64 * u);
       } else if constexpr (KvTypes<KM>::v_is_q4) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pv[u] = kvq4_half8(p.v_as<const uint8_t>(), p.v_scale_u8(), e0 + 64 * u);
+        for (int u = 0; u < 4; ++u) pv[u] = kvq4_half8(p.v_tier_as<const uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), e0 + 64 * u);
       } else {
-        const uint4* vp = reinterpret_cast<const uint4*>(p.v_as<const __half>() + e0);
+        const uint4* vp = reinterpret_cast<const uint4*>(p.v_tier_as<const __half>(is_ram) + e0);
 #pragma unroll
         for (int u = 0; u < 4; ++u) pv[u] = __ldg(vp + 8 * u);
       }
@@ -3430,8 +3435,14 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
     qp.v = p.v;
     qp.k_scale = p.k_scale;
     qp.v_scale = p.v_scale;
+    qp.k_ram = p.k_ram;
+    qp.v_ram = p.v_ram;
+    qp.k_scale_ram = p.k_scale_ram;
+    qp.v_scale_ram = p.v_scale_ram;
     qp.block_table = p.block_table;
     qp.n_pages_total = static_cast<int>(p.n_pages_total);
+    qp.n_vram_pages = static_cast<int>(p.vram_pages_stride());
+    qp.n_ram_pages = static_cast<int>(p.n_ram_pages);
     qp.kv_mode = p.kv_mode;
     qp.ql = ql;
     qp.q_heads = d.q_heads;
@@ -3552,6 +3563,14 @@ void pf_ampere_q8_imma_bind_ext_ws(int dev, const PfQ8ImmaExtWs* ws) {
   vx::arch::ampere_pf_imma_dense::bind_ext_ws(dev, ws ? ws->base : nullptr, ws ? ws->bytes : 0);
 #else
   (void)dev; (void)ws;
+#endif
+}
+
+void pf_ampere_q8_imma_set_ext_protected(int dev, bool protect) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere_pf_imma_dense::set_ext_ws_protected(dev, protect);
+#else
+  (void)dev; (void)protect;
 #endif
 }
 

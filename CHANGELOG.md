@@ -4,6 +4,30 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.5.1] - 2026-12-18
+
+### Ampere Prefill / Multi-User `R=64` Scaling, Active `KvTier::Ram`, 5-Domain Adaptive Relax (`--mode fast` / `--relax auto`), & GitHub Issues `#28` / `#29` / `#30`
+- **Prefill & Int8 KV Acceleration (`src/arch/ampere/{pf_imma_sm86.cu,pf_attn_gdn_sm86.cu,arch_pf_ops_hook.cuh}`, `src/prefill/pf_engine.cuh`, `src/kern/pf_ops.cuh`)**:
+  - Upgraded `pf_imma_sm86` to B128 FWHT-128 warp-specialized IMMA with `sm_80` FP32 HMMA path, parallel FITQ chunks, pipelined GDN/Indexer SMEM, and `cp.async` + `kvq8_u2_to_half8` vectorized `KvMode::I8` FA2 prefill (`--decode-check 8`: `0 failure(s)`).
+  - Live RTX 3090 24GB (`Qwen4-35B-A3B-KO FITQ-4.2bpw`, `vx-prefill`, Best-of-3 excl. warmup, `0 failure(s)`):
+    - **`F16 KV`**: `4K` **`7,934.6 → 8,947.0 tok/s (+12.8%)`**, `16K` **`7,179.6 → 7,957.1 tok/s (+10.8%)`**, `32K` **`6,941.5 → 7,674.1 tok/s (+10.6%)`**.
+    - **`I8 KV`**: `4K` **`8,753.6 tok/s`** (`97.8%` of F16), `16K` **`7,696.6 tok/s`** (`96.7%` of F16), `32K` **`7,399.6 tok/s`** (`96.4%` of F16).
+- **Decode, S3 Offload & Multi-User `R=64` Scaling (`src/kern/{ops,hc3_expert}.cuh`, `src/spec/{tree_ops,spec_step_runtime}.cuh`, `src/spec/dflash2_cuda.cu`, `src/offload/{cpu_kernels,moe_stage_host,moe_stage_window}.cuh`, `src/serve/{gpu_backend,sched}.cpp`)**:
+  - Added Q4/Q8 MMA64 kernels, AVX2 INT8 FITQ CPU offload lane, closed-loop S3 waterfill, prepped `lm_head` + fused argmax (`VX_FUSED_HEAD_ARGMAX=1`), batched DFlash2 multi-user commit, and active `KvTier::Ram` host-RAM KV spillback with hoisted zero-overhead `!has_ram` 2-tier fast paths in `tree_qsa_attn*` and `qsa_attn_kernel`.
+  - Unlocked single-GPU `R=64` at `m >= 5` while keeping `m=2..4` on fused `R=16` (`tc2_16816 + hc3`), preserving multi-GPU TP+EP `R=32/64` policies untouched.
+  - Live RTX 3090 24GB Multi-User (`DFlash2 B=16`, `f16 KV`, `T=0.0`, lossless, `slots=16 ctx=4096`, Best-of-3 excl. warmup):
+    - **`sparkDash structured_c16`**: `N=2` **`845.97`** (`ov 921.13`, `v0.5.0` `845.41`), `N=4` **`800.86`** (`ov 908.99`, `v0.5.0` `793.25`), `N=8` **`905.55`** (`ov 1,074.83`, **`+24.7% / +27.2%`** vs `v0.5.0` `726.16 / 844.92`), `N=16` **`886.08`** (`ov 1,063.45`, **`+18.7% / +20.2%`** vs `v0.5.0` `746.42 / 884.73`).
+    - **`sparkDash code_c16`**: `N=2` **`729.48`** (`ov 803.89`, `v0.5.0` `726.49`), `N=4` **`721.48`** (`ov 849.04`, `+3.3%` vs `v0.5.0` `698.40`), `N=8` **`794.50`** (`ov 994.96`, **`+16.9% / +20.1%`** vs `v0.5.0` `679.52 / 828.62`), `N=16` **`850.18`** (`ov 1,072.68`, **`+25.1% / +26.6%`** vs `v0.5.0` `679.86 / 846.93`).
+- **5-Domain Adaptive Relaxed Acceptance (`--mode fast` / `--relax auto`, keeping `--mode default` strictly lossless `0.0`) (`src/spec/{prose.h,prose.cpp,sampler.h,sampler.cpp,vx_spec_gpu.cpp,spec_step_runtime.cuh,dflash2_cuda.cu}`, `src/serve/{selection_opts.h,openai.h,openai.cpp,cli.cpp,sched.cpp,gpu_backend.cpp}`)**:
+  - Classifies each active window into 5 domains (`Prose → 0.10`, `Structured → 0.25`, `Code` fence → `0.45`, `Json` / Grammar → **`0.0` strictly lossless**, `<think>` / digit-dense `Reasoning` → **`0.0` strictly lossless**), isolates `<think>...</think>` reasoning from the post-answer classifier, fixes code-fence boundary `brace_depth` leakage, routes `0.0`-threshold windows directly onto the zero-overhead plain-greedy fast path, and fixes DFlash2 relaxed prose `gamma` calibration. Explicit numeric `--relax <val>` preserves legacy 2-tier compatibility.
+- **GitHub Issues `#28`, `#29`, `#30` Fixes (`src/core/kv_mode.h`, `src/gpu/engine_impl.cuh`, `src/spec/spec_env_config.cuh`, `src/plan/{vram_budget.h,vram_budget.cpp,ledger.cpp}`, `src/prefill/host_plan.h`, `src/serve/gpu_backend.cpp`)**:
+  - **`#28`**: Unified `kv_qjl_env_enabled()` across `engine_impl.cuh` and `spec_env_config.cuh` and synced `mp.mrope_sec` after `E` bind, fixing `--kv q4 --opt-in kv_q4` + `DFlash2` QJL sidecar mismatches (verified live on RTX 3060 and RTX 3090).
+  - **`#29`**: Wired exact `kv_k16v8_bytes` / `kv_k8v4_bytes` into `VramBudgetInput` & `cur_kv_bytes()`, added the `720 B/tok` Q4 QJL sidecar to `state_bytes()`, and excluded embedded MTP tensors (`blk.<n_layer>.*` / `mtp.*`) from `count_rq_eligible_bytes()`.
+  - **`#30`**: Accounted for DFlash2 `d2_pf_tap` (`C*5*H*2+4096`) across all `pf_workspace_bytes()` call sites and added a compact 1-buf `960 MB` S4 prefill floor step-down on 8 GB GPUs.
+- **Verification**: Windows `sm_86` & `sm_80` (`-DVX_WERROR=ON`) and Linux GCC 13 `-Werror` zero-warning builds, **`13/13` CTest PASS** (including **`PASS 52–54`**), and **`vx gpu-kcheck --synthetic` `0 failure(s)`**.
+
+---
+
 ## [0.5.0] - 2026-12-17
 
 ### Consolidated M1–M6 Milestone Release: Suffix Decoding 2.0, Asymmetric KV (`K16V8`/`K8V4`) + TurboQuant QJL, Radix `HiCache` L2 RAM / L3 NVMe, Single-GPU Async Overlap, S3 `S3-FIFO`/`LRFU` + Prefill Reuse, & HOBBIT / Runtime LoRA / Live Model Hot-Swap

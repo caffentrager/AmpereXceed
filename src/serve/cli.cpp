@@ -1147,8 +1147,8 @@ bool has_cli_disable(const Args& a, std::string_view feat, const char* = nullptr
   return sel.has_disable(feat);
 }
 
-void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_relax_prose) {
-  resolve_serve_relax_defaults(a.opt, parse_selection(a), out_relax_r, out_relax_prose);
+void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_relax_prose, bool* out_relax_domain = nullptr) {
+  resolve_serve_relax_defaults(a.opt, parse_selection(a), out_relax_r, out_relax_prose, out_relax_domain);
 }
 
 ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* b = nullptr) {
@@ -1215,11 +1215,12 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   c.top_nsigma = static_cast<float>(top_nsigma_d);
   c.xtc_probability = static_cast<float>(xtc_prob_d);
   c.xtc_threshold = static_cast<float>(xtc_thr_d);
-  resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose);
+  resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose, &c.relax_domain);
   const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
   const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
   const bool has_pos_relax_prose = a.has("relax-prose") && a.getd("relax-prose", -1.0) > 0.0;
-  const bool explicit_zero_relax = a.has("relax") && a.getd("relax", 0.0) <= 0.0 && !has_pos_relax_prose;
+  const bool relax_is_auto = a.has("relax") && a.get("relax") == "auto";
+  const bool explicit_zero_relax = a.has("relax") && !relax_is_auto && a.getd("relax", 0.0) <= 0.0 && !has_pos_relax_prose;
   c.relax_disabled = has_cli_disable(a, "relax", "spec_relax") || a.get("no-relax", "0") != "0" ||
                      (env_dr_off && !(c.relax_r > 0.f || c.relax_r_prose > 0.f)) || explicit_zero_relax;
   const kern::Selection api_sel = parse_selection(a);
@@ -1797,7 +1798,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
-  const std::optional<double> opt_relax = a.has("relax") ? std::optional<double>(a.getd("relax", 0.0)) : std::nullopt;
+  const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
+  const std::optional<double> opt_relax = (a.has("relax") && !chat_relax_auto) ? std::optional<double>(a.getd("relax", 0.0)) : std::nullopt;
   const std::optional<double> opt_relax_prose = a.has("relax-prose") ? std::optional<double>(a.getd("relax-prose", -1.0)) : std::nullopt;
   if (opt_temp && (*opt_temp < 0.0 || *opt_temp > 1e6)) fail("--temperature {}: expected in [0, 1e6]", *opt_temp);
   if (opt_top_p && (*opt_top_p < 0.0 || *opt_top_p > 1.0)) fail("--top-p {}: expected in [0, 1]", *opt_top_p);
@@ -1807,7 +1809,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_relax && (*opt_relax < 0.0 || *opt_relax > 1.0)) fail("--relax {}: expected in [0, 1]", *opt_relax);
   if (opt_relax_prose && (*opt_relax_prose < -1.0 || *opt_relax_prose > 1.0)) fail("--relax-prose {}: expected in [-1, 1]", *opt_relax_prose);
   const bool chat_no_relax = a.get("no-relax", "0") != "0" || has_cli_disable(a, "relax", "spec_relax");
-  if (chat_no_relax && ((opt_relax.has_value() && *opt_relax > 0.0) || (opt_relax_prose.has_value() && *opt_relax_prose > 0.0))) {
+  if (chat_no_relax && (chat_relax_auto || (opt_relax.has_value() && *opt_relax > 0.0) || (opt_relax_prose.has_value() && *opt_relax_prose > 0.0))) {
     fail("--no-relax / --disable relax cannot be combined with positive --relax / --relax-prose");
   }
   std::string base;
@@ -1894,7 +1896,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (chat_no_relax) {
       body["vx_relax"] = 0.0;
     } else {
-      if (opt_relax.has_value()) body["vx_relax"] = *opt_relax;
+      if (chat_relax_auto) body["vx_relax"] = "auto";
+      else if (opt_relax.has_value()) body["vx_relax"] = *opt_relax;
       if (opt_relax_prose.has_value()) body["vx_relax_prose"] = *opt_relax_prose;
     }
     std::string buf, content, reasoning, stream_err;
@@ -2336,14 +2339,20 @@ RunOut run_batch(Scheduler& s, const std::vector<BenchItem>& items, const std::v
     g.sampler.top_p = static_cast<float>(a.getd("top-p", 1.0));
     g.sampler.top_k = a.geti("top-k", 0);
     float cli_rr = 0.f, cli_rp = -1.f;
-    resolve_cli_relax_defaults(a, cli_rr, cli_rp);
+    bool cli_rd = false;
+    resolve_cli_relax_defaults(a, cli_rr, cli_rp, &cli_rd);
     if (g.sampler.greedy() && !g.sampler.grammar && g.sampler.repeat_penalty == 1.f && (cli_rr > 0.f || cli_rp > 0.f)) {
       g.sampler.relax_r = cli_rr;
       if (cli_rp >= 0.f && prose_tab) {
         g.sampler.relax_r_prose = cli_rp;
         g.sampler.prose = prose_tab;
+        g.sampler.relax_domain = cli_rd;
       } else {
         g.sampler.relax_r_prose = cli_rr;
+        if (prose_tab) {
+          g.sampler.prose = prose_tab;
+          g.sampler.relax_domain = cli_rd;
+        }
       }
     }
     g.seed = static_cast<uint64_t>(a.geti64("seed", 1)) + 1000003ull * pick[k];  // the item's seed: the same alone and together
@@ -2371,7 +2380,8 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
   float cli_rep_rr = 0.f, cli_rep_rp = -1.f;
-  resolve_cli_relax_defaults(a, cli_rep_rr, cli_rep_rp);
+  bool cli_rep_rd = false;
+  resolve_cli_relax_defaults(a, cli_rep_rr, cli_rep_rp, &cli_rep_rd);
   std::vector<int> parsed_ns;
   {
     const std::string raw_ns = a.get("n", a.get("concurrency", "1,2,4,8"));
@@ -2430,12 +2440,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       (a.getd("temperature", 0.0) <= 0.0 && (cli_rep_rr > 0.f || cli_rep_rp > 0.f) && prose_tab && cli_rep_rp >= 0.f)
           ? static_cast<double>(cli_rep_rp)
           : -1.0;
+  const bool rep_relax_domain = (a.getd("temperature", 0.0) <= 0.0) && cli_rep_rd && prose_tab && (cli_rep_rr > 0.f || cli_rep_rp > 0.f);
   if (!notes.empty() && notes.back() != '\n') notes.push_back('\n');
-  std::printf("backend: %s%s (%s)\n%ssampler: temperature=%.2f relax_r=%.2f%s\n",
+  std::printf("backend: %s%s (%s)\n%ssampler: temperature=%.2f relax_r=%.2f%s%s\n",
               backends[0]->info().name.c_str(),
               backends.size() > 1 ? std::format(" [x{} replicas]", backends.size()).c_str() : "",
               backends[0]->info().mode.c_str(), notes.c_str(), a.getd("temperature", 0.0), rep_relax_r,
-              rep_relax_rp >= 0.0 ? std::format(" relax_r_prose={:.2f}", rep_relax_rp).c_str() : "");
+              rep_relax_rp >= 0.0 ? std::format(" relax_r_prose={:.2f}", rep_relax_rp).c_str() : "",
+              rep_relax_domain ? " relax_domain=auto" : "");
   if (backends[0]->info().drafter && a.get("reproducible", "0") == "0") {
     const char* s_mm = std::getenv("VX_SCHED_MULTI_MODE");
     const int mm = (s_mm && *s_mm) ? std::atoi(s_mm) : -1;
@@ -2462,7 +2474,8 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   if (ns.empty()) ns.push_back(std::max(1, backends[0]->info().max_slots));
   json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"max_tokens", a.geti("max-tokens", 128)},
-                 {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp}, {"runs", json::array()}};
+                 {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp},
+                 {"relax_domain", rep_relax_domain}, {"runs", json::array()}};
   // alone: every item by itself (the invariance reference)
   std::map<size_t, std::vector<int32_t>> alone;
   const int maxn = *std::max_element(ns.begin(), ns.end());

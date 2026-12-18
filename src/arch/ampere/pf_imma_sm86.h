@@ -23,6 +23,9 @@ bool is_active(int dev, int cc, bool cublas_available);
 // Bind / unbind external S4 workspace slice (zero cudaMalloc in hot path).
 void bind_ext_ws(int dev, void* base, size_t bytes);
 
+// Protect / unprotect the currently bound external S4 workspace slice (e.g. when aliased to live PA.h).
+void set_ext_ws_protected(int dev, bool protect);
+
 // Invalidate cached dynamic INT8 X and external FP16 X registration for `dev`.
 void invalidate_x_cache(int dev);
 
@@ -36,6 +39,9 @@ __half* acquire_x_f16(int dev, const float* raw_x, int64_t raw_ldx, int n_tok, i
 
 // Ensure X quantization buffer capacity is ready (returns true if external WS or fallback buffer can hold (n_tok, K)).
 bool ensure_x_ws(int dev, int n_tok, int K);
+
+// Pre-allocate BOTH FP16 and INT8 X scratch buffers before CUDA Graph capture for R>=17 decode/verify buckets.
+void prewarm_capture_ws(int dev, int n_tok, int K);
 
 // Try launching native dense GEMM for T_Q8_0, T_BF16, or T_F16 (pf_hi Default mode only).
 bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t s, int cc, bool cublas_available);

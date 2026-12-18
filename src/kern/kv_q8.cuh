@@ -66,15 +66,29 @@ __device__ __forceinline__ void kvq8_load8(const int8_t* codes, const __half* sc
     f[4 + k] = static_cast<float>(static_cast<int8_t>(c.y >> (8 * k))) * s;
   }
 }
+// Fast zero-cancellation int8x8 -> 4 half2 words (IEEE-754 exact: 7-bit int8 * 11-bit fp16 scale <= 18 bits):
+// raw = 1024 + (q + 128), h_int = raw - 1152 = exact q in [-128..127], out = h_int * scale.
+__device__ __forceinline__ uint4 kvq8_u2_to_half8(uint32_t w0, uint32_t w1, __half scale) {
+  const uint16_t sb = __half_as_ushort(scale);
+  const __half s_clean = ((sb & 0x7c00u) == 0x7c00u) ? __ushort_as_half(0u) : scale;
+  const __half2 sc2 = __halves2half2(s_clean, s_clean);
+  const uint32_t c1152 = 0x64806480u;
+  const __half2 h1152 = *reinterpret_cast<const __half2*>(&c1152);
+  auto dec2 = [&](uint32_t ux, uint32_t sel) -> uint32_t {
+    const uint32_t raw = __byte_perm(ux, 0x64646464u, sel);
+    const __half2 h = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&raw), h1152), sc2);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  };
+  const uint32_t u0 = w0 ^ 0x80808080u;
+  const uint32_t u1 = w1 ^ 0x80808080u;
+  return make_uint4(dec2(u0, 0x4140u), dec2(u0, 0x4342u), dec2(u1, 0x4140u), dec2(u1, 0x4342u));
+}
+
 // 8 consecutive values from e as 4 half2 words (fp16(code * s)) - used by the fp16 tensor-core attention paths
 __device__ __forceinline__ uint4 kvq8_half8(const int8_t* codes, const __half* scales, int64_t e) {
-  float f[8];
-  kvq8_load8(codes, scales, e, f);
-  auto pair = [&](int k) {
-    return static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f[2 * k]))) |
-           (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f[2 * k + 1]))) << 16);
-  };
-  return make_uint4(pair(0), pair(1), pair(2), pair(3));
+  const uint2 c = __ldg(reinterpret_cast<const uint2*>(codes + e));
+  const __half s = __ldg(scales + (e >> 6));
+  return kvq8_u2_to_half8(c.x, c.y, s);
 }
 
 // Quantize a lane's 8 query dims into a 64-element (8-lane subgroup) symmetric int8 vector + fp32 subgroup scale

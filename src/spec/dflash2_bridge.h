@@ -91,6 +91,18 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
                const int* rows, const int* positions, const int32_t* tokens, int count,
                bool is_prefill, cudaStream_t target_stream);
 
+struct CommitItem {
+  int req = 0;
+  const int* rows = nullptr;
+  const int* positions = nullptr;
+  const int32_t* tokens = nullptr;
+  int count = 0;
+};
+
+// Batched multi-slot commit: coalesces N >= 2 same-GPU commits into ONE DFlash2 fc + 5-layer KV ingest pass.
+void on_commit_batch(Session* s, const void* d_tap_buf, const CommitItem* items, int n_items,
+                     bool is_prefill, cudaStream_t target_stream);
+
 // Record target bonus token at `pos` (used by tap dumper for exact target trajectory verification).
 void on_bonus_token(Session* s, int req, int pos, int32_t token);
 

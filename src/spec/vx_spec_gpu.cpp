@@ -307,23 +307,25 @@ struct SpecRelaxResolved {
   float relax_r_prose = -1.f;
   bool explicit_relax = false;
   bool explicit_relax_prose = false;
+  bool relax_domain = false;
 };
 SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, bool no_relax,
                                           bool dis_relax_raw, bool opt_in_relax,
                                           bool env_dr_off, bool dflt_relax_on, const char* ctx) {
   SpecRelaxResolved out;
+  const bool relax_is_auto = has(o, "relax") && get(o, "relax") == "auto";
   double raw_rr = 0.0;
   double raw_rp = -1.0;
   if (has(o, "relax")) {
-    raw_rr = parse_strict_double(get(o, "relax"), "--relax");
+    raw_rr = relax_is_auto ? 0.30 : parse_strict_double(get(o, "relax"), "--relax");
     if (raw_rr < 0.0 || raw_rr > 1.0) fail("{}--relax {}: expected value in [0, 1]", ctx, raw_rr);
   }
   if (has(o, "relax-prose")) {
     raw_rp = parse_strict_double(get(o, "relax-prose"), "--relax-prose");
     if (raw_rp < -1.0 || raw_rp > 1.0) fail("{}--relax-prose {}: expected value in [-1, 1]", ctx, raw_rp);
   }
-  out.explicit_relax = has(o, "relax") && raw_rr > 0.0;
-  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp >= 0.0;
+  out.explicit_relax = has(o, "relax") && (relax_is_auto || raw_rr > 0.0);
+  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp > 0.0;
   if (no_relax && (out.explicit_relax || out.explicit_relax_prose || opt_in_relax)) {
     fail("{}--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax", ctx);
   }
@@ -335,7 +337,7 @@ SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, boo
       fail("{}relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in exact or reproducible mode", ctx);
     }
   }
-  if (has(o, "relax") && !opt_in_relax && raw_rr > 0.0 && static_cast<float>(raw_rr) < 0.30f) {
+  if (has(o, "relax") && !relax_is_auto && !opt_in_relax && raw_rr > 0.0 && static_cast<float>(raw_rr) < 0.30f) {
     fail("{}--relax below 0.30 requires --opt-in relax", ctx);
   }
   if (has(o, "relax-prose") && !opt_in_relax && raw_rp > 0.0 && static_cast<float>(raw_rp) < 0.10f) {
@@ -345,6 +347,7 @@ SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, boo
   const double rp = no_relax ? -1.0 : (has(o, "relax-prose") ? raw_rp : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0));
   out.relax_r = static_cast<float>(rr);
   out.relax_r_prose = static_cast<float>(rp);
+  out.relax_domain = !no_relax && (rr > 0.0 || rp > 0.0) && (relax_is_auto || (!has(o, "relax") && dflt_relax_on));
   return out;
 }
 
@@ -848,7 +851,17 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   if (cfg.relaxed() && !cfg.greedy()) fail("spec: relaxed acceptance is for greedy mode only; this sampler is {}", cfg.describe());
   if (!device_sampler_supports(cfg)) dsampler = false;
   std::vector<SamplerState> states(N);
-  std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose rule over each request's answer
+  std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose/domain rule over each request's answer
+  for (size_t i = 0; i < N; ++i) prose[i].sync_prompt_think(prompts[i]);
+  auto eff_relax_for = [&](size_t idx) -> float {
+    if (!cfg.relaxed()) return 0.f;
+    if (cfg.relax_domain && cfg.prose) {
+      return domain_relax_threshold(prose[idx].domain(cfg.grammar != nullptr), cfg.relax_r, cfg.relax_r_prose);
+    }
+    return (cfg.prose && prose[idx].prose())
+               ? (cfg.relax_r_prose >= 0.f ? cfg.relax_r_prose : cfg.relax_r)
+               : cfg.relax_r;
+  };
   se.set_device_sampler(dsampler);
   std::vector<PhiloxDecider> decs;
   for (size_t i = 0; i < N; ++i) decs.emplace_back(cfg.seed + 0x9E3779B97F4A7C15ull * i);
@@ -902,9 +915,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       lroots.push_back(roots[i]);
       lp.push_back(pol);
       lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      if (pol.depth_rule) {
-        lp.back().relax_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
-      }
+      lp.back().relax_r = eff_relax_for(i);
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
@@ -935,7 +946,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
         decs[live[k]].philox_seed(&items.back().seed);
-        if (cfg.relaxed()) items.back().relax_r = cfg.prose && prose[live[k]].prose() ? cfg.relax_r_prose : cfg.relax_r;
+        if (cfg.relaxed()) items.back().relax_r = eff_relax_for(live[k]);
       }
     }
     const VerifyOut vo = se.verify(items);
@@ -967,8 +978,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       const bool dev_walk_host_fb = items[k].cfg && !vo.walk[k].done && (vo.walk[k].flags & exec::kVerifyHost) != 0 &&
                                     !vo.nodes[k].empty() && !vo.nodes[k][0].logits.empty();
       if (!plain_greedy && cfg.relaxed() && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
-        const bool pr = cfg.prose && prose[live[k]].prose();
-        const double R = pr ? cfg.relax_r_prose : cfg.relax_r;
+        const double R = static_cast<double>(eff_relax_for(live[k]));
         ar = verify_relaxed(t, [&](int32_t v) {
           const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
           if (ro.logits.empty()) fail("spec: verify_relaxed requires logits (row {} of item {})", v, k);
@@ -2240,9 +2250,12 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const bool raw_opt_in_relax_b = s.cfg.sel.has_opt_in("relax") && !raw_dis_relax_b;
   const bool dis_relax_b = no_relax_b || s.cfg.sel.has_disable("relax");
   const char* env_dr_b = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr_b_off = env_dr_b && *env_dr_b && std::strtod(env_dr_b, nullptr) <= 0.0;
+  const bool env_dr_b_set = (env_dr_b != nullptr && *env_dr_b != '\0');
+  const bool env_dr_b_on = env_dr_b_set && std::strtod(env_dr_b, nullptr) > 0.0;
+  const bool env_dr_b_off = env_dr_b_set && std::strtod(env_dr_b, nullptr) <= 0.0;
   const bool pure_arm_or_verify = has(o, "arms") || has(o, "arm") || s.cfg.sel.verify;
   const bool dflt_relax_on = !exact_or_repro_b && !pure_arm_or_verify && !dis_relax_b && !no_relax_b && !env_dr_b_off &&
+                             (s.cfg.sel.fast_preset || env_dr_b_on) &&
                              scfg.greedy() && !scfg.grammar && scfg.repeat_penalty == 1.f &&
                              get(o, "policies", "auto").find("sampled") == std::string::npos;
   const SpecRelaxResolved rx_b = resolve_spec_relax_opts(
@@ -2261,6 +2274,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const bool mtp3_ru_b = mtp3_ru_opted_b && !(env_mtp3_b && *env_mtp3_b && std::atoi(env_mtp3_b) == 0);
   // Cost-aware chain depth: fixed calibration + cost table per prose flag (shapes draft tree only; target verify stays lossless)
   if (!scfg.prose) scfg.prose = ProseTable::from_model(mf);
+  scfg.relax_domain = rx_b.relax_domain && (scfg.prose != nullptr);
   std::shared_ptr<const DepthRule> depth_rule = has(o, "depth-rule") ? DepthRule::load(get(o, "depth-rule")) : nullptr;
   const auto sr_dr = offload::ssd_regime();
   const bool tier_chain3_ok = !sr_dr.tier || (sr_dr.live_skip && sr_dr.ssd_only <= 0.55 && sr_dr.ssd_gbs >= 1.0);

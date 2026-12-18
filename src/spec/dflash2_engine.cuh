@@ -1575,7 +1575,9 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
                                             __half* __restrict__ out_contig,
                                             __half* __restrict__ kv_cache_dst,
                                             int kv_cache_max_ctx,
-                                            int kv_ring_mask = 0) {
+                                            int kv_ring_mask = 0,
+                                            const int32_t* __restrict__ slots = nullptr,
+                                            int64_t kv_slot_stride = 0) {
   __shared__ float s_x[128];
   __shared__ float s_warp[4];
   const int h = static_cast<int>(blockIdx.x);
@@ -1612,8 +1614,11 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
   const __half yh = __float2half_rn(y);
   if (out_contig) out_contig[(static_cast<int64_t>(t) * n_heads + h) * 128 + tid] = yh;
   if (kv_cache_dst && pos >= 0 && pos < kv_cache_max_ctx) {
-    const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
-    kv_cache_dst[(static_cast<int64_t>(wpos) * n_heads + h) * 128 + tid] = yh;
+    const int sl = slots ? slots[t] : 0;
+    if (sl >= 0) {
+      const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
+      kv_cache_dst[static_cast<int64_t>(sl) * kv_slot_stride + (static_cast<int64_t>(wpos) * n_heads + h) * 128 + tid] = yh;
+    }
   }
 }
 
@@ -1621,15 +1626,19 @@ __global__ void d2_head_rmsnorm_rope_kernel(const float* __restrict__ in_f32,
 __global__ void d2_scatter_v_kernel(const float* __restrict__ v_f32, int row_stride, int col_offset,
                                     const int32_t* __restrict__ positions,
                                     int B, int n_kv, __half* __restrict__ v_cache, int max_ctx,
-                                    int kv_ring_mask = 0) {
+                                    int kv_ring_mask = 0,
+                                    const int32_t* __restrict__ slots = nullptr,
+                                    int64_t kv_slot_stride = 0) {
   const int t = static_cast<int>(blockIdx.y);
   const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   const int dim = n_kv * 128;
   if (t >= B || idx >= dim) return;
   const int pos = positions[t];
   if (pos < 0 || pos >= max_ctx) return;
+  const int sl = slots ? slots[t] : 0;
+  if (sl < 0) return;
   const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
-  v_cache[static_cast<int64_t>(wpos) * dim + idx] =
+  v_cache[static_cast<int64_t>(sl) * kv_slot_stride + static_cast<int64_t>(wpos) * dim + idx] =
       __float2half_rn(v_f32[static_cast<int64_t>(t) * row_stride + col_offset + idx]);
 }
 
@@ -2656,6 +2665,31 @@ __device__ __forceinline__ uint32_t d2_code2_i8_sc(uint32_t qv_xor80, uint32_t s
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// DFlash2/DMTP draft GEMMs (M<=32) are strictly memory-bandwidth-bound on all Ampere+ GPUs (16 FLOPs/B vs
+// >=84 FLOPs/B f32-acc HMMA ridge on RTX 3090). Keep exact FP32 accumulation to avoid per-64K fold overhead
+// and FP16 outlier rounding drift that perturbs speculative acceptance E[tau].
+__device__ __forceinline__ constexpr bool d2_use_f16_acc_mma() {
+  return false;
+}
+
+__device__ __forceinline__ void d2_fold_h2_to_f32(float (&acc)[4], uint32_t h0, uint32_t h1) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  acc[0] += f0.x;
+  acc[1] += f0.y;
+  acc[2] += f1.x;
+  acc[3] += f1.y;
+}
+
+// Exact Q4_1 nibble pair (low nibble -> lo half, high nibble -> hi half) -> scaled+shifted half2 direct-in-register!
+__device__ __forceinline__ uint32_t d2_code2_q4_sm(uint32_t b, __half2 sc2, __half2 mn2) {
+  const uint32_t raw = 0x64006400u | (b & 0x0Fu) | ((b & 0xF0u) << 12);
+  const uint32_t c1024 = 0x64006400u;
+  const __half2 h_int = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&c1024));
+  const __half2 h = __hfma2(h_int, sc2, mn2);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
 // Pack [N, K] FP16 -> lane-native Volta mma.m8n8k4 Q8_0 (K % 64 == 0, N % 8 == 0):
 //   w_qs:  [N/8, K/64, 32, 16] uint8_t (pre-xored 0x80 -> 1 coalesced 16B uint4/lane covering 64 K-cols!)
 //   w_sc2: [N/8, K/64, 8]      __half2 ({sc_even_32, sc_odd_32} per row, exact same byte size as [N/16, K/32, 16] __half!)
@@ -3299,22 +3333,39 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
         }
         const __half* xj0 = xm_row0 + (j << 6);
         const __half* xj1 = xm_row1 + (j << 6);
+        uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t b0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
           const uint32_t b1 = d2_code2_i8_sc(qv_cur.x, 0x4342u, s2);
           uint32_t a[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
 
           const uint32_t b2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t b3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 16);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 16);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3322,16 +3373,36 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t b1 = d2_code2_i8_sc(qv_cur.z, 0x4342u, s2);
           uint32_t a[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
 
           const uint32_t b2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t b3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 48);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 48);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        if constexpr (d2_use_f16_acc_mma()) {
+          d2_fold_h2_to_f32(acc0, h00, h01);
+          d2_fold_h2_to_f32(acc1, h10, h11);
         }
         qv_cur = qv_nxt;
         sc_cur = sc_nxt;
@@ -3580,22 +3651,39 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
         }
         const __half* xj0 = xm_row0 + (j << 6);
         const __half* xj1 = xm_row1 + (j << 6);
+        uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t b0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
           const uint32_t b1 = d2_code2_i8_sc(qv_cur.x, 0x4342u, s2);
           uint32_t a[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
 
           const uint32_t b2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t b3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 16);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 16);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3603,16 +3691,36 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t b1 = d2_code2_i8_sc(qv_cur.z, 0x4342u, s2);
           uint32_t a[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
 
           const uint32_t b2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t b3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 48);
-          vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
           vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 48);
-          vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        if constexpr (d2_use_f16_acc_mma()) {
+          d2_fold_h2_to_f32(acc0, h00, h01);
+          d2_fold_h2_to_f32(acc1, h10, h11);
         }
         qv_cur = qv_nxt;
         sc_cur = sc_nxt;
@@ -3799,6 +3907,702 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
       }
     }
   }
+#endif
+}
+
+// ---- Ampere+ sm_80+ Direct-Register mma.m16n8k16 Q4_1 (Asymmetric 4-bit, 0 weight SMEM, 2x less HBM than Q8_0!) ------
+// Pack [N, K] FP16 -> lane-native Ampere+ m16n8k16 Q4_1 (K % 64 == 0, N % 8 == 0):
+//   w_q4: [N/8, K/64, 32, 8] uint8_t  (256 B/tile64; 1 coalesced 8B uint2/lane covering 64 K-cols!)
+//   w_sm: [N/8, K/64, 8, 2]  __half2  (64 B/tile64; {sc0, mn0}, {sc1, mn1} per row = 1 coalesced uint2/lane!)
+// Exact same total buffer sizes as Volta Q4 tile layout (elems/2 and (elems/32)*sizeof(__half2)), compatible with
+// chunked head_f16 packing!
+__global__ void d2_pack_f16_to_q4_mma64_kernel(const __half* __restrict__ w_f16, int N, int K,
+                                               uint8_t* __restrict__ w_q4, __half2* __restrict__ w_sm) {
+  const int nt8 = static_cast<int>(blockIdx.x);        // 0 .. N/8 - 1
+  const int k64 = static_cast<int>(blockIdx.y);        // 0 .. K/64 - 1
+  const int r   = static_cast<int>(threadIdx.x >> 5);  // 0..7 (8 warps = 256 threads)
+  const int c   = static_cast<int>(threadIdx.x & 31);  // 0..31
+  const int K64 = K >> 6;
+  const int64_t tile64 = static_cast<int64_t>(nt8) * K64 + k64;
+  __half2 sm_pair[2];
+#pragma unroll
+  for (int sub = 0; sub < 2; ++sub) {
+    const float v = __half2float(w_f16[static_cast<int64_t>(nt8 * 8 + r) * K + k64 * 64 + sub * 32 + c]);
+    float mn = v, mx = v;
+    for (int off = 16; off > 0; off >>= 1) {
+      mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, off));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    }
+    const float span = mx - mn;
+    const float sc = (span > 1e-8f) ? (span / 15.0f) : 0.0f;
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    int q = __float2int_rn((v - mn) * inv);
+    if (q < 0) q = 0;
+    if (q > 15) q = 15;
+    const int q_hi = __shfl_down_sync(0xffffffffu, q, 1);
+    if ((c & 1) == 0) {
+      const int c16 = c & 15;
+      const int t = (c16 & 7) >> 1;
+      const int lane = (r << 2) | t;
+      const int byte_idx = (sub << 2) | ((c >> 4) << 1) | (c16 >> 3);
+      w_q4[tile64 * 256 + lane * 8 + byte_idx] = static_cast<uint8_t>((q_hi << 4) | q);
+    }
+    sm_pair[sub] = __halves2half2(__float2half_rn(sc), __float2half_rn(mn));
+  }
+  if (c == 0) {
+    w_sm[tile64 * 16 + r * 2 + 0] = sm_pair[0];
+    w_sm[tile64 * 16 + r * 2 + 1] = sm_pair[1];
+  }
+}
+
+template <int WARPS, int K_CHUNK, bool OUT_F16, int SPLIT_K, bool HALF_M = false>
+__global__ void __launch_bounds__(WARPS * 32)
+d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
+                   const __half2* __restrict__ w_sm,
+                   int N, int K,
+                   const __half* __restrict__ X, int M,
+                   float* __restrict__ y_f32,
+                   __half* __restrict__ y_f16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int M_TILE = HALF_M ? 8 : 16;
+  constexpr int KCP = K_CHUNK + 8;
+  __shared__ alignas(16) __half xsm[M_TILE * KCP];
+
+  const int tid    = static_cast<int>(threadIdx.x);
+  const int lane   = tid & 31;
+  const int warp   = tid >> 5;
+  const int nt8    = static_cast<int>(blockIdx.x) * WARPS + warp;
+  const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+  const int NT8    = N >> 3;
+  const int K64    = K >> 6;
+
+  const int k64_begin = (SPLIT_K > 1) ? ((K64 * static_cast<int>(blockIdx.z)) / SPLIT_K) : 0;
+  const int k64_end   = (SPLIT_K > 1) ? ((K64 * (static_cast<int>(blockIdx.z) + 1)) / SPLIT_K) : K64;
+
+  constexpr int n_threads = WARPS * 32;
+  constexpr int k64_chunk = K_CHUNK >> 6;
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int t_row = HALF_M ? (lane & 7) : (lane & 15);
+  const int t_col = (lane >> 4) << 3;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int c0 = k64_begin; c0 < k64_end; c0 += k64_chunk) {
+    const int c1 = min(c0 + k64_chunk, k64_end);
+    const int nc = c1 - c0;
+    const int k_base = c0 << 6;
+    const int k_len8 = nc << 3;
+    const int tot_vec = M_TILE * k_len8;
+#pragma unroll 2
+    for (int idx = tid; idx < tot_vec; idx += n_threads) {
+      const int r = idx / k_len8;
+      const int c8 = idx - r * k_len8;
+      const int m_g = m_base + r;
+      const __half* src = X + static_cast<int64_t>(m_g < M ? m_g : 0) * K + k_base + (c8 << 3);
+      vx::gpu::cp_async_cg_16B_pred(xsm + r * KCP + (c8 << 3), src, m_g < M);
+    }
+    vx::gpu::cp_async_wait_all();
+    __syncthreads();
+
+    if (nt8 < NT8 && nc > 0) {
+      const int64_t tile = static_cast<int64_t>(nt8) * K64 + c0;
+      const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
+      const uint2* sp = reinterpret_cast<const uint2*>(w_sm + tile * 16) + g;
+      const __half* xm_row = xsm + t_row * KCP + t_col;
+
+      uint2 qv_cur = __ldg(wp);
+      uint2 sm_cur = __ldg(sp);
+#pragma unroll 1
+      for (int j = 0; j < nc; ++j) {
+        uint2 qv_nxt{};
+        uint2 sm_nxt{};
+        if (j + 1 < nc) {
+          qv_nxt = __ldg(wp + (j + 1) * 32);
+          sm_nxt = __ldg(sp + (j + 1) * 8);
+        }
+        const __half* xj = xm_row + (j << 6);
+        {
+          const __half2 sm0 = *reinterpret_cast<const __half2*>(&sm_cur.x);
+          const __half2 sc2 = __low2half2(sm0);
+          const __half2 mn2 = __high2half2(sm0);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.x & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.x >> 8) & 0xFFu, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b0, b1);
+
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 16);
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.x >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.x >> 24, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b2, b3);
+        }
+        {
+          const __half2 sm1 = *reinterpret_cast<const __half2*>(&sm_cur.y);
+          const __half2 sc2 = __low2half2(sm1);
+          const __half2 mn2 = __high2half2(sm1);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 32);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.y & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.y >> 8) & 0xFFu, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b0, b1);
+
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 48);
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.y >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.y >> 24, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b2, b3);
+        }
+        qv_cur = qv_nxt;
+        sm_cur = sm_nxt;
+      }
+    }
+    if (c1 < k64_end) __syncthreads();
+  }
+
+  if (nt8 < NT8) {
+    const int row0 = nt8 * 8 + (t << 1);
+    const int64_t sb_off = (SPLIT_K > 1) ? (static_cast<int64_t>(blockIdx.z) * M * N) : 0;
+    const int t0 = m_base + g;
+    if (t0 < M) {
+      const int64_t idx0 = sb_off + static_cast<int64_t>(t0) * N + row0;
+      if constexpr (SPLIT_K > 1) {
+        y_f32[idx0] = acc[0];
+        y_f32[idx0 + 1] = acc[1];
+      } else if constexpr (OUT_F16) {
+        y_f16[idx0] = __float2half_rn(acc[0]);
+        y_f16[idx0 + 1] = __float2half_rn(acc[1]);
+      } else {
+        y_f32[idx0] = acc[0];
+        y_f32[idx0 + 1] = acc[1];
+      }
+    }
+    if constexpr (!HALF_M) {
+      const int t1 = t0 + 8;
+      if (t1 < M) {
+        const int64_t idx0 = sb_off + static_cast<int64_t>(t1) * N + row0;
+        if constexpr (SPLIT_K > 1) {
+          y_f32[idx0] = acc[2];
+          y_f32[idx0 + 1] = acc[3];
+        } else if constexpr (OUT_F16) {
+          y_f16[idx0] = __float2half_rn(acc[2]);
+          y_f16[idx0 + 1] = __float2half_rn(acc[3]);
+        } else {
+          y_f32[idx0] = acc[2];
+          y_f32[idx0 + 1] = acc[3];
+        }
+      }
+    }
+  }
+#else
+  (void)w_q4; (void)w_sm; (void)N; (void)K; (void)X; (void)M; (void)y_f32; (void)y_f16;
+#endif
+}
+
+template <int K_CHUNK, bool HALF_M = false>
+__global__ void __launch_bounds__(256)
+d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
+                          const __half2* __restrict__ w_sm,
+                          int inter, int K,
+                          const __half* __restrict__ X, int M,
+                          __half* __restrict__ act_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int M_TILE = HALF_M ? 8 : 16;
+  constexpr int SG_STRIDE = HALF_M ? 64 : 128;
+  constexpr int KCP = K_CHUNK + 8;
+  __shared__ alignas(16) __half xsm[M_TILE * KCP];
+
+  const int tid    = static_cast<int>(threadIdx.x);
+  const int lane   = tid & 31;
+  const int warp   = tid >> 5;
+  const int half_w = warp >> 1;
+  const int is_up  = warp & 1;
+  const int nt8_g  = static_cast<int>(blockIdx.x) * 4 + half_w;
+  const int NT8_I  = inter >> 3;
+  const int nt8    = is_up ? (nt8_g + NT8_I) : nt8_g;
+  const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+  const int K64    = K >> 6;
+  constexpr int k64_chunk = K_CHUNK >> 6;
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int t_row = HALF_M ? (lane & 7) : (lane & 15);
+  const int t_col = (lane >> 4) << 3;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int c0 = 0; c0 < K64; c0 += k64_chunk) {
+    const int c1 = min(c0 + k64_chunk, K64);
+    const int nc = c1 - c0;
+    const int k_base = c0 << 6;
+    const int k_len8 = nc << 3;
+    const int tot_vec = M_TILE * k_len8;
+#pragma unroll 2
+    for (int idx = tid; idx < tot_vec; idx += 256) {
+      const int r = idx / k_len8;
+      const int c8 = idx - r * k_len8;
+      const int m_g = m_base + r;
+      const __half* src = X + static_cast<int64_t>(m_g < M ? m_g : 0) * K + k_base + (c8 << 3);
+      vx::gpu::cp_async_cg_16B_pred(xsm + r * KCP + (c8 << 3), src, m_g < M);
+    }
+    vx::gpu::cp_async_wait_all();
+    __syncthreads();
+
+    if (nt8_g < NT8_I && nc > 0) {
+      const int64_t tile = static_cast<int64_t>(nt8) * K64 + c0;
+      const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
+      const uint2* sp = reinterpret_cast<const uint2*>(w_sm + tile * 16) + g;
+      const __half* xm_row = xsm + t_row * KCP + t_col;
+
+      uint2 qv_cur = __ldg(wp);
+      uint2 sm_cur = __ldg(sp);
+#pragma unroll 1
+      for (int j = 0; j < nc; ++j) {
+        uint2 qv_nxt{};
+        uint2 sm_nxt{};
+        if (j + 1 < nc) {
+          qv_nxt = __ldg(wp + (j + 1) * 32);
+          sm_nxt = __ldg(sp + (j + 1) * 8);
+        }
+        const __half* xj = xm_row + (j << 6);
+        {
+          const __half2 sm0 = *reinterpret_cast<const __half2*>(&sm_cur.x);
+          const __half2 sc2 = __low2half2(sm0);
+          const __half2 mn2 = __high2half2(sm0);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.x & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.x >> 8) & 0xFFu, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b0, b1);
+
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 16);
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.x >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.x >> 24, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b2, b3);
+        }
+        {
+          const __half2 sm1 = *reinterpret_cast<const __half2*>(&sm_cur.y);
+          const __half2 sc2 = __low2half2(sm1);
+          const __half2 mn2 = __high2half2(sm1);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 32);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.y & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.y >> 8) & 0xFFu, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b0, b1);
+
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj + 48);
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.y >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.y >> 24, sc2, mn2);
+          vx::gpu::mma_m16n8k16_f32_f16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], b2, b3);
+        }
+        qv_cur = qv_nxt;
+        sm_cur = sm_nxt;
+      }
+    }
+    __syncthreads();
+  }
+
+  float* s_gate = reinterpret_cast<float*>(xsm);
+  const int r_loc0 = t << 1;
+  if (nt8_g < NT8_I && !is_up) {
+    float* sg = s_gate + half_w * SG_STRIDE;
+    sg[g * 8 + r_loc0] = acc[0];
+    sg[g * 8 + r_loc0 + 1] = acc[1];
+    if constexpr (!HALF_M) {
+      sg[(g + 8) * 8 + r_loc0] = acc[2];
+      sg[(g + 8) * 8 + r_loc0 + 1] = acc[3];
+    }
+  }
+  __syncthreads();
+  if (nt8_g < NT8_I && is_up) {
+    const float* sg = s_gate + half_w * SG_STRIDE;
+    const int col0 = nt8_g * 8 + r_loc0;
+    const int t0 = m_base + g;
+    if (t0 < M) {
+      const float g0 = sg[g * 8 + r_loc0];
+      const float g1 = sg[g * 8 + r_loc0 + 1];
+      act_out[static_cast<int64_t>(t0) * inter + col0] = __float2half_rn((g0 / (1.0f + __expf(-g0))) * acc[0]);
+      act_out[static_cast<int64_t>(t0) * inter + col0 + 1] = __float2half_rn((g1 / (1.0f + __expf(-g1))) * acc[1]);
+    }
+    if constexpr (!HALF_M) {
+      const int t1 = t0 + 8;
+      if (t1 < M) {
+        const float g2 = sg[(g + 8) * 8 + r_loc0];
+        const float g3 = sg[(g + 8) * 8 + r_loc0 + 1];
+        act_out[static_cast<int64_t>(t1) * inter + col0] = __float2half_rn((g2 / (1.0f + __expf(-g2))) * acc[2]);
+        act_out[static_cast<int64_t>(t1) * inter + col0 + 1] = __float2half_rn((g3 / (1.0f + __expf(-g3))) * acc[3]);
+      }
+    }
+  }
+#else
+  (void)w_q4; (void)w_sm; (void)inter; (void)K; (void)X; (void)M; (void)act_out;
+#endif
+}
+
+template <int WARPS, int K_CHUNK, bool OUT_F16, int SPLIT_K, int MIN_BLK = (WARPS == 8 ? 3 : 5), bool DYN_SMEM = false>
+__global__ void __launch_bounds__(WARPS * 32, MIN_BLK)
+d2_q4_mma64_m32_kernel(const uint8_t* __restrict__ w_q4,
+                       const __half2* __restrict__ w_sm,
+                       int N, int K,
+                       const __half* __restrict__ X, int M,
+                       float* __restrict__ y_f32,
+                       __half* __restrict__ y_f16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int M_TILE = 32;
+  constexpr int KCP = K_CHUNK + 8;
+  extern __shared__ __half dyn_xsm_q4[];
+  __shared__ alignas(16) __half stat_xsm[DYN_SMEM ? 1 : (M_TILE * KCP)];
+  __half* xsm = DYN_SMEM ? dyn_xsm_q4 : stat_xsm;
+
+  const int tid    = static_cast<int>(threadIdx.x);
+  const int lane   = tid & 31;
+  const int warp   = tid >> 5;
+  const int nt8    = static_cast<int>(blockIdx.x) * WARPS + warp;
+  const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+  const int NT8    = N >> 3;
+  const int K64    = K >> 6;
+
+  const int k64_begin = (SPLIT_K > 1) ? ((K64 * static_cast<int>(blockIdx.z)) / SPLIT_K) : 0;
+  const int k64_end   = (SPLIT_K > 1) ? ((K64 * (static_cast<int>(blockIdx.z) + 1)) / SPLIT_K) : K64;
+
+  constexpr int n_threads = WARPS * 32;
+  constexpr int k64_chunk = K_CHUNK >> 6;
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int t_row = lane & 15;
+  const int t_col = (lane >> 4) << 3;
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int c0 = k64_begin; c0 < k64_end; c0 += k64_chunk) {
+    const int c1 = min(c0 + k64_chunk, k64_end);
+    const int nc = c1 - c0;
+    const int k_base = c0 << 6;
+    const int k_len8 = nc << 3;
+    const int tot_vec = M_TILE * k_len8;
+#pragma unroll 2
+    for (int idx = tid; idx < tot_vec; idx += n_threads) {
+      const int r = idx / k_len8;
+      const int c8 = idx - r * k_len8;
+      const int m_g = m_base + r;
+      const __half* src = X + static_cast<int64_t>(m_g < M ? m_g : 0) * K + k_base + (c8 << 3);
+      vx::gpu::cp_async_cg_16B_pred(xsm + r * KCP + (c8 << 3), src, m_g < M);
+    }
+    vx::gpu::cp_async_wait_all();
+    __syncthreads();
+
+    if (nt8 < NT8 && nc > 0) {
+      const int64_t tile = static_cast<int64_t>(nt8) * K64 + c0;
+      const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
+      const uint2* sp = reinterpret_cast<const uint2*>(w_sm + tile * 16) + g;
+      const __half* xm_row0 = xsm + t_row * KCP + t_col;
+      const __half* xm_row1 = xm_row0 + 16 * KCP;
+
+      uint2 qv_cur = __ldg(wp);
+      uint2 sm_cur = __ldg(sp);
+#pragma unroll 1
+      for (int j = 0; j < nc; ++j) {
+        uint2 qv_nxt{};
+        uint2 sm_nxt{};
+        if (j + 1 < nc) {
+          qv_nxt = __ldg(wp + (j + 1) * 32);
+          sm_nxt = __ldg(sp + (j + 1) * 8);
+        }
+        const __half* xj0 = xm_row0 + (j << 6);
+        const __half* xj1 = xm_row1 + (j << 6);
+        uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
+        {
+          const __half2 sm0 = *reinterpret_cast<const __half2*>(&sm_cur.x);
+          const __half2 sc2 = __low2half2(sm0);
+          const __half2 mn2 = __high2half2(sm0);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.x & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.x >> 8) & 0xFFu, sc2, mn2);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.x >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.x >> 24, sc2, mn2);
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 16);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 16);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        {
+          const __half2 sm1 = *reinterpret_cast<const __half2*>(&sm_cur.y);
+          const __half2 sc2 = __low2half2(sm1);
+          const __half2 mn2 = __high2half2(sm1);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.y & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.y >> 8) & 0xFFu, sc2, mn2);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 32);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 32);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.y >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.y >> 24, sc2, mn2);
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 48);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 48);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        if constexpr (d2_use_f16_acc_mma()) {
+          d2_fold_h2_to_f32(acc0, h00, h01);
+          d2_fold_h2_to_f32(acc1, h10, h11);
+        }
+        qv_cur = qv_nxt;
+        sm_cur = sm_nxt;
+      }
+    }
+    if (c1 < k64_end) __syncthreads();
+  }
+
+  if (nt8 < NT8) {
+    const int row0 = nt8 * 8 + (t << 1);
+    const int64_t sb_off = (SPLIT_K > 1) ? (static_cast<int64_t>(blockIdx.z) * M * N) : 0;
+    auto write_pair = [&](int m_row, float v0, float v1) {
+      if (m_row < M) {
+        const int64_t idx0 = sb_off + static_cast<int64_t>(m_row) * N + row0;
+        if constexpr (SPLIT_K > 1) {
+          y_f32[idx0] = v0;
+          y_f32[idx0 + 1] = v1;
+        } else if constexpr (OUT_F16) {
+          y_f16[idx0] = __float2half_rn(v0);
+          y_f16[idx0 + 1] = __float2half_rn(v1);
+        } else {
+          y_f32[idx0] = v0;
+          y_f32[idx0 + 1] = v1;
+        }
+      }
+    };
+    write_pair(m_base + g, acc0[0], acc0[1]);
+    write_pair(m_base + g + 8, acc0[2], acc0[3]);
+    write_pair(m_base + g + 16, acc1[0], acc1[1]);
+    write_pair(m_base + g + 24, acc1[2], acc1[3]);
+  }
+#else
+  (void)w_q4; (void)w_sm; (void)N; (void)K; (void)X; (void)M; (void)y_f32; (void)y_f16;
+#endif
+}
+
+template <int K_CHUNK>
+__global__ void __launch_bounds__(256, 3)
+d2_q4_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_q4,
+                              const __half2* __restrict__ w_sm,
+                              int inter, int K,
+                              const __half* __restrict__ X, int M,
+                              __half* __restrict__ act_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int M_TILE = 32;
+  constexpr int SG_STRIDE = 256;
+  constexpr int KCP = K_CHUNK + 8;
+  static_assert(M_TILE * KCP * sizeof(__half) >= 4 * SG_STRIDE * sizeof(float), "xsm too small for s_gate");
+  __shared__ alignas(16) __half xsm[M_TILE * KCP];
+
+  const int tid    = static_cast<int>(threadIdx.x);
+  const int lane   = tid & 31;
+  const int warp   = tid >> 5;
+  const int half_w = warp >> 1;
+  const int is_up  = warp & 1;
+  const int nt8_g  = static_cast<int>(blockIdx.x) * 4 + half_w;
+  const int NT8_I  = inter >> 3;
+  const int nt8    = is_up ? (nt8_g + NT8_I) : nt8_g;
+  const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+  const int K64    = K >> 6;
+  constexpr int k64_chunk = K_CHUNK >> 6;
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int t_row = lane & 15;
+  const int t_col = (lane >> 4) << 3;
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int c0 = 0; c0 < K64; c0 += k64_chunk) {
+    const int c1 = min(c0 + k64_chunk, K64);
+    const int nc = c1 - c0;
+    const int k_base = c0 << 6;
+    const int k_len8 = nc << 3;
+    const int tot_vec = M_TILE * k_len8;
+#pragma unroll 2
+    for (int idx = tid; idx < tot_vec; idx += 256) {
+      const int r = idx / k_len8;
+      const int c8 = idx - r * k_len8;
+      const int m_g = m_base + r;
+      const __half* src = X + static_cast<int64_t>(m_g < M ? m_g : 0) * K + k_base + (c8 << 3);
+      vx::gpu::cp_async_cg_16B_pred(xsm + r * KCP + (c8 << 3), src, m_g < M);
+    }
+    vx::gpu::cp_async_wait_all();
+    __syncthreads();
+
+    if (nt8_g < NT8_I && nc > 0) {
+      const int64_t tile = static_cast<int64_t>(nt8) * K64 + c0;
+      const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
+      const uint2* sp = reinterpret_cast<const uint2*>(w_sm + tile * 16) + g;
+      const __half* xm_row0 = xsm + t_row * KCP + t_col;
+      const __half* xm_row1 = xm_row0 + 16 * KCP;
+
+      uint2 qv_cur = __ldg(wp);
+      uint2 sm_cur = __ldg(sp);
+#pragma unroll 1
+      for (int j = 0; j < nc; ++j) {
+        uint2 qv_nxt{};
+        uint2 sm_nxt{};
+        if (j + 1 < nc) {
+          qv_nxt = __ldg(wp + (j + 1) * 32);
+          sm_nxt = __ldg(sp + (j + 1) * 8);
+        }
+        const __half* xj0 = xm_row0 + (j << 6);
+        const __half* xj1 = xm_row1 + (j << 6);
+        uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
+        {
+          const __half2 sm0 = *reinterpret_cast<const __half2*>(&sm_cur.x);
+          const __half2 sc2 = __low2half2(sm0);
+          const __half2 mn2 = __high2half2(sm0);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.x & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.x >> 8) & 0xFFu, sc2, mn2);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.x >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.x >> 24, sc2, mn2);
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 16);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 16);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        {
+          const __half2 sm1 = *reinterpret_cast<const __half2*>(&sm_cur.y);
+          const __half2 sc2 = __low2half2(sm1);
+          const __half2 mn2 = __high2half2(sm1);
+          const uint32_t b0 = d2_code2_q4_sm(qv_cur.y & 0xFFu, sc2, mn2);
+          const uint32_t b1 = d2_code2_q4_sm((qv_cur.y >> 8) & 0xFFu, sc2, mn2);
+          uint32_t a[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 32);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 32);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b0, b1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b0, b1);
+          }
+
+          const uint32_t b2 = d2_code2_q4_sm((qv_cur.y >> 16) & 0xFFu, sc2, mn2);
+          const uint32_t b3 = d2_code2_q4_sm(qv_cur.y >> 24, sc2, mn2);
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj0 + 48);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h00, h01, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+          vx::gpu::ldmatrix_m8n8_x4_b16(a, xj1 + 48);
+          if constexpr (d2_use_f16_acc_mma()) {
+            vx::gpu::mma_m16n8k16_f16_f16(h10, h11, a[0], a[1], a[2], a[3], b2, b3);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a[0], a[1], a[2], a[3], b2, b3);
+          }
+        }
+        if constexpr (d2_use_f16_acc_mma()) {
+          d2_fold_h2_to_f32(acc0, h00, h01);
+          d2_fold_h2_to_f32(acc1, h10, h11);
+        }
+        qv_cur = qv_nxt;
+        sm_cur = sm_nxt;
+      }
+    }
+    __syncthreads();
+  }
+
+  float* s_gate = reinterpret_cast<float*>(xsm);
+  const int r_loc0 = t << 1;
+  if (nt8_g < NT8_I && !is_up) {
+    float* sg = s_gate + half_w * SG_STRIDE;
+    sg[g * 8 + r_loc0] = acc0[0];
+    sg[g * 8 + r_loc0 + 1] = acc0[1];
+    sg[(g + 8) * 8 + r_loc0] = acc0[2];
+    sg[(g + 8) * 8 + r_loc0 + 1] = acc0[3];
+    sg[(g + 16) * 8 + r_loc0] = acc1[0];
+    sg[(g + 16) * 8 + r_loc0 + 1] = acc1[1];
+    sg[(g + 24) * 8 + r_loc0] = acc1[2];
+    sg[(g + 24) * 8 + r_loc0 + 1] = acc1[3];
+  }
+  __syncthreads();
+  if (nt8_g < NT8_I && is_up) {
+    const float* sg = s_gate + half_w * SG_STRIDE;
+    const int col0 = nt8_g * 8 + r_loc0;
+    auto swiglu_pair = [&](int row_in_tile, float u0, float u1) {
+      const int tm = m_base + row_in_tile;
+      if (tm < M) {
+        const float g0 = sg[row_in_tile * 8 + r_loc0];
+        const float g1 = sg[row_in_tile * 8 + r_loc0 + 1];
+        act_out[static_cast<int64_t>(tm) * inter + col0] = __float2half_rn((g0 / (1.0f + __expf(-g0))) * u0);
+        act_out[static_cast<int64_t>(tm) * inter + col0 + 1] = __float2half_rn((g1 / (1.0f + __expf(-g1))) * u1);
+      }
+    };
+    swiglu_pair(g, acc0[0], acc0[1]);
+    swiglu_pair(g + 8, acc0[2], acc0[3]);
+    swiglu_pair(g + 16, acc1[0], acc1[1]);
+    swiglu_pair(g + 24, acc1[2], acc1[3]);
+  }
+#else
+  (void)w_q4; (void)w_sm; (void)inter; (void)K; (void)X; (void)M; (void)act_out;
 #endif
 }
 
@@ -4369,7 +5173,9 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
                                            __half* __restrict__ k_cache,
                                            __half* __restrict__ v_cache,
                                            int max_ctx,
-                                           int kv_ring_mask = 0) {
+                                           int kv_ring_mask = 0,
+                                           const int32_t* __restrict__ slots = nullptr,
+                                           int64_t kv_slot_stride = 0) {
   __shared__ float s_x[128];
   __shared__ float s_warp[4];
   const int h = static_cast<int>(blockIdx.x);   // 0 .. 2*kv_heads - 1
@@ -4378,6 +5184,9 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   if (h >= 2 * kv_heads || t >= B || tid >= 128) return;
   const int pos = positions[t];
   if (pos < 0 || pos >= max_ctx) return;
+  const int sl = slots ? slots[t] : 0;
+  if (sl < 0) return;
+  const int64_t slot_off = static_cast<int64_t>(sl) * kv_slot_stride;
   const int wpos = (kv_ring_mask > 0) ? (pos & kv_ring_mask) : pos;
 
   const int row_elems = 2 * kv_heads * 128;
@@ -4388,7 +5197,7 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   for (int s = 0; s < split_k; ++s) v += partials[static_cast<int64_t>(s) * stride + off];
 
   if (h >= kv_heads) {
-    v_cache[(static_cast<int64_t>(wpos) * kv_heads + (h - kv_heads)) * 128 + tid] = __float2half_rn(v);
+    v_cache[slot_off + (static_cast<int64_t>(wpos) * kv_heads + (h - kv_heads)) * 128 + tid] = __float2half_rn(v);
     return;
   }
   s_x[tid] = v;
@@ -4412,7 +5221,7 @@ __global__ void d2_splitk_kv_ingest_kernel(const float* __restrict__ partials, i
   __sincosf(ang, &s, &c);
   const float x0 = s_x[j], x1 = s_x[j + 64];
   const float y = (tid < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
-  k_cache[(static_cast<int64_t>(wpos) * kv_heads + h) * 128 + tid] = __float2half_rn(y);
+  k_cache[slot_off + (static_cast<int64_t>(wpos) * kv_heads + h) * 128 + tid] = __float2half_rn(y);
 }
 
 // ---- Volta sm_70 Tile-Packed Q4_1 (Asymmetric 4-bit) WMMA (16x16x16 Tensor Core) + GPU Packer ------------------------
@@ -5560,6 +6369,9 @@ class DFlash2Engine {
   int32_t* d_pos_tmp = nullptr;
   int32_t* h_pos_tmp = nullptr;
   int32_t* h_pos_ring = nullptr;
+  int32_t* d_slot_tmp = nullptr;
+  int32_t* h_slot_tmp = nullptr;
+  int32_t* h_slot_ring = nullptr;
   int pos_ring_cursor = 0;
   int pos_ring_used = 0;
 
@@ -5682,7 +6494,7 @@ class DFlash2Engine {
     ban_words = 0;
     soft_words = 0;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_guard_on[sl] = 0;
-    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp);
+    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp); fdev(d_slot_tmp);
     fdev(d_ctrl); fdev(d_bctrl);
     fdev(d_blk_toks); fdev(d_hidden); fdev(d_norm_f32); fdev(d_norm_f16); fdev(d_dyn); fdev(d_conv_f16);
     fdev(d_qkv_f16); fdev(d_q_f16); fdev(d_k_f16); fdev(d_v_f16);
@@ -5695,6 +6507,8 @@ class DFlash2Engine {
     if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
     if (h_pos_tmp) { cudaFreeHost(h_pos_tmp); h_pos_tmp = nullptr; }
     if (h_pos_ring) { cudaFreeHost(h_pos_ring); h_pos_ring = nullptr; }
+    if (h_slot_tmp) { cudaFreeHost(h_slot_tmp); h_slot_tmp = nullptr; }
+    if (h_slot_ring) { cudaFreeHost(h_slot_ring); h_slot_ring = nullptr; }
     pos_ring_cursor = 0;
     pos_ring_used = 0;
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
@@ -5797,7 +6611,11 @@ class DFlash2Engine {
     const size_t n_grp = elems / 32;
     D2_CK(cudaMalloc(&m.d_q4, elems / 2));
     D2_CK(cudaMalloc(&m.d_q4sm, n_grp * sizeof(__half2)));
-    d2_pack_f16_to_q4_tile_kernel<<<dim3(m.N / 16, m.K / 32), 512, 0, st>>>(d_src_f16, m.N, m.K, m.d_q4, m.d_q4sm);
+    if (cc_major >= 8) {
+      d2_pack_f16_to_q4_mma64_kernel<<<dim3(m.N / 8, m.K / 64), 256, 0, st>>>(d_src_f16, m.N, m.K, m.d_q4, m.d_q4sm);
+    } else {
+      d2_pack_f16_to_q4_tile_kernel<<<dim3(m.N / 16, m.K / 32), 512, 0, st>>>(d_src_f16, m.N, m.K, m.d_q4, m.d_q4sm);
+    }
     D2_CK(cudaGetLastError());
     D2_CK(cudaStreamSynchronize(st));
     m.use_q4 = true;
@@ -6394,10 +7212,17 @@ class DFlash2Engine {
                                 cudaMemcpyHostToDevice, st));
         }
         if (use_q4_head) {
-          d2_pack_f16_to_q4_tile_kernel<<<dim3(rc / 16, kH / 32), 512, 0, st>>>(
-              d_chunk_f16, rc, kH,
-              head_f16.d_q4 + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 2,
-              head_f16.d_q4sm + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 32);
+          if (cc_major >= 8) {
+            d2_pack_f16_to_q4_mma64_kernel<<<dim3(rc / 8, kH / 64), 256, 0, st>>>(
+                d_chunk_f16, rc, kH,
+                head_f16.d_q4 + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 2,
+                head_f16.d_q4sm + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 32);
+          } else {
+            d2_pack_f16_to_q4_tile_kernel<<<dim3(rc / 16, kH / 32), 512, 0, st>>>(
+                d_chunk_f16, rc, kH,
+                head_f16.d_q4 + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 2,
+                head_f16.d_q4sm + (static_cast<size_t>(r0) * static_cast<size_t>(kH)) / 32);
+          }
         } else if (use_q8_head) {
           d2_pack_f16_to_q8_mma64_kernel<<<dim3(rc / 8, kH / 64), 256, 0, st>>>(
               d_chunk_f16, rc, kH,
@@ -6457,6 +7282,9 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_slot_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
     pos_ring_cursor = 0;
     pos_ring_used = 0;
 
@@ -6488,11 +7316,14 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(alloc_rows) * kTopK * sizeof(float)));
     D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(alloc_rows) * kTopK * sizeof(int32_t)));
     D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(alloc_rows) * kSelRank * sizeof(float)));
-    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA + all fused split-K Q8 dispatches for B<=16).
+    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA for up to kv_slots + fused split-K Q8 dispatches).
     const size_t sk_rows = compact_ws
         ? static_cast<size_t>(std::min(max_block, 16))
         : static_cast<size_t>(std::max(max_block, 64));
     size_t sk_need = compact_ws ? static_cast<size_t>(1500000ULL) : static_cast<size_t>(4ULL * 665600ULL);
+    if (!compact_ws && kv_slots > 1) {
+      sk_need = std::max<size_t>(sk_need, static_cast<size_t>(kv_slots) * 332800ULL);
+    }
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kQDim + 2 * kKVDim) * static_cast<size_t>(2));  // qkv_proj (SK=2)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(2 * kKVDim) * static_cast<size_t>(4));          // kv_proj  (SK=4)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kConvProj) * static_cast<size_t>(8));           // attn/mlp_kproj (SK=8)
@@ -6552,6 +7383,41 @@ class DFlash2Engine {
         set_carveout(reinterpret_cast<const void*>(d2_q8_mma64_m32_kernel<4, 256, false, 4, 5, false>));
         set_carveout(reinterpret_cast<const void*>(d2_q8_mma64_m32_kernel<4, 256, false, 6, 5, false>));
         set_carveout(reinterpret_cast<const void*>(d2_q8_mma64_m32_kernel<4, 256, false, 8, 5, false>));
+        if (cc_major >= 8) {
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 512, true, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 512, false, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_swiglu_kernel<256, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_swiglu_kernel<256, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 512, true, 1, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 512, false, 1, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 256, true, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 256, false, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 256, true, 1, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<8, 256, false, 1, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, true, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 1, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 2, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 4, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 6, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 8, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 320, false, 8, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 2, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 4, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 6, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 256, false, 8, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_kernel<4, 320, false, 8, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_swiglu_m32_kernel<256>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<8, 512, true, 1, 2, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<8, 512, false, 1, 2, true>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<8, 256, true, 1, 3, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<8, 256, false, 1, 3, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, true, 1, 5, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, false, 1, 5, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, false, 2, 5, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, false, 4, 5, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, false, 6, 5, false>));
+          set_carveout(reinterpret_cast<const void*>(d2_q4_mma64_m32_kernel<4, 256, false, 8, 5, false>));
+        }
       }
       constexpr int kM32DynSmemBytes = 32 * 528 * static_cast<int>(sizeof(__half));
       if (std::max(max_smem_optin, max_smem_block) >= kM32DynSmemBytes) {
@@ -6561,7 +7427,16 @@ class DFlash2Engine {
         const cudaError_t e2 = cudaFuncSetAttribute(
             d2_q8_mma64_m32_kernel<8, 512, false, 1, 2, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, kM32DynSmemBytes);
-        if (e1 == cudaSuccess && e2 == cudaSuccess) {
+        cudaError_t e3 = cudaSuccess, e4 = cudaSuccess;
+        if (cc_major >= 8) {
+          e3 = cudaFuncSetAttribute(
+              d2_q4_mma64_m32_kernel<8, 512, true, 1, 2, true>,
+              cudaFuncAttributeMaxDynamicSharedMemorySize, kM32DynSmemBytes);
+          e4 = cudaFuncSetAttribute(
+              d2_q4_mma64_m32_kernel<8, 512, false, 1, 2, true>,
+              cudaFuncAttributeMaxDynamicSharedMemorySize, kM32DynSmemBytes);
+        }
+        if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && e4 == cudaSuccess) {
           m32_dyn_smem_ok = true;
         } else {
           (void)cudaGetLastError();
@@ -6599,6 +7474,10 @@ class DFlash2Engine {
            tot <= cap / static_cast<size_t>(sk);
   }
 
+  bool can_mma64(const D2Mat& W) const {
+    return W.use_q8 || (W.use_q4 && cc_major >= 8);
+  }
+
   template <int WARPS, int K_CHUNK, bool OUT_F16, int SPLIT_K>
   void launch_q8_mma64(const uint8_t* wq, const __half2* ws, int N, int K,
                        const __half* X, int M, float* y_f32, __half* y_f16) {
@@ -6610,25 +7489,98 @@ class DFlash2Engine {
     } else if (M <= 16) {
       d2_q8_mma64_kernel<WARPS, K_CHUNK, OUT_F16, SPLIT_K, false><<<dim3(nx, 1, SPLIT_K), WARPS * 32, 0, st>>>(
           wq, ws, N, K, X, M, y_f32, y_f16);
-    } else if (M <= 32 && cc_major >= 7) {
+    } else if (cc_major >= 7) {
+      const int m_blocks = (M + 31) >> 5;
       if constexpr (WARPS == 8 && K_CHUNK == 512 && SPLIT_K == 1) {
         if (m32_dyn_smem_ok) {
-          d2_q8_mma64_m32_kernel<8, 512, OUT_F16, 1, 2, true><<<dim3(nx, 1, 1), 256, 32 * 528 * sizeof(__half), st>>>(
+          d2_q8_mma64_m32_kernel<8, 512, OUT_F16, 1, 2, true><<<dim3(nx, m_blocks, 1), 256, 32 * 528 * sizeof(__half), st>>>(
               wq, ws, N, K, X, M, y_f32, y_f16);
         } else {
-          d2_q8_mma64_m32_kernel<8, 256, OUT_F16, 1, 3, false><<<dim3(nx, 1, 1), 256, 0, st>>>(
+          d2_q8_mma64_m32_kernel<8, 256, OUT_F16, 1, 3, false><<<dim3(nx, m_blocks, 1), 256, 0, st>>>(
               wq, ws, N, K, X, M, y_f32, y_f16);
         }
       } else {
         constexpr int KC32 = (K_CHUNK > 256) ? 256 : K_CHUNK;
         constexpr int MB32 = (WARPS == 8) ? 3 : 5;
-        d2_q8_mma64_m32_kernel<WARPS, KC32, OUT_F16, SPLIT_K, MB32, false><<<dim3(nx, 1, SPLIT_K), WARPS * 32, 0, st>>>(
+        d2_q8_mma64_m32_kernel<WARPS, KC32, OUT_F16, SPLIT_K, MB32, false><<<dim3(nx, m_blocks, SPLIT_K), WARPS * 32, 0, st>>>(
             wq, ws, N, K, X, M, y_f32, y_f16);
       }
     } else {
       const int m_blocks = (M + 15) >> 4;
       d2_q8_mma64_kernel<WARPS, K_CHUNK, OUT_F16, SPLIT_K, false><<<dim3(nx, m_blocks, SPLIT_K), WARPS * 32, 0, st>>>(
           wq, ws, N, K, X, M, y_f32, y_f16);
+    }
+  }
+
+  template <int WARPS, int K_CHUNK, bool OUT_F16, int SPLIT_K>
+  void launch_q4_mma64(const uint8_t* wq, const __half2* wsm, int N, int K,
+                       const __half* X, int M, float* y_f32, __half* y_f16) {
+    const int NT8 = N >> 3;
+    const int nx = (NT8 + WARPS - 1) / WARPS;
+    if (M <= 8) {
+      d2_q4_mma64_kernel<WARPS, K_CHUNK, OUT_F16, SPLIT_K, true><<<dim3(nx, 1, SPLIT_K), WARPS * 32, 0, st>>>(
+          wq, wsm, N, K, X, M, y_f32, y_f16);
+    } else if (M <= 16) {
+      d2_q4_mma64_kernel<WARPS, K_CHUNK, OUT_F16, SPLIT_K, false><<<dim3(nx, 1, SPLIT_K), WARPS * 32, 0, st>>>(
+          wq, wsm, N, K, X, M, y_f32, y_f16);
+    } else {
+      const int m_blocks = (M + 31) >> 5;
+      if constexpr (WARPS == 8 && K_CHUNK == 512 && SPLIT_K == 1) {
+        if (m32_dyn_smem_ok) {
+          d2_q4_mma64_m32_kernel<8, 512, OUT_F16, 1, 2, true><<<dim3(nx, m_blocks, 1), 256, 32 * 528 * sizeof(__half), st>>>(
+              wq, wsm, N, K, X, M, y_f32, y_f16);
+        } else {
+          d2_q4_mma64_m32_kernel<8, 256, OUT_F16, 1, 3, false><<<dim3(nx, m_blocks, 1), 256, 0, st>>>(
+              wq, wsm, N, K, X, M, y_f32, y_f16);
+        }
+      } else {
+        constexpr int KC32 = (K_CHUNK > 256) ? 256 : K_CHUNK;
+        constexpr int MB32 = (WARPS == 8) ? 3 : 5;
+        d2_q4_mma64_m32_kernel<WARPS, KC32, OUT_F16, SPLIT_K, MB32, false><<<dim3(nx, m_blocks, SPLIT_K), WARPS * 32, 0, st>>>(
+            wq, wsm, N, K, X, M, y_f32, y_f16);
+      }
+    }
+  }
+
+  template <int WARPS, int K_CHUNK, bool OUT_F16, int SPLIT_K>
+  void launch_mat_mma64(const D2Mat& W, const __half* X, int M, float* y_f32, __half* y_f16) {
+    if (W.use_q4 && cc_major >= 8) {
+      launch_q4_mma64<WARPS, K_CHUNK, OUT_F16, SPLIT_K>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
+    } else {
+      launch_q8_mma64<WARPS, K_CHUNK, OUT_F16, SPLIT_K>(
+          reinterpret_cast<const uint8_t*>(W.d_q8), reinterpret_cast<const __half2*>(W.d_q8s),
+          W.N, W.K, X, M, y_f32, y_f16);
+    }
+  }
+
+  void launch_swiglu_mma64(const D2Mat& W, const __half* X, int M, __half* act_out) {
+    const int nx = ((kInter >> 3) + 3) / 4;
+    if (W.use_q4 && cc_major >= 8) {
+      if (M <= 8) {
+        d2_q4_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(
+            W.d_q4, W.d_q4sm, kInter, W.K, X, M, act_out);
+      } else if (M <= 16) {
+        d2_q4_mma64_swiglu_kernel<256, false><<<dim3(nx, 1, 1), 256, 0, st>>>(
+            W.d_q4, W.d_q4sm, kInter, W.K, X, M, act_out);
+      } else {
+        const int mb = (M + 31) >> 5;
+        d2_q4_mma64_swiglu_m32_kernel<256><<<dim3(nx, mb, 1), 256, 0, st>>>(
+            W.d_q4, W.d_q4sm, kInter, W.K, X, M, act_out);
+      }
+      return;
+    }
+    const auto* wq = reinterpret_cast<const uint8_t*>(W.d_q8);
+    const auto* ws = reinterpret_cast<const __half2*>(W.d_q8s);
+    if (M <= 8) {
+      d2_q8_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(wq, ws, kInter, W.K, X, M, act_out);
+    } else if (M <= 16) {
+      d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, 1, 1), 256, 0, st>>>(wq, ws, kInter, W.K, X, M, act_out);
+    } else if (cc_major >= 7) {
+      const int mb = (M + 31) >> 5;
+      d2_q8_mma64_swiglu_m32_kernel<256><<<dim3(nx, mb, 1), 256, 0, st>>>(wq, ws, kInter, W.K, X, M, act_out);
+    } else {
+      const int mb = (M + 15) >> 4;
+      d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, mb, 1), 256, 0, st>>>(wq, ws, kInter, W.K, X, M, act_out);
     }
   }
 
@@ -6670,9 +7622,39 @@ class DFlash2Engine {
 
   template <bool OUT_F16>
   void launch_q4_wmma(const D2Mat& W, const __half* X, int M, float* y_f32, __half* y_f16) {
+    const int total = M * W.N;
+    if (cc_major >= 8) {
+      if (W.N >= 32768) {
+        launch_q4_mma64<8, 512, OUT_F16, 1>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
+      } else if (W.N >= 15360) {
+        launch_q4_mma64<8, 256, OUT_F16, 1>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
+      } else if (W.N >= 4096) {
+        if (M <= 64 && (W.K % 128 == 0) && splitk_fits(M, W.N, 2)) {
+          launch_q4_mma64<4, 256, false, 2>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
+          d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 2, total, y_f32, y_f16);
+        } else {
+          launch_q4_mma64<8, 256, OUT_F16, 1>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
+        }
+      } else if (M <= 64 && W.N >= 2048 && (W.K % 384 == 0) && splitk_fits(M, W.N, 6)) {
+        launch_q4_mma64<4, 256, false, 6>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
+        d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 6, total, y_f32, y_f16);
+      } else if (M <= 64 && W.N >= 2048 && (W.K % 256 == 0) && splitk_fits(M, W.N, 4)) {
+        launch_q4_mma64<4, 256, false, 4>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
+        d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 4, total, y_f32, y_f16);
+      } else if (M <= 64 && W.N < 2048 && (W.K % 512 == 0) && splitk_fits(M, W.N, 8)) {
+        if (W.K % 2048 == 0 && W.K != 2560) {
+          launch_q4_mma64<4, 256, false, 8>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
+        } else {
+          launch_q4_mma64<4, 320, false, 8>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
+        }
+        d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 8, total, y_f32, y_f16);
+      } else {
+        launch_q4_mma64<4, 256, OUT_F16, 1>(W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
+      }
+      return;
+    }
     const int NT = W.N >> 4;
     const int m_blocks = (M + 15) >> 4;
-    const int total = M * W.N;
     if (W.N >= 32768) {
       constexpr int WARPS = 4;
       const int nx = (NT + WARPS - 1) / WARPS;
@@ -6797,10 +7779,8 @@ class DFlash2Engine {
 
   void enqueue_ingest_body(int chunk, int slot = 0) {
     const size_t kv_off = static_cast<size_t>(slot) * kv_slot_stride;
-    if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
-      launch_q8_mma64<4, 256, false, 8>(
-          reinterpret_cast<const uint8_t*>(fc.d_q8), reinterpret_cast<const __half2*>(fc.d_q8s),
-          fc.N, fc.K, d_tap_in, chunk, d_splitk_buf, nullptr);
+    if (chunk <= 16 && can_mma64(fc) && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
+      launch_mat_mma64<4, 256, false, 8>(fc, d_tap_in, chunk, d_splitk_buf, nullptr);
       const int tot = chunk * fc.N;
       d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
     } else {
@@ -6811,11 +7791,9 @@ class DFlash2Engine {
       const auto& L = layers[l];
       __half* kc = d_k_cache[l] + kv_off;
       __half* vc = d_v_cache[l] + kv_off;
-      if (chunk <= 16 && L.kv_proj.use_q8 && !L.kv_proj.use_q4 && (L.kv_proj.K % 256 == 0) &&
+      if (chunk <= 16 && can_mma64(L.kv_proj) && (L.kv_proj.K % 256 == 0) &&
           splitk_fits(chunk, L.kv_proj.N, 4)) {
-        launch_q8_mma64<4, 256, false, 4>(
-            reinterpret_cast<const uint8_t*>(L.kv_proj.d_q8), reinterpret_cast<const __half2*>(L.kv_proj.d_q8s),
-            L.kv_proj.N, L.kv_proj.K, d_ctx_f16, chunk, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 4>(L.kv_proj, d_ctx_f16, chunk, d_splitk_buf, nullptr);
         d2_splitk_kv_ingest_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
             d_splitk_buf, 4, L.d_k_norm, d_pos_tmp, chunk, kKVHeads, kEps, rope_log2_step, kc, vc, max_ctx, kv_ring_mask);
       } else {
@@ -6979,6 +7957,122 @@ class DFlash2Engine {
     }
   }
 
+  void enqueue_ingest_batch_body(int chunk) {
+    if (chunk <= 16 && can_mma64(fc) && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
+      launch_mat_mma64<4, 256, false, 8>(fc, d_tap_in, chunk, d_splitk_buf, nullptr);
+      const int tot = chunk * fc.N;
+      d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
+    } else {
+      matmul_f32(fc, d_tap_in, chunk, d_ctx_f32);
+    }
+    d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
+    const int64_t slot_stride = static_cast<int64_t>(kv_slot_stride);
+    for (int l = 0; l < kLayers; ++l) {
+      const auto& L = layers[l];
+      __half* kc = d_k_cache[l];
+      __half* vc = d_v_cache[l];
+      if (chunk <= 16 && can_mma64(L.kv_proj) && (L.kv_proj.K % 256 == 0) &&
+          splitk_fits(chunk, L.kv_proj.N, 4)) {
+        launch_mat_mma64<4, 256, false, 4>(L.kv_proj, d_ctx_f16, chunk, d_splitk_buf, nullptr);
+        d2_splitk_kv_ingest_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
+            d_splitk_buf, 4, L.d_k_norm, d_pos_tmp, chunk, kKVHeads, kEps, rope_log2_step, kc, vc, max_ctx, kv_ring_mask,
+            d_slot_tmp, slot_stride);
+      } else {
+        matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
+        d2_head_rmsnorm_rope_kernel<<<dim3(kKVHeads, chunk), 128, 0, st>>>(
+            d_kv_tmp, 2 * kKVDim, 0, L.d_k_norm, d_pos_tmp, nullptr, 0, chunk, kKVHeads, kEps, kRopeTheta,
+            nullptr, kc, max_ctx, kv_ring_mask, d_slot_tmp, slot_stride);
+        d2_scatter_v_kernel<<<dim3((kKVDim + 255) / 256, chunk), 256, 0, st>>>(
+            d_kv_tmp, 2 * kKVDim, kKVDim, d_pos_tmp, chunk, kKVHeads, vc, max_ctx, kv_ring_mask, d_slot_tmp, slot_stride);
+      }
+    }
+  }
+
+  void stage_positions_and_slots_h2d(const int32_t* h_positions, const int32_t* h_slots, int chunk) {
+    if (h_pos_ring && h_slot_ring && chunk <= kPosRingStride) {
+      if (pos_ring_used >= kPosRingSlots) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      const size_t roff = static_cast<size_t>(pos_ring_cursor) * kPosRingStride;
+      int32_t* hp = h_pos_ring + roff;
+      int32_t* hs = h_slot_ring + roff;
+      pos_ring_cursor = (pos_ring_cursor + 1) & (kPosRingSlots - 1);
+      ++pos_ring_used;
+      std::memcpy(hp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      std::memcpy(hs, h_slots, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, hp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_slot_tmp, hs, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    } else {
+      if (pos_ring_used > 0) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      std::memcpy(h_pos_tmp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      std::memcpy(h_slot_tmp, h_slots, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_slot_tmp, h_slot_tmp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
+  }
+
+  // Batched multi-slot same-GPU Zero-Copy context ingest: coalesces N concurrent requests into ONE
+  // fc + rmsnorm + 5-layer kv_proj pass instead of N serial per-request weight sweeps!
+  void ingest_context_batch_device(const uint16_t* d_tap_src, const int* rows, int row_layers,
+                                   const int32_t* h_positions, const int32_t* h_slots, int total_count,
+                                   cudaStream_t target_st, cudaEvent_t ready_ev,
+                                   cudaEvent_t tap_copy_done_ev = nullptr) {
+    if (total_count <= 0 || !d_tap_src || !h_positions || !h_slots) return;
+    D2_CK(cudaSetDevice(dev));
+    if (ready_ev && target_st) {
+      D2_CK(cudaEventRecord(ready_ev, target_st));
+      D2_CK(cudaStreamWaitEvent(st, ready_ev, 0));
+    }
+    const size_t elems5 = static_cast<size_t>(5) * static_cast<size_t>(kH);
+    const size_t row_elems = static_cast<size_t>(row_layers) * static_cast<size_t>(kH);
+    const size_t bytes5 = elems5 * sizeof(uint16_t);
+    int done = 0;
+    while (done < total_count) {
+      const int chunk = std::min(total_count - done, max_ctx_batch);
+      // Coalesce contiguous runs of target rows into minimal D2D memcpy calls.
+      int j = 0;
+      while (j < chunk) {
+        const int r0 = rows ? rows[done + j] : (done + j);
+        int run = 1;
+        if (row_layers == 5) {
+          while (j + run < chunk) {
+            const int rnext = rows ? rows[done + j + run] : (done + j + run);
+            if (rnext != r0 + run) break;
+            ++run;
+          }
+        }
+        D2_CK(cudaMemcpyAsync(reinterpret_cast<uint16_t*>(d_tap_in) + static_cast<size_t>(j) * elems5,
+                              d_tap_src + static_cast<size_t>(r0) * row_elems,
+                              static_cast<size_t>(run) * bytes5,
+                              cudaMemcpyDeviceToDevice, st));
+        j += run;
+      }
+      if (tap_copy_done_ev && done + chunk >= total_count) {
+        D2_CK(cudaEventRecord(tap_copy_done_ev, st));
+      }
+      stage_positions_and_slots_h2d(h_positions + done, h_slots + done, chunk);
+      enqueue_ingest_batch_body(chunk);
+      for (int k = 0; k < chunk; ++k) {
+        const int sl = h_slots[done + k];
+        const int p = h_positions[done + k];
+        if (sl >= 0 && sl < kv_slots && sl < kMaxBatchReqs) {
+          if (p + 1 > slot_ctx_len[sl]) slot_ctx_len[sl] = p + 1;
+          if (p > slot_kv_written_max[sl]) slot_kv_written_max[sl] = p;
+          if (sl == 0) ctx_len = slot_ctx_len[0];
+        }
+      }
+      done += chunk;
+      if (done < total_count || chunk > kPosRingStride) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+    }
+  }
+
   void enqueue_draft_body(int B, bool use_selector) {
     // DMTP runs all B query rows [A, T1*, MASK...] through the 5 draft layers, then scores rows 1..B-2
     // (M = B - 2: for B=8, rows 1..6 predict T2..T7 conditioned on Native MTP T1 -> 7 total drafts = R=8 verify).
@@ -7008,16 +8102,12 @@ class DFlash2Engine {
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
       d2_rmsnorm_f32_kernel<<<B, 256, 0, st>>>(d_hidden, L.d_in_norm, B, kH, kEps, d_norm_f32, d_norm_f16);
-      if (B <= 16 && L.attn_kproj.use_q8 && !L.attn_kproj.use_q4 && (L.attn_kproj.K % 512 == 0) &&
+      if (B <= 16 && can_mma64(L.attn_kproj) && (L.attn_kproj.K % 512 == 0) &&
           splitk_fits(B, L.attn_kproj.N, 8)) {
         if (L.attn_kproj.K % 2048 == 0 && L.attn_kproj.K != 2560) {
-          launch_q8_mma64<4, 256, false, 8>(
-              reinterpret_cast<const uint8_t*>(L.attn_kproj.d_q8), reinterpret_cast<const __half2*>(L.attn_kproj.d_q8s),
-              L.attn_kproj.N, L.attn_kproj.K, d_norm_f16, B, d_splitk_buf, nullptr);
+          launch_mat_mma64<4, 256, false, 8>(L.attn_kproj, d_norm_f16, B, d_splitk_buf, nullptr);
         } else {
-          launch_q8_mma64<4, 320, false, 8>(
-              reinterpret_cast<const uint8_t*>(L.attn_kproj.d_q8), reinterpret_cast<const __half2*>(L.attn_kproj.d_q8s),
-              L.attn_kproj.N, L.attn_kproj.K, d_norm_f16, B, d_splitk_buf, nullptr);
+          launch_mat_mma64<4, 320, false, 8>(L.attn_kproj, d_norm_f16, B, d_splitk_buf, nullptr);
         }
         d2_splitk_reduce_gdcc0_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_attn_base, B, kH, kConvGroups, d_dyn, d_conv_f16);
@@ -7026,11 +8116,9 @@ class DFlash2Engine {
         d2_gdcc_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_attn_base, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (B <= 16 && L.qkv_proj.use_q8 && !L.qkv_proj.use_q4 && (L.qkv_proj.K % 128 == 0) &&
+      if (B <= 16 && can_mma64(L.qkv_proj) && (L.qkv_proj.K % 128 == 0) &&
           splitk_fits(B, L.qkv_proj.N, 2)) {
-        launch_q8_mma64<4, 256, false, 2>(
-            reinterpret_cast<const uint8_t*>(L.qkv_proj.d_q8), reinterpret_cast<const __half2*>(L.qkv_proj.d_q8s),
-            L.qkv_proj.N, L.qkv_proj.K, d_conv_f16, B, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 2>(L.qkv_proj, d_conv_f16, B, d_splitk_buf, nullptr);
         d2_splitk_qkv_prep_kernel<<<dim3(kQHeads + 2 * kKVHeads, B), 128, 0, st>>>(
             d_splitk_buf, 2, qkv_stride, L.d_q_norm, L.d_k_norm, d_ctrl, 0, B, kQHeads, kKVHeads,
             kEps, rope_log2_step, d_q_f16, d_k_f16, d_v_f16);
@@ -7053,11 +8141,9 @@ class DFlash2Engine {
         d2_gqa_attn_kernel<<<dim3(kQHeads / 4, B), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
       }
-      if (B <= 16 && L.o_proj.use_q8 && !L.o_proj.use_q4 && (L.o_proj.K % 256 == 0) &&
+      if (B <= 16 && can_mma64(L.o_proj) && (L.o_proj.K % 256 == 0) &&
           splitk_fits(B, L.o_proj.N, 4)) {
-        launch_q8_mma64<4, 256, false, 4>(
-            reinterpret_cast<const uint8_t*>(L.o_proj.d_q8), reinterpret_cast<const __half2*>(L.o_proj.d_q8s),
-            L.o_proj.N, L.o_proj.K, d_attn_f16, B, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 4>(L.o_proj, d_attn_f16, B, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_splitk_buf, 4, d_dyn, L.d_attn_base, B, kH, kConvGroups, d_hidden);
       } else {
@@ -7067,16 +8153,12 @@ class DFlash2Engine {
       }
 
       d2_rmsnorm_f32_kernel<<<B, 256, 0, st>>>(d_hidden, L.d_post_norm, B, kH, kEps, d_norm_f32, d_norm_f16);
-      if (B <= 16 && L.mlp_kproj.use_q8 && !L.mlp_kproj.use_q4 && (L.mlp_kproj.K % 512 == 0) &&
+      if (B <= 16 && can_mma64(L.mlp_kproj) && (L.mlp_kproj.K % 512 == 0) &&
           splitk_fits(B, L.mlp_kproj.N, 8)) {
         if (L.mlp_kproj.K % 2048 == 0 && L.mlp_kproj.K != 2560) {
-          launch_q8_mma64<4, 256, false, 8>(
-              reinterpret_cast<const uint8_t*>(L.mlp_kproj.d_q8), reinterpret_cast<const __half2*>(L.mlp_kproj.d_q8s),
-              L.mlp_kproj.N, L.mlp_kproj.K, d_norm_f16, B, d_splitk_buf, nullptr);
+          launch_mat_mma64<4, 256, false, 8>(L.mlp_kproj, d_norm_f16, B, d_splitk_buf, nullptr);
         } else {
-          launch_q8_mma64<4, 320, false, 8>(
-              reinterpret_cast<const uint8_t*>(L.mlp_kproj.d_q8), reinterpret_cast<const __half2*>(L.mlp_kproj.d_q8s),
-              L.mlp_kproj.N, L.mlp_kproj.K, d_norm_f16, B, d_splitk_buf, nullptr);
+          launch_mat_mma64<4, 320, false, 8>(L.mlp_kproj, d_norm_f16, B, d_splitk_buf, nullptr);
         }
         d2_splitk_reduce_gdcc0_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_mlp_base, B, kH, kConvGroups, d_dyn, d_conv_f16);
@@ -7085,26 +8167,15 @@ class DFlash2Engine {
         d2_gdcc_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_mlp_base, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (B <= 16 && L.gate_up_proj.use_q8 && !L.gate_up_proj.use_q4 && (L.gate_up_proj.K % 64 == 0)) {
-        const int nx = ((kInter >> 3) + 3) / 4;
-        if (B <= 8) {
-          d2_q8_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, B, d_act_f16);
-        } else {
-          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, B, d_act_f16);
-        }
+      if (B <= 16 && can_mma64(L.gate_up_proj) && (L.gate_up_proj.K % 64 == 0)) {
+        launch_swiglu_mma64(L.gate_up_proj, d_conv_f16, B, d_act_f16);
       } else {
         matmul_f16(L.gate_up_proj, d_conv_f16, B, d_gu_f16);
         d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, B), 256, 0, st>>>(d_gu_f16, d_act_f16, B, kInter);
       }
-      if (B <= 16 && L.down_proj.use_q8 && !L.down_proj.use_q4 && (L.down_proj.K % 384 == 0) &&
+      if (B <= 16 && can_mma64(L.down_proj) && (L.down_proj.K % 384 == 0) &&
           splitk_fits(B, L.down_proj.N, 6)) {
-        launch_q8_mma64<4, 256, false, 6>(
-            reinterpret_cast<const uint8_t*>(L.down_proj.d_q8), reinterpret_cast<const __half2*>(L.down_proj.d_q8s),
-            L.down_proj.N, L.down_proj.K, d_act_f16, B, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 6>(L.down_proj, d_act_f16, B, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_splitk_buf, 6, d_dyn, L.d_mlp_base, B, kH, kConvGroups, d_hidden);
       } else {
@@ -7426,11 +8497,13 @@ class DFlash2Engine {
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
       d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_in_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
-      if (R_tot <= 64 && L.attn_kproj.use_q8 && !L.attn_kproj.use_q4 && L.attn_kproj.N < 2048 &&
+      if (R_tot <= 64 && can_mma64(L.attn_kproj) && L.attn_kproj.N < 2048 &&
           (L.attn_kproj.K % 512 == 0) && splitk_fits(R_tot, L.attn_kproj.N, 8)) {
-        launch_q8_mma64<4, 320, false, 8>(
-            reinterpret_cast<const uint8_t*>(L.attn_kproj.d_q8), reinterpret_cast<const __half2*>(L.attn_kproj.d_q8s),
-            L.attn_kproj.N, L.attn_kproj.K, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        if (L.attn_kproj.K % 2048 == 0 && L.attn_kproj.K != 2560) {
+          launch_mat_mma64<4, 256, false, 8>(L.attn_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        } else {
+          launch_mat_mma64<4, 320, false, 8>(L.attn_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        }
         d2_splitk_reduce_gdcc0_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_attn_base, R_tot, B, kH, kConvGroups, d_dyn, d_conv_f16);
       } else {
@@ -7438,11 +8511,9 @@ class DFlash2Engine {
         d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (R_tot <= 64 && L.qkv_proj.use_q8 && !L.qkv_proj.use_q4 && L.qkv_proj.N >= 4096 && L.qkv_proj.N < 15360 &&
+      if (R_tot <= 64 && can_mma64(L.qkv_proj) && L.qkv_proj.N >= 4096 && L.qkv_proj.N < 15360 &&
           (L.qkv_proj.K % 128 == 0) && splitk_fits(R_tot, L.qkv_proj.N, 2)) {
-        launch_q8_mma64<4, 256, false, 2>(
-            reinterpret_cast<const uint8_t*>(L.qkv_proj.d_q8), reinterpret_cast<const __half2*>(L.qkv_proj.d_q8s),
-            L.qkv_proj.N, L.qkv_proj.K, d_conv_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 2>(L.qkv_proj, d_conv_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_qkv_prep_batch_kernel<<<dim3(kQHeads + 2 * kKVHeads, R_tot), 128, 0, st>>>(
             d_splitk_buf, 2, qkv_stride, L.d_q_norm, L.d_k_norm, d_bctrl, R_tot, B, kQHeads, kKVHeads,
             kEps, rope_log2_step, d_q_f16, d_k_f16, d_v_f16);
@@ -7469,12 +8540,10 @@ class DFlash2Engine {
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
             d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       }
-      if (R_tot <= 64 && L.o_proj.use_q8 && !L.o_proj.use_q4 && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
+      if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&
           (L.o_proj.K % 256 == 0) && splitk_fits(R_tot, L.o_proj.N, 4)) {
-        launch_q8_mma64<4, 256, false, 4>(
-            reinterpret_cast<const uint8_t*>(L.o_proj.d_q8), reinterpret_cast<const __half2*>(L.o_proj.d_q8s),
-            L.o_proj.N, L.o_proj.K, d_attn_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 4>(L.o_proj, d_attn_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 4, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, d_hidden);
       } else {
@@ -7484,11 +8553,13 @@ class DFlash2Engine {
       }
 
       d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_post_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
-      if (R_tot <= 64 && L.mlp_kproj.use_q8 && !L.mlp_kproj.use_q4 && L.mlp_kproj.N < 2048 &&
+      if (R_tot <= 64 && can_mma64(L.mlp_kproj) && L.mlp_kproj.N < 2048 &&
           (L.mlp_kproj.K % 512 == 0) && splitk_fits(R_tot, L.mlp_kproj.N, 8)) {
-        launch_q8_mma64<4, 320, false, 8>(
-            reinterpret_cast<const uint8_t*>(L.mlp_kproj.d_q8), reinterpret_cast<const __half2*>(L.mlp_kproj.d_q8s),
-            L.mlp_kproj.N, L.mlp_kproj.K, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        if (L.mlp_kproj.K % 2048 == 0 && L.mlp_kproj.K != 2560) {
+          launch_mat_mma64<4, 256, false, 8>(L.mlp_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        } else {
+          launch_mat_mma64<4, 320, false, 8>(L.mlp_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        }
         d2_splitk_reduce_gdcc0_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_mlp_base, R_tot, B, kH, kConvGroups, d_dyn, d_conv_f16);
       } else {
@@ -7496,35 +8567,15 @@ class DFlash2Engine {
         d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (L.gate_up_proj.use_q8 && !L.gate_up_proj.use_q4 && (L.gate_up_proj.K % 64 == 0)) {
-        const int nx = ((kInter >> 3) + 3) / 4;
-        if (R_tot <= 8) {
-          d2_q8_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else if (R_tot <= 16) {
-          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else if (R_tot <= 32 && cc_major >= 7) {
-          d2_q8_mma64_swiglu_m32_kernel<256><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else {
-          const int mb = (R_tot + 15) >> 4;
-          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, mb, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        }
+      if (can_mma64(L.gate_up_proj) && (L.gate_up_proj.K % 64 == 0)) {
+        launch_swiglu_mma64(L.gate_up_proj, d_conv_f16, R_tot, d_act_f16);
       } else {
         matmul_f16(L.gate_up_proj, d_conv_f16, R_tot, d_gu_f16);
         d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, R_tot), 256, 0, st>>>(d_gu_f16, d_act_f16, R_tot, kInter);
       }
-      if (R_tot <= 64 && L.down_proj.use_q8 && !L.down_proj.use_q4 && L.down_proj.N >= 2048 && L.down_proj.N < 4096 &&
+      if (R_tot <= 64 && can_mma64(L.down_proj) && L.down_proj.N >= 2048 && L.down_proj.N < 4096 &&
           (L.down_proj.K % 384 == 0) && splitk_fits(R_tot, L.down_proj.N, 6)) {
-        launch_q8_mma64<4, 256, false, 6>(
-            reinterpret_cast<const uint8_t*>(L.down_proj.d_q8), reinterpret_cast<const __half2*>(L.down_proj.d_q8s),
-            L.down_proj.N, L.down_proj.K, d_act_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 6>(L.down_proj, d_act_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 6, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, d_hidden);
       } else {
@@ -7697,11 +8748,13 @@ class DFlash2Engine {
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
       d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_in_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
-      if (R_tot <= 64 && L.attn_kproj.use_q8 && !L.attn_kproj.use_q4 && L.attn_kproj.N < 2048 &&
+      if (R_tot <= 64 && can_mma64(L.attn_kproj) && L.attn_kproj.N < 2048 &&
           (L.attn_kproj.K % 512 == 0) && splitk_fits(R_tot, L.attn_kproj.N, 8)) {
-        launch_q8_mma64<4, 320, false, 8>(
-            reinterpret_cast<const uint8_t*>(L.attn_kproj.d_q8), reinterpret_cast<const __half2*>(L.attn_kproj.d_q8s),
-            L.attn_kproj.N, L.attn_kproj.K, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        if (L.attn_kproj.K % 2048 == 0 && L.attn_kproj.K != 2560) {
+          launch_mat_mma64<4, 256, false, 8>(L.attn_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        } else {
+          launch_mat_mma64<4, 320, false, 8>(L.attn_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        }
         d2_splitk_reduce_gdcc0_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_attn_base, R_tot, B, kH, kConvGroups, d_dyn, d_conv_f16);
       } else {
@@ -7709,11 +8762,9 @@ class DFlash2Engine {
         d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (R_tot <= 64 && L.qkv_proj.use_q8 && !L.qkv_proj.use_q4 && L.qkv_proj.N >= 4096 && L.qkv_proj.N < 15360 &&
+      if (R_tot <= 64 && can_mma64(L.qkv_proj) && L.qkv_proj.N >= 4096 && L.qkv_proj.N < 15360 &&
           (L.qkv_proj.K % 128 == 0) && splitk_fits(R_tot, L.qkv_proj.N, 2)) {
-        launch_q8_mma64<4, 256, false, 2>(
-            reinterpret_cast<const uint8_t*>(L.qkv_proj.d_q8), reinterpret_cast<const __half2*>(L.qkv_proj.d_q8s),
-            L.qkv_proj.N, L.qkv_proj.K, d_conv_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 2>(L.qkv_proj, d_conv_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_qkv_prep_batch_kernel<<<dim3(kQHeads + 2 * kKVHeads, R_tot), 128, 0, st>>>(
             d_splitk_buf, 2, qkv_stride, L.d_q_norm, L.d_k_norm, d_bctrl, R_tot, B, kQHeads, kKVHeads,
             kEps, rope_log2_step, d_q_f16, d_k_f16, d_v_f16);
@@ -7740,12 +8791,10 @@ class DFlash2Engine {
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
             d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       }
-      if (R_tot <= 64 && L.o_proj.use_q8 && !L.o_proj.use_q4 && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
+      if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&
           (L.o_proj.K % 256 == 0) && splitk_fits(R_tot, L.o_proj.N, 4)) {
-        launch_q8_mma64<4, 256, false, 4>(
-            reinterpret_cast<const uint8_t*>(L.o_proj.d_q8), reinterpret_cast<const __half2*>(L.o_proj.d_q8s),
-            L.o_proj.N, L.o_proj.K, d_attn_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 4>(L.o_proj, d_attn_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 4, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, d_hidden);
       } else {
@@ -7755,11 +8804,13 @@ class DFlash2Engine {
       }
 
       d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_post_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
-      if (R_tot <= 64 && L.mlp_kproj.use_q8 && !L.mlp_kproj.use_q4 && L.mlp_kproj.N < 2048 &&
+      if (R_tot <= 64 && can_mma64(L.mlp_kproj) && L.mlp_kproj.N < 2048 &&
           (L.mlp_kproj.K % 512 == 0) && splitk_fits(R_tot, L.mlp_kproj.N, 8)) {
-        launch_q8_mma64<4, 320, false, 8>(
-            reinterpret_cast<const uint8_t*>(L.mlp_kproj.d_q8), reinterpret_cast<const __half2*>(L.mlp_kproj.d_q8s),
-            L.mlp_kproj.N, L.mlp_kproj.K, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        if (L.mlp_kproj.K % 2048 == 0 && L.mlp_kproj.K != 2560) {
+          launch_mat_mma64<4, 256, false, 8>(L.mlp_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        } else {
+          launch_mat_mma64<4, 320, false, 8>(L.mlp_kproj, d_norm_f16, R_tot, d_splitk_buf, nullptr);
+        }
         d2_splitk_reduce_gdcc0_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 8, d_norm_f32, L.d_mlp_base, R_tot, B, kH, kConvGroups, d_dyn, d_conv_f16);
       } else {
@@ -7767,35 +8818,15 @@ class DFlash2Engine {
         d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (L.gate_up_proj.use_q8 && !L.gate_up_proj.use_q4 && (L.gate_up_proj.K % 64 == 0)) {
-        const int nx = ((kInter >> 3) + 3) / 4;
-        if (R_tot <= 8) {
-          d2_q8_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else if (R_tot <= 16) {
-          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else if (R_tot <= 32 && cc_major >= 7) {
-          d2_q8_mma64_swiglu_m32_kernel<256><<<dim3(nx, 1, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        } else {
-          const int mb = (R_tot + 15) >> 4;
-          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, mb, 1), 256, 0, st>>>(
-              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
-              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
-        }
+      if (can_mma64(L.gate_up_proj) && (L.gate_up_proj.K % 64 == 0)) {
+        launch_swiglu_mma64(L.gate_up_proj, d_conv_f16, R_tot, d_act_f16);
       } else {
         matmul_f16(L.gate_up_proj, d_conv_f16, R_tot, d_gu_f16);
         d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, R_tot), 256, 0, st>>>(d_gu_f16, d_act_f16, R_tot, kInter);
       }
-      if (R_tot <= 64 && L.down_proj.use_q8 && !L.down_proj.use_q4 && L.down_proj.N >= 2048 && L.down_proj.N < 4096 &&
+      if (R_tot <= 64 && can_mma64(L.down_proj) && L.down_proj.N >= 2048 && L.down_proj.N < 4096 &&
           (L.down_proj.K % 384 == 0) && splitk_fits(R_tot, L.down_proj.N, 6)) {
-        launch_q8_mma64<4, 256, false, 6>(
-            reinterpret_cast<const uint8_t*>(L.down_proj.d_q8), reinterpret_cast<const __half2*>(L.down_proj.d_q8s),
-            L.down_proj.N, L.down_proj.K, d_act_f16, R_tot, d_splitk_buf, nullptr);
+        launch_mat_mma64<4, 256, false, 6>(L.down_proj, d_act_f16, R_tot, d_splitk_buf, nullptr);
         d2_splitk_reduce_gdcc1_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
             d_splitk_buf, 6, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, d_hidden);
       } else {

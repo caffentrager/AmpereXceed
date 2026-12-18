@@ -856,7 +856,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // cpu_act=q8 (lossy default-on in Default mode for 16 GB class / S5 tier / rule v0 when AVX2 is available; gated via Registry entry moe_cpu_act)
   const kern::Entry* act_e = e.pick("moe_cpu_act", kern::kAnyFormat, 1);
   const bool reg_act_q8 = act_e && act_e->impl == "cpu-act-q8" && offload::host_cpu_has_avx2() &&
-                          e.cfg.sel.mode == kern::Mode::Default &&
+                          !s.reproducible && e.cfg.sel.mode == kern::Mode::Default &&
                           !e.cfg.sel.has_disable("cpu-act-q8") &&
                           !e.cfg.sel.has_disable("s3", false);
   const bool act_q8_opt_in = e.cfg.sel.has_opt_in("cpu-act-q8") &&
@@ -865,10 +865,12 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.cpu.act_q8_nl3 = (o.count("cpu_act") && get("cpu_act", "f32") == "q8") || act_q8_opt_in;
   s.cpu.act_q8_b32 = offload::e2_q8_b32_on() && e.cfg.sel.has_opt_in("cpu-act-q8") && reg_act_q8;
   s.cpu.act_q8 = (get("cpu_act", "f32") == "q8" || (!o.count("cpu_act") && act_q8_opt_in)) && reg_act_q8;
+  s.cpu.act_q8_fitq = (get("cpu_act", "f32") == "q8" || !o.count("cpu_act")) && reg_act_q8 && offload::fitq_cpu_i8_env_on();
   const bool hobbit_opt_in = e.cfg.sel.has_opt_in("hobbit") && !e.cfg.sel.has_disable("hobbit") &&
                              e.cfg.sel.mode == kern::Mode::Default && !s.reproducible;
   s.cpu.hobbit_q4 = hobbit_opt_in && e.reg.find("s3_hobbit", kern::kAnyFormat, 1, e.cfg.card, e.cfg.sel) != nullptr;
-  if (get("cpu_act", "f32") == "q8" && !s.cpu.act_q8) note += "S3: cpu_act=q8 left out (lossy or no AVX2; disabled by mode/registry). ";
+  if (get("cpu_act", "f32") == "q8" && !s.cpu.act_q8 && !s.cpu.act_q8_fitq)
+    note += "S3: cpu_act=q8 left out (lossy or no AVX2; disabled by mode/registry). ";
   // Software prefetch distance (rows ahead) for int8 down-projection column slices (timing only, bit-identical; default 32)
   s.cpu.q8_pf_down = s3_parse_i(get("cpu_pf8", "32"));
   if (s.cpu.q8_pf_down < 0 || s.cpu.q8_pf_down > 4096)
@@ -1074,6 +1076,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.reproducible = get("repro", "0") == "1" || e.cfg.sel.mode == kern::Mode::Reproducible || e.cfg.sel.mode == kern::Mode::Exact;
   if (s.reproducible) {
     s.cpu.act_q8 = false;
+    s.cpu.act_q8_fitq = false;
     s.cpu.act_q8_b32 = false;
   }
   if (offload::e2_q8_b32_on() &&
@@ -2113,11 +2116,14 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
                                !e.cfg.sel.has_disable("s3", false);
     s.cfg.cpu.act_q8_b32 = offload::e2_q8_b32_on() && e.cfg.sel.has_opt_in("cpu-act-q8") && reg_act_q8;
     bool any_e2_q8_layer = false;
+    bool any_fitq_q8_layer = false;
     for (const auto& w : e.L) {
       const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu)));
       if (offload::e2_q8_gu(bt, s.cfg.cpu.act_q8_nl3, s.cfg.cpu.act_q8_b32) && offload::e2_q8_dn(w.t_down)) {
         any_e2_q8_layer = true;
-        break;
+      }
+      if (offload::fitq_q8_layer(bt, w.t_down, e.D.H)) {
+        any_fitq_q8_layer = true;
       }
     }
     const char* env_q8_act = std::getenv("VX_Q8_AUTO_ACT_Q8");
@@ -2129,11 +2135,13 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
         will_tier || q8_auto_act || (total_vram > 0 && total_vram <= (20ULL << 30)) ||
         gpu::link_below_hyst(e.cfg.device, e.link_gbs, 4.5, e.cfg.cached_h2d_gbs,
                              e.cfg.card.pcie_gen, e.cfg.card.pcie_width);
-    if (!o.count("cpu_act")) {
-      s.cfg.cpu.act_q8 = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in) && reg_act_q8;
-    } else if (!reg_act_q8 || !any_e2_q8_layer) {
-      s.cfg.cpu.act_q8 = false;
-    }
+    const bool has_cpu_act = o.count("cpu_act") != 0;
+    const bool explicit_q8 = has_cpu_act && (o.at("cpu_act") == "q8");
+    const auto act_pol = offload::resolve_cpu_act_q8(
+        has_cpu_act, explicit_q8, reg_act_q8, any_e2_q8_layer, any_fitq_q8_layer,
+        fv, act_q8_auto_regime, act_q8_opt_in);
+    s.cfg.cpu.act_q8 = act_pol.e2;
+    s.cfg.cpu.act_q8_fitq = act_pol.fitq;
     if (!will_tier && fv < 0.98) {
       const RamProbe rp_ap = ram_probe();
       const double avail_ap_gb = static_cast<double>(rp_ap.avail) / 1e9;
@@ -2389,7 +2397,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     const double bw_node_cap = plan::cpu_numa_node_bw_cap_gbs(nodes_per_pkg);
     const double eta_sock = cross_sock_w ? 0.78 : 1.0;
     int n_workers = static_cast<int>(s.cfg.cpu.p_cpus.size() + s.cfg.cpu.e_cpus.size());
-    const double worker_comp_gbs = per_worker_moe_compute_gbs(offload::cpu::select_isa(), s.cfg.cpu.act_q8);
+    const double worker_comp_gbs = per_worker_moe_compute_gbs(offload::cpu::select_isa(), s.cfg.cpu.act_q8 || s.cfg.cpu.act_q8_fitq);
     const double node_bw_scale = std::clamp(static_cast<double>(n_w_nodes) / static_cast<double>(std::max(1, n_sys_nodes)),
                                             1.0 / static_cast<double>(std::max(1, n_sys_nodes)), 1.0);
     const double cached_stage_raw_gbs = (!force_sweep && e.cfg.cached_cpu_bw_gbs > 5.0)

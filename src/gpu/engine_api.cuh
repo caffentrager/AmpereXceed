@@ -153,32 +153,58 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   if (restore.changed) VX_CK(cudaSetDevice(I.cfg.device));
   VX_CK(cudaStreamSynchronize(I.st));  // I.st is cudaStreamNonBlocking; sync before synchronous D2H reads
   const KvMode km = I.P.kv_mode;
-  const size_t per = static_cast<size_t>(I.n_qsa) * I.P.n_pages_total * I.D.page * I.D.kv_heads * I.D.hd;
+  const int64_t np_vram = I.P.vram_pages_stride();
+  const int64_t np_ram = I.P.n_ram_pages;
+  const size_t per_v = static_cast<size_t>(I.n_qsa) * static_cast<size_t>(np_vram) * I.D.page * I.D.kv_heads * I.D.hd;
+  const size_t per_r = static_cast<size_t>(I.n_qsa) * static_cast<size_t>(np_ram) * I.D.page * I.D.kv_heads * I.D.hd;
   const size_t kb_elem = static_cast<size_t>(kv_k_bytes(km));
   const size_t vb_elem = static_cast<size_t>(kv_v_bytes(km));
-  std::vector<uint8_t> hk(static_cast<size_t>(kv_k_span_bytes(km, per)));
-  std::vector<uint8_t> hv(static_cast<size_t>(kv_v_span_bytes(km, per)));
+  std::vector<uint8_t> hk(static_cast<size_t>(kv_k_span_bytes(km, per_v)));
+  std::vector<uint8_t> hv(static_cast<size_t>(kv_v_span_bytes(km, per_v)));
   VX_CK(cudaMemcpy(hk.data(), I.P.k, hk.size(), cudaMemcpyDeviceToHost));
   VX_CK(cudaMemcpy(hv.data(), I.P.v, hv.size(), cudaMemcpyDeviceToHost));
-  std::vector<__half> hks, hvs;
-  std::vector<uint8_t> hks_q4, hvs_q4;
+  std::vector<uint8_t> hk_r, hv_r;
+  if (per_r > 0 && I.P.k_ram && I.P.v_ram) {
+    hk_r.resize(static_cast<size_t>(kv_k_span_bytes(km, per_r)));
+    hv_r.resize(static_cast<size_t>(kv_v_span_bytes(km, per_r)));
+    VX_CK(cudaMemcpy(hk_r.data(), I.P.k_ram, hk_r.size(), cudaMemcpyDefault));
+    VX_CK(cudaMemcpy(hv_r.data(), I.P.v_ram, hv_r.size(), cudaMemcpyDefault));
+  }
+  std::vector<__half> hks, hvs, hks_r, hvs_r;
+  std::vector<uint8_t> hks_q4, hvs_q4, hks_q4_r, hvs_q4_r;
   const bool k_is_i8 = (km == KvMode::Int8 || km == KvMode::K8V4);
   const bool v_is_i8 = (km == KvMode::Int8 || km == KvMode::K16V8);
   const bool k_is_q4 = (km == KvMode::Q4);
   const bool v_is_q4 = (km == KvMode::Q4 || km == KvMode::K8V4);
   if (k_is_i8) {
-    hks.resize(per / kern::kKvQ8Group);
+    hks.resize(per_v / kern::kKvQ8Group);
     VX_CK(cudaMemcpy(hks.data(), I.P.k_scale, hks.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    if (per_r > 0 && I.P.k_scale_ram) {
+      hks_r.resize(per_r / kern::kKvQ8Group);
+      VX_CK(cudaMemcpy(hks_r.data(), I.P.k_scale_ram, hks_r.size() * sizeof(__half), cudaMemcpyDefault));
+    }
   } else if (k_is_q4) {
-    hks_q4.resize(static_cast<size_t>(kv_k_scale_span_bytes(km, per)));
+    hks_q4.resize(static_cast<size_t>(kv_k_scale_span_bytes(km, per_v)));
     VX_CK(cudaMemcpy(hks_q4.data(), I.P.k_scale, hks_q4.size(), cudaMemcpyDeviceToHost));
+    if (per_r > 0 && I.P.k_scale_ram) {
+      hks_q4_r.resize(static_cast<size_t>(kv_k_scale_span_bytes(km, per_r)));
+      VX_CK(cudaMemcpy(hks_q4_r.data(), I.P.k_scale_ram, hks_q4_r.size(), cudaMemcpyDefault));
+    }
   }
   if (v_is_i8) {
-    hvs.resize(per / kern::kKvQ8Group);
+    hvs.resize(per_v / kern::kKvQ8Group);
     VX_CK(cudaMemcpy(hvs.data(), I.P.v_scale, hvs.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    if (per_r > 0 && I.P.v_scale_ram) {
+      hvs_r.resize(per_r / kern::kKvQ8Group);
+      VX_CK(cudaMemcpy(hvs_r.data(), I.P.v_scale_ram, hvs_r.size() * sizeof(__half), cudaMemcpyDefault));
+    }
   } else if (v_is_q4) {
-    hvs_q4.resize(static_cast<size_t>(kv_v_scale_span_bytes(km, per)));
+    hvs_q4.resize(static_cast<size_t>(kv_v_scale_span_bytes(km, per_v)));
     VX_CK(cudaMemcpy(hvs_q4.data(), I.P.v_scale, hvs_q4.size(), cudaMemcpyDeviceToHost));
+    if (per_r > 0 && I.P.v_scale_ram) {
+      hvs_q4_r.resize(static_cast<size_t>(kv_v_scale_span_bytes(km, per_r)));
+      VX_CK(cudaMemcpy(hvs_q4_r.data(), I.P.v_scale_ram, hvs_q4_r.size(), cudaMemcpyDefault));
+    }
   }
   const auto read_f32 = [](const uint8_t* p, size_t idx) {
     float v = 0.f;
@@ -206,18 +232,22 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
                                     : static_cast<int64_t>(req) * I.D.max_pages + t / I.D.page;
         if (page_id < 0 || page_id >= I.P.n_pages_total)
           fail("gpu: dump_kv page_id={} out of range [0, {})", page_id, I.P.n_pages_total);
-        const size_t src = static_cast<size_t>(((static_cast<int64_t>(q) * I.P.n_pages_total + page_id) * I.D.page + t % I.D.page)) * row;
+        const bool rm = I.P.is_ram_page(static_cast<int>(page_id));
+        const int64_t t_np = rm ? np_ram : np_vram;
+        const int64_t t_pid = rm ? (page_id - np_vram) : page_id;
+        const size_t src = static_cast<size_t>(((static_cast<int64_t>(q) * t_np + t_pid) * I.D.page + t % I.D.page)) * row;
         float* dst = &out[((static_cast<size_t>(part) * I.n_qsa + q) * n + t) * row];
         const bool part_i8 = (part == 0) ? k_is_i8 : v_is_i8;
         const bool part_q4 = (part == 0) ? k_is_q4 : v_is_q4;
+        const auto& cur_buf = (part == 0) ? (rm ? hk_r : hk) : (rm ? hv_r : hv);
         if (part_i8) {
-          const auto* codes = reinterpret_cast<const int8_t*>((part == 0 ? hk : hv).data());
-          const auto& scales = part == 0 ? hks : hvs;
+          const auto* codes = reinterpret_cast<const int8_t*>(cur_buf.data());
+          const auto& scales = (part == 0) ? (rm ? hks_r : hks) : (rm ? hvs_r : hvs);
           for (size_t i = 0; i < row; ++i)
             dst[i] = static_cast<float>(codes[src + i]) * __half2float(scales[(src + i) >> 6]);
         } else if (part_q4) {
-          const uint8_t* codes = (part == 0 ? hk : hv).data();
-          const uint8_t* scales = (part == 0 ? hks_q4 : hvs_q4).data();
+          const uint8_t* codes = cur_buf.data();
+          const uint8_t* scales = ((part == 0) ? (rm ? hks_q4_r : hks_q4) : (rm ? hvs_q4_r : hvs_q4)).data();
           for (size_t i = 0; i < row; ++i)
             dst[i] = kern::kvq4_dequant_elem_host(codes, scales, src + i);
           if (part == 0 && I.D.hd == 256) {
@@ -225,7 +255,7 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
               kern::kvq4_hadamard256_host(dst + static_cast<size_t>(j) * 256);
           }
         } else {
-          const uint8_t* buf = (part == 0 ? hk : hv).data();
+          const uint8_t* buf = cur_buf.data();
           const size_t eb = part == 0 ? kb_elem : vb_elem;
           for (size_t i = 0; i < row; ++i)
             dst[i] = eb == 4 ? read_f32(buf, src + i) : read_f16(buf, src + i);

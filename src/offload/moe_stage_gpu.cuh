@@ -1076,7 +1076,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   __shared__ loss::Reason s_reason[kMaxRows * 16];  // one numerical decision per active cell, after pruning/P1
   __shared__ int wsum[16], wsum_ok[16];
   __shared__ int s_free[kMaxItems];
-  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
+  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_stage_used, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
   __shared__ int s_ndf;                   // tail-only experts this layer hands to the defer stream
   __shared__ int8_t s_inl[512];           // 1 = the expert's deferred cells are computed in this layer (s_ptr / CPU item)
   __shared__ int8_t s_dsk[512];           // 1 = the expert's tail cells keep the skip (smallest tail rank >= tdef_skip)
@@ -1123,7 +1123,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   }
   if (e < kMaxRows) s_rows_cpu[e] = 0;
   if (e < 16) fetched[e] = 0u;
-  if (e == 0) s_pfh = 0, s_inplace = 0, s_ndf = 0;
+  if (e == 0) s_pfh = 0, s_inplace = 0, s_stage_used = 0, s_ndf = 0;
   if (e == 0) {
     s_pfn = 0;
     if (D.pf_slots) {  // close the layer's prefetch list: a select that has not started issues nothing, one writing finishes
@@ -1557,54 +1557,66 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       D.hv.hdr(a)->slot[ce] = static_cast<uint8_t>(j);
       s_cpu[e] = 1;
       s_ptr[e] = 0ull;
-    } else {
-      // demand pull (grade 0): into a victim slot of the layer's class (promoted at the window end), else a staging
-      // slot, else (more misses than slots: Tree windows, R2 (i)) read in place from pinned RAM - correct, slow, counted
-      const int jl = mi - min(ce, k);  // rank among the misses that go to the link
-      const uint64_t hsrc = ssd_pend ? 0ull : D.host_ptr[static_cast<int64_t>(l) * E + e];
-      uint64_t dst = 0;
-      int li = -1;
-      const int c = D.cls_of_layer[l];
-      const bool ip = D.flags->in_place != 0;
-      if ((hsrc || ssd_pend) && !pending && !ip && !D.no_demand_land) {
-        const int top = pop_victim_atomic(&D.vic_top[c]);
-        if (top >= 0) {
-          dst = D.vic_ptr[c * kMaxVic + top];
-          li = atomicAdd(&D.land_n[l], 1);
-          if (li < kMaxLand) {
-            LandEntry le;
-            le.expert = e;
-            le.cls = static_cast<int16_t>(c);
-            le.kind = 0;
-            le.slot = D.vic_slot[c * kMaxVic + top];
-            le.flag = ep;  // the pull runs before the experts on this stream
-            le.ptr = dst;
-            le.layer = l;
-            le.pad = 0;
-            D.land[l * kMaxLand + li] = le;
-          } else {
-            atomicSub(&D.land_n[l], 1);  // log full: keep the bytes, do not promote (slot was popped -> lost this window)
-            li = -1;
+    }
+  }
+  if (s_m > 0) {
+    // Demand pull (grade 0): 2-phase allocation prioritizes multi-row experts (ncl[e] >= 2) into VRAM victims/staging
+    // before single-row misses so speculative verify overflow never amplifies zero-copy PCIe reads 2-4x, and tracks
+    // staging slot consumption independently via s_stage_used so victim landings never waste staging slots.
+    // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
+    (void)mi;
+    const bool link_miss = miss && !(cpu_ok && ce < k);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (link_miss && ((pass == 0) ? (ncl[e] >= 2) : (ncl[e] < 2))) {
+        const uint64_t hsrc = ssd_pend ? 0ull : D.host_ptr[static_cast<int64_t>(l) * E + e];
+        uint64_t dst = 0;
+        int li = -1;
+        const int c = D.cls_of_layer[l];
+        const bool ip = D.flags->in_place != 0;
+        if ((hsrc || ssd_pend) && !pending && !ip && !D.no_demand_land) {
+          const int top = pop_victim_atomic(&D.vic_top[c]);
+          if (top >= 0) {
+            dst = D.vic_ptr[c * kMaxVic + top];
+            li = atomicAdd(&D.land_n[l], 1);
+            if (li < kMaxLand) {
+              LandEntry le;
+              le.expert = e;
+              le.cls = static_cast<int16_t>(c);
+              le.kind = 0;
+              le.slot = D.vic_slot[c * kMaxVic + top];
+              le.flag = ep;  // the pull runs before the experts on this stream
+              le.ptr = dst;
+              le.layer = l;
+              le.pad = 0;
+              D.land[l * kMaxLand + li] = le;
+            } else {
+              atomicSub(&D.land_n[l], 1);  // log full: keep the bytes, do not promote (slot was popped -> lost this window)
+              li = -1;
+            }
           }
         }
+        if ((hsrc || ssd_pend) && !dst && !ip) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+        }
+        if (dst) {
+          const int pj = atomicAdd(D.n_pulls, 1);
+          PullJob pjb;
+          pjb.src = hsrc;
+          pjb.dst = dst;
+          pjb.bytes = D.blob[l];
+          pjb.land = li;
+          pjb.layer = l;
+          pjb.expert = e;
+          D.pulls[pj] = pjb;
+          s_pl[e] = 1;
+        } else {
+          dst = hsrc;
+          if (hsrc) atomicAdd(&s_inplace, 1);
+        }
+        s_ptr[e] = dst;
       }
-      if ((hsrc || ssd_pend) && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
-      if (dst) {
-        const int pj = atomicAdd(D.n_pulls, 1);
-        PullJob pjb;
-        pjb.src = hsrc;
-        pjb.dst = dst;
-        pjb.bytes = D.blob[l];
-        pjb.land = li;
-        pjb.layer = l;
-        pjb.expert = e;
-        D.pulls[pj] = pjb;
-        s_pl[e] = 1;
-      } else {
-        dst = hsrc;
-        if (hsrc) atomicAdd(&s_inplace, 1);
-      }
-      s_ptr[e] = dst;
+      if (pass == 0) __syncthreads();
     }
   }
   if (dfetch) {  // a defer slot (copied on the defer stream after this plan), else read in place by the defer stream
@@ -1904,7 +1916,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   __shared__ uint32_t s_lf[kMaxLand];
   __shared__ int wsum[16], wsum_ok[16];
   __shared__ int s_free[kMaxItems];
-  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
+  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_stage_used, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
   __shared__ int s_nland, s_force, s_ipf, s_cs, s_topk, s_nc, s_last;
   __shared__ LandEntry s_pfl[kMaxPf];
   __shared__ int s_pfn;
@@ -2113,7 +2125,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     s_cs = D.flags->count_sums;
     s_topk = D.topk ? D.topk[l] : -1;
     s_nland = min(D.land_n[l], kMaxLand);
-    s_pfh = 0, s_inplace = 0;
+    s_pfh = 0, s_inplace = 0, s_stage_used = 0;
     s_pfn = 0;
     if (D.pf_slots) {
       const int was = atomicCAS(&D.pfl_open[l], 0, 2);
@@ -2556,53 +2568,62 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       D.hv.hdr(a)->slot[ce] = static_cast<uint8_t>(j);
       s_cpu[e] = 1;
       s_ptr[e] = 0ull;
-    } else {
-      // demand pull (grade 0): k_plan's victim / staging / in-place order
-      const int jl = mi - min(ce, k);
-      const uint64_t hsrc = D.host_ptr[static_cast<int64_t>(l) * E + e];
-      uint64_t dst = 0;
-      int li = -1;
-      const int c = D.cls_of_layer[l];
-      const bool ip = s_ipf != 0;
-      if (hsrc && !pending && !ip && !D.no_demand_land) {
-        const int top = pop_victim_atomic(&D.vic_top[c]);
-        if (top >= 0) {
-          dst = D.vic_ptr[c * kMaxVic + top];
-          li = atomicAdd(&D.land_n[l], 1);
-          if (li < kMaxLand) {
-            LandEntry le;
-            le.expert = e;
-            le.cls = static_cast<int16_t>(c);
-            le.kind = 0;
-            le.slot = D.vic_slot[c * kMaxVic + top];
-            le.flag = ep;
-            le.ptr = dst;
-            le.layer = l;
-            le.pad = 0;
-            D.land[l * kMaxLand + li] = le;
-          } else {
-            atomicSub(&D.land_n[l], 1);
-            li = -1;
+    }
+  }
+  {
+    (void)mi;
+    const bool link_miss = miss && !(cpu_ok && ce < k);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (link_miss && ((pass == 0) ? (n_e >= 2) : (n_e < 2))) {
+        const uint64_t hsrc = D.host_ptr[static_cast<int64_t>(l) * E + e];
+        uint64_t dst = 0;
+        int li = -1;
+        const int c = D.cls_of_layer[l];
+        const bool ip = s_ipf != 0;
+        if (hsrc && !pending && !ip && !D.no_demand_land) {
+          const int top = pop_victim_atomic(&D.vic_top[c]);
+          if (top >= 0) {
+            dst = D.vic_ptr[c * kMaxVic + top];
+            li = atomicAdd(&D.land_n[l], 1);
+            if (li < kMaxLand) {
+              LandEntry le;
+              le.expert = e;
+              le.cls = static_cast<int16_t>(c);
+              le.kind = 0;
+              le.slot = D.vic_slot[c * kMaxVic + top];
+              le.flag = ep;
+              le.ptr = dst;
+              le.layer = l;
+              le.pad = 0;
+              D.land[l * kMaxLand + li] = le;
+            } else {
+              atomicSub(&D.land_n[l], 1);
+              li = -1;
+            }
           }
         }
+        if (hsrc && !dst && !ip) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+        }
+        if (dst) {
+          const int pj = atomicAdd(D.n_pulls, 1);
+          PullJob pjb;
+          pjb.src = hsrc;
+          pjb.dst = dst;
+          pjb.bytes = D.blob[l];
+          pjb.land = li;
+          pjb.layer = l;
+          pjb.expert = e;
+          D.pulls[pj] = pjb;
+          s_pl[e] = 1;
+        } else {
+          dst = hsrc;
+          if (hsrc) atomicAdd(&s_inplace, 1);
+        }
+        s_ptr[e] = dst;
       }
-      if (hsrc && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
-      if (dst) {
-        const int pj = atomicAdd(D.n_pulls, 1);
-        PullJob pjb;
-        pjb.src = hsrc;
-        pjb.dst = dst;
-        pjb.bytes = D.blob[l];
-        pjb.land = li;
-        pjb.layer = l;
-        pjb.expert = e;
-        D.pulls[pj] = pjb;
-        s_pl[e] = 1;
-      } else {
-        dst = hsrc;
-        if (hsrc) atomicAdd(&s_inplace, 1);
-      }
-      s_ptr[e] = dst;
+      if (pass == 0) __syncthreads();
     }
   }
   __syncthreads();

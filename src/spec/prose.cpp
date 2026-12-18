@@ -113,21 +113,29 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
   for (int b = 0; b < 256; ++b) byte_of[static_cast<size_t>(cp_of[static_cast<size_t>(b)])] = b;
   auto t = std::make_shared<ProseTable>();
   const size_t V = tok->strings.size();
-  t->v.assign(4 * V, 0);
+  t->v.assign(5 * V, 0);
   t->f.assign(4 * V, 0);
   t->br.assign(V, 0);
+  t->think_tag.assign(V, 0);
   for (size_t i = 0; i < V; ++i) {
+    const std::string& raw = tok->strings[i];
+    if (raw == "<think>" || raw == "<|thought|>" || raw == "<thought>") {
+      t->think_tag[i] = 1;
+    } else if (raw == "</think>" || raw == "<|/thought|>" || raw == "</thought>") {
+      t->think_tag[i] = 2;
+    }
     if (tt && i < tt->ints.size() && tt->ints[i] == 3) continue;  // control token: no bytes
-    const std::string b = token_bytes(tok->strings[i], byte_of);
+    const std::string b = token_bytes(raw, byte_of);
     int c[11], lead, trail, all, inner, br_delta = 0;
     classify(b, c, lead, trail, all, inner, br_delta);
     t->br[i] = static_cast<int8_t>(std::clamp(br_delta, -64, 64));
     auto cap = [](int x) { return std::min(255, x); };
     for (int& x : c) x = cap(x);
-    t->v[4 * i + 0] = static_cast<int16_t>(c[0] + c[1]);                                       // letters
-    t->v[4 * i + 1] = static_cast<int16_t>(c[0] + c[1] + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);  // nonspace
-    t->v[4 * i + 2] = static_cast<int16_t>(c[6] + c[7]);                                       // symq
-    t->v[4 * i + 3] = static_cast<int16_t>(c[8]);                                              // pipe
+    t->v[5 * i + 0] = static_cast<int16_t>(c[0] + c[1]);                                       // letters
+    t->v[5 * i + 1] = static_cast<int16_t>(c[0] + c[1] + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);  // nonspace
+    t->v[5 * i + 2] = static_cast<int16_t>(c[6] + c[7]);                                       // symq
+    t->v[5 * i + 3] = static_cast<int16_t>(c[8]);                                              // pipe
+    t->v[5 * i + 4] = static_cast<int16_t>(c[2]);                                              // digits
     t->f[4 * i + 0] = static_cast<uint8_t>(cap(lead));
     t->f[4 * i + 1] = static_cast<uint8_t>(cap(trail));
     t->f[4 * i + 2] = static_cast<uint8_t>(all);
@@ -137,16 +145,54 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
 }
 
 ProseState::ProseState(std::shared_ptr<const ProseTable> t) : tab(std::move(t)) {
-  if (tab) ring.assign(static_cast<size_t>(4 * tab->n), 0);
+  if (tab) ring.assign(static_cast<size_t>(5 * tab->n), 0);
+}
+
+void ProseState::sync_prompt_think(const std::vector<int32_t>& prompt_tokens, bool start_in_think) {
+  int th = 0;
+  if (tab && !tab->think_tag.empty()) {
+    for (int32_t tk : prompt_tokens) {
+      if (tk >= 0 && static_cast<size_t>(tk) < tab->think_tag.size()) {
+        const uint8_t tg = tab->think_tag[static_cast<size_t>(tk)];
+        if (tg == 1) th = 1;
+        else if (tg == 2) th = 0;
+      }
+    }
+  }
+  in_think = (start_in_think || th != 0) ? 1 : 0;
 }
 
 void ProseState::push(int32_t x) {
   if (!tab) return;
-  if (x < 0 || static_cast<size_t>(x) * 4 >= tab->v.size()) x = -1;  // outside the table: a 0 row, no backticks
-  int16_t* r = &ring[static_cast<size_t>(4 * head)];
-  for (int k = 0; k < 4; ++k) {  // the entry with the fence state BEFORE this token (code-block contents stay out)
+  if (x < 0 || static_cast<size_t>(x) * 5 >= tab->v.size()) x = -1;  // outside the table: a 0 row, no backticks
+  if (x >= 0 && static_cast<size_t>(x) < tab->think_tag.size()) {
+    const uint8_t tg = tab->think_tag[static_cast<size_t>(x)];
+    if (tg == 1) {
+      in_think = 1;
+      return;
+    }
+    if (tg == 2) {
+      in_think = 0;
+      in_fence = 0;
+      run = 0;
+      brace_depth = 0;
+      return;
+    }
+  }
+  if (in_think > 0) return;  // reasoning tokens stay out of the post-</think> answer classifier
+  const uint8_t* b = x >= 0 ? &tab->f[static_cast<size_t>(4 * x)] : nullptr;
+  const int lead = b ? b[0] : 0, trail = b ? b[1] : 0, all = b ? b[2] : 0, inner = b ? b[3] : 0;
+  // Resolve pending/leading triple-backtick fence transition BEFORE updating ring & brace_depth so a token
+  // like "\n{" right after an all-backtick "```" token is already inside the fence and cannot leak brace_depth.
+  run += lead;
+  if (!all && run >= 3) {
+    in_fence ^= 1;
+    run = 0;
+  }
+  int16_t* r = &ring[static_cast<size_t>(5 * head)];
+  for (int k = 0; k < 5; ++k) {  // code-block contents stay out of the prose ring
     sum[k] -= r[k];
-    r[k] = (x >= 0 && !in_fence) ? tab->v[static_cast<size_t>(4 * x + k)] : int16_t{0};
+    r[k] = (x >= 0 && !in_fence) ? tab->v[static_cast<size_t>(5 * x + k)] : int16_t{0};
     sum[k] += r[k];
   }
   if (prose_v2_on() && x >= 0 && !in_fence) {
@@ -154,11 +200,7 @@ void ProseState::push(int32_t x) {
   }
   head = (head + 1) % tab->n;
   ++n_ans;
-  const uint8_t* b = x >= 0 ? &tab->f[static_cast<size_t>(4 * x)] : nullptr;
-  const int lead = b ? b[0] : 0, trail = b ? b[1] : 0, all = b ? b[2] : 0, inner = b ? b[3] : 0;
-  run += lead;
-  if (!all) {  // backticks only: the run goes on
-    if (run >= 3) in_fence ^= 1;
+  if (!all) {  // backticks only: the run goes on across consecutive backtick tokens
     if (inner & 1) in_fence ^= 1;
     run = trail;
   }
@@ -167,10 +209,21 @@ void ProseState::push(int32_t x) {
 bool ProseState::prose() const {
   if (!tab) return false;
   const bool v2 = prose_v2_on();
-  if (in_fence || (v2 && brace_depth > 0) || sum[3] > tab->pipe) return false;
+  if (in_fence || in_think > 0 || (v2 && brace_depth > 0) || sum[3] > tab->pipe) return false;
   if (v2 && sum[1] >= 8 && 100 * sum[2] > tab->sym * sum[1]) return false;
   if (n_ans < tab->min_ans) return true;
   return 100 * sum[0] >= tab->let * sum[1] && 100 * sum[2] <= tab->sym * sum[1] && sum[3] <= tab->pipe && sum[1] > 0;
+}
+
+RelaxDomain ProseState::domain(bool has_grammar) const {
+  if (has_grammar) return RelaxDomain::Json;
+  if (!tab) return RelaxDomain::Structured;
+  if (in_think > 0) return RelaxDomain::Reasoning;
+  if (brace_depth > 0) return RelaxDomain::Json;
+  if (in_fence != 0) return RelaxDomain::Code;
+  if (sum[1] >= 8 && 100 * sum[4] >= 25 * sum[1]) return RelaxDomain::Reasoning;
+  if (prose()) return RelaxDomain::Prose;
+  return RelaxDomain::Structured;
 }
 
 }  // namespace vx::spec

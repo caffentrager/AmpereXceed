@@ -1491,14 +1491,19 @@
     if (lane) {
       const CpuLaneStats ls = lane->stats();
       bool any_e2_q8_fmt = false;
+      bool any_fitq_q8_fmt = false;
       for (const auto& lb : L) {
         const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(lb.t_gu)));
         if (e2_q8_gu(bt, cfg.cpu.act_q8_nl3, cfg.cpu.act_q8_b32) && e2_q8_dn(lb.t_down)) {
           any_e2_q8_fmt = true;
-          break;
+        }
+        if (fitq_q8_layer(bt, lb.t_down, H)) {
+          any_fitq_q8_fmt = true;
         }
       }
-      const char* act_str = (cfg.cpu.act_q8 && cpu::is_x86_simd(lane->isa()) && any_e2_q8_fmt) ? "int8" : "fp32";
+      const bool act_i8_on = cpu::is_x86_simd(lane->isa()) &&
+                             ((cfg.cpu.act_q8 && any_e2_q8_fmt) || (cfg.cpu.act_q8_fitq && any_fitq_q8_fmt));
+      const char* act_str = act_i8_on ? "int8" : "fp32";
       s += std::format("\n  {} (act={}): chunks {} skipped {} items summed {} late writes {} busy {:.1f} ms",
                        lane->describe(), act_str, ls.chunks, ls.skipped, ls.items_summed, ls.late_writes, ls.busy_us * 1e-3);
       s += std::format("\n  cpu lane paths: int8 {} R4 {} down copy {} of {} computed", ls.q8_chunks, ls.r4_chunks, ls.cc_chunks, ls.chunks);
