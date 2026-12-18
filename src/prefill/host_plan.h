@@ -39,26 +39,12 @@ inline constexpr bool pf_use_sm86_opt_cc(int cc_major, int cc_minor) {
 }
 
 inline constexpr bool pf_arch_pack_is_ampere() {
-#if defined(CX_ARCH_PACK_AMPERE)
-  return true;
-#else
-  return false;
-#endif
+  return kern::pf_arch_pack_is_ampere();
 }
 
-// Automatic pf_hi (single-limb FP16 / INT8 IMMA) promotion in Mode::Default on Ampere+ (sm_80+: A100, CMP 170HX,
-// RTX 30xx/40xx/50xx, H100, B200). Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible,
-// require_batch_invariance, --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70 / pre-Ampere GPUs.
+// Delegates to the single source of truth in kern/registry.h (shared with gpu::pf_resolve_hilo and L3 compat hashing).
 inline bool pf_hi_auto_default(int cc_major, int cc_minor, const kern::Selection& sel) {
-  if constexpr (!pf_arch_pack_is_ampere()) {
-    (void)cc_major; (void)cc_minor; (void)sel;
-    return false;
-  }
-  if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || sel.verify) return false;
-  if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
-  if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
-  if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
-  return (cc_major * 10 + cc_minor) >= 80;
+  return kern::pf_hi_auto_default(cc_major, cc_minor, sel);
 }
 
 #if defined(VX_COMPILED_CUDA_ARCHS)

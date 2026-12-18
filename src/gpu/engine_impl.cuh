@@ -905,9 +905,8 @@ struct Engine::Impl {
                          tn.find("indexer.k_proj") != std::string::npos;
       return match && (nc % 32 == 0);
     };
-    const bool rq_allowed = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
-    const bool dense_rq_allowed = rq_allowed && !cfg.sel.has_disable("dense_rq");
-    const bool head_rq_allowed = rq_allowed && !cfg.sel.has_disable("head_rq");
+    const bool dense_rq_allowed = kern::explicit_dense_rq_allowed(cfg.sel);
+    const bool head_rq_allowed = kern::explicit_head_rq_allowed(cfg.sel);
     const char* env_dense_rq = std::getenv("VX_DENSE_RQ");
     const char* env_head_rq = std::getenv("VX_HEAD_RQ");
     const char* eff_dense_rq = (env_dense_rq && *env_dense_rq) ? env_dense_rq

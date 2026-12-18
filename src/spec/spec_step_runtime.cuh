@@ -6816,8 +6816,9 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
     // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
-    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, /*throw_on_invalid=*/false);
-    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64));
+    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
+    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
+                                            E.cfg.card.cc_major, E.cfg.card.cc_minor));
     const uint64_t flags =
         (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
         (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |

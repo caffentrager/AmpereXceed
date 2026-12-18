@@ -66,6 +66,8 @@ struct VramBudgetInput {
   int ctx = 4096;
   bool exact_mode = false;
   bool reproducible = false;
+  bool verify_mode = false;        // --verify: disables automatic dynamic rungs 1..5 while still honoring explicit RQ matching engine_impl.cuh
+  bool auto_lossless_only = false; // VX_AUTO_VRAM_PLAN=lossless: restricts auto rungs to lossless levers while still accounting for explicit RQ
   bool has_tier_ssd = false;  // S5 SSD tier needs full MR*NU staging for async_gate
   bool allow_kv_int8 = true;  // false when --disable kv_int8 / --disable all
   bool allow_kv_q4 = true;    // false when --disable kv_q4 / --disable all

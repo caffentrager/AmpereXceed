@@ -176,9 +176,9 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
     return p;
   };
 
-  // Tier 0 (Surplus / Exact / Reproducible / Unmeasured): zero automatic compression or dynamic budget mutation.
+  // Tier 0 (Surplus / Exact / Reproducible / Verify / Unmeasured): zero automatic compression or dynamic budget mutation.
   const uint64_t full_need = cur_non_expert() + in.routed_expert_bytes;
-  if (in.vram_avail_bytes == 0 || in.exact_mode || in.reproducible || in.vram_avail_bytes >= full_need) {
+  if (in.vram_avail_bytes == 0 || in.exact_mode || in.reproducible || in.verify_mode || in.vram_avail_bytes >= full_need) {
     p.surplus_all_resident = (in.vram_avail_bytes > 0 && in.vram_avail_bytes >= full_need);
     return finalize();
   }
@@ -290,7 +290,7 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
 
   // Rung 5b (Controlled Dense/Head load-time requantization ONLY when non-expert overflows
   // OR base expert cache before ws_lend is critically starved: < 1.2 GB AND decode coverage < 20%).
-  if (!in.reproducible &&
+  if (!in.reproducible && !in.auto_lossless_only &&
       (overflows_non_expert() || (is_moe && cur_cov() < 0.20 && cur_base_avail_exp() < 1'200'000'000ULL))) {
     if (in.allow_dense_rq && !in.dense_rq_explicit && in.dense_rq_eligible_bytes > 0) {
       p.dense_rq = DenseRqAuto::Q5_K;
@@ -442,12 +442,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
-  // Explicit RQ matches engine_impl.cuh: allowed only in Default non-invariant mode when not disabled.
-  // Automatic dynamic rungs (1-5) are disabled in Exact, Reproducible, require_batch_invariance, and --verify.
-  const bool explicit_rq_mode = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
-  const bool allow_dense_rq = explicit_rq_mode && !sel.has_disable("dense_rq");
-  const bool allow_head_rq = explicit_rq_mode && !sel.has_disable("head_rq");
-  const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance || sel.verify);
+  // Explicit RQ shares the exact predicate with engine_impl.cuh: allowed in Default non-invariant mode when not disabled.
+  // Automatic dynamic rungs (1-5) are separately disabled in Exact, Reproducible, require_batch_invariance, and --verify.
+  const bool allow_dense_rq = kern::explicit_dense_rq_allowed(sel);
+  const bool allow_head_rq = kern::explicit_head_rq_allowed(sel);
+  const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance);
   auto finalize_rq_savings_and_hint = [&](DenseRqAuto dq, DenseRqAuto hq) {
     if (dq != DenseRqAuto::None) {
       res.stage_dense_rq_savings += dense_rq_savings_bytes(res.rq_eligible.dense, dq);
@@ -556,8 +555,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       gpu::PfConfig p2{};
       const int eff_cc_maj = opts.cc_major > 0 ? opts.cc_major : 8;
       const int eff_cc_min = opts.cc_major > 0 ? opts.cc_minor : 0;
-      const bool auto_pf_hi = gpu::pf_host::pf_hi_auto_default(eff_cc_maj, eff_cc_min, sel);
-      p2.hilo = (sel.mode == kern::Mode::Exact || (!sel.has_opt_in("pf_hi") && !auto_pf_hi));
+      p2.hilo = gpu::pf_resolve_hilo(sel, eff_cc_maj, eff_cc_min, /*throw_on_invalid=*/false);
       if (const char* env_chunk = std::getenv("VX_PF_CHUNK"); env_chunk && std::atoi(env_chunk) > 0) {
         p2.chunk = std::atoi(env_chunk);
       }
@@ -579,11 +577,13 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.cc_minor = opts.cc_minor;
   vbi.exact_mode = exact_mode;
   vbi.reproducible = reproducible;
+  vbi.verify_mode = sel.verify;
+  vbi.auto_lossless_only = auto_vp_lossless;
   vbi.has_tier_ssd = opts.has_tier_ssd;
   vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
   vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
-  vbi.allow_dense_rq = allow_dense_rq && !auto_vp_lossless;
-  vbi.allow_head_rq = allow_head_rq && !auto_vp_lossless;
+  vbi.allow_dense_rq = allow_dense_rq;
+  vbi.allow_head_rq = allow_head_rq;
   bool d2_use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) d2_use_q8 = (std::atoi(q8) != 0);
   vbi.allow_draft_q4 = d2_use_q8 && (vbi.cc_major >= 7);
@@ -613,7 +613,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.dflash2_vocab_explicit = (std::getenv("VX_DFLASH2_VOCAB") && *std::getenv("VX_DFLASH2_VOCAB"));
 
   // Co-resident DFlash2 / DMTP footprint & exact split savings (shared identically by vx plan, notice, and gpu_backend).
-  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible) {
+  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible && !sel.verify) {
     std::vector<int> chk_devs = opts.planned_stage_devs;
     if (chk_devs.empty()) {
       for (size_t i = 0; i < n_stages; ++i) chk_devs.push_back(static_cast<int>(i));

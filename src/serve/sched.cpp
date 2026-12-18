@@ -1696,7 +1696,8 @@ void Scheduler::lookup_reuse(Req& r) {
     if (radix_on_) {
       if (r.vision_key.empty()) {
         rnode = radix_match(p, r.prefill_path, &radix_len);
-      } else if (r.first_vision_pos >= static_cast<size_t>(c_.min_reuse_tokens)) {
+      } else if (!b_.info().exact_prompt_reuse_only &&
+                 r.first_vision_pos >= static_cast<size_t>(c_.min_reuse_tokens)) {
         const size_t lim = std::min(p.size(), r.first_vision_pos);
         std::vector<int32_t> text_pre(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(lim));
         rnode = radix_match(text_pre, r.prefill_path, &radix_len);

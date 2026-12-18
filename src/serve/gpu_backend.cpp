@@ -2519,8 +2519,9 @@ class GpuBackend final : public Backend {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
         dps[k]->philox_seed(&vi[k].seed);
-        const float eff_rr = cfgs[k]->relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : cfgs[k]->relax_r) : 0.f;
-        if (eff_rr > 0.f) vi[k].relax_r = eff_rr;
+        if (cfgs[k]->relaxed()) {
+          vi[k].relax_r = items[k].relax_r >= 0.f ? items[k].relax_r : cfgs[k]->relax_r;
+        }
       }
     }
     const spec::VerifyOut vo = se_->verify(vi);
@@ -2763,8 +2764,9 @@ class GpuBackend final : public Backend {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
           lc.dps[k]->philox_seed(&lc.vi[k].seed);
-          const float eff_rr = lc.cfgs[k]->relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : lc.cfgs[k]->relax_r) : 0.f;
-          if (eff_rr > 0.f) lc.vi[k].relax_r = eff_rr;
+          if (lc.cfgs[k]->relaxed()) {
+            lc.vi[k].relax_r = items[k].relax_r >= 0.f ? items[k].relax_r : lc.cfgs[k]->relax_r;
+          }
         }
       }
       se_->pp_verify_launch(lane, lc.vi);

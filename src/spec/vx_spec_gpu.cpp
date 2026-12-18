@@ -979,7 +979,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
         decs[live[k]].philox_seed(&items.back().seed);
-        if (eff_r[k] > 0.f) items.back().relax_r = eff_r[k];
+        if (cfg.relaxed()) items.back().relax_r = eff_r[k];
       }
     }
     const VerifyOut vo = se.verify(items);
@@ -1632,7 +1632,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
                        spec[0].windows ? static_cast<double>(spec[0].rows) / spec[0].windows : 0.0,
                        a == b ? "identical" : "DIFFERS",
                        lg_active ? std::format(" (banned emitted {})", banned_emitted) : ""));
-      if (se.has_drafter()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
+      if (se.has_native_mtp()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
         // flush the spec request's waiting true steps (a draft pass 0 with its next root), then both have run the
         // steps of positions [0, n) with n = committed length
         {
@@ -1841,7 +1841,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   }
   // 3d. the drafter's rows do not depend on how many rows its pass holds: the root's 8 best children drafted in
   // one pass of 8 rows, then on a fresh request in 8 passes of one row - every logits row bit for bit
-  if (se.has_drafter() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
+  if (se.has_native_mtp() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
     if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.require_batch_invariance) {
       std::printf("skip MTP drafter rows 8-vs-1 bit-identity check (default mode allows non-batch-invariant fast paths)\n");
       std::fflush(stdout);

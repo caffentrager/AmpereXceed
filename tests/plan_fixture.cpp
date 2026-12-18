@@ -5400,7 +5400,49 @@ int main(int argc, char** argv) {
         const auto p_rep_rq = compute_vram_budget_plan(vbi_rep_rq);
         check(p_rep_rq.max_rung_applied == 0 && !p_rep_rq.pf_1buf && p_rep_rq.kv_mode == vx::KvMode::F16 &&
                   p_rep_rq.dense_rq == DenseRqAuto::None && p_rep_rq.head_rq == DenseRqAuto::None,
-              "PASS 41.5: reproducible/verify must disable all dynamic rungs and block lossy explicit RQ matching loader");
+              "PASS 41.5: reproducible must disable all dynamic rungs and block lossy explicit RQ matching loader");
+
+        // --verify disables automatic dynamic rungs while still honoring explicit RQ matching engine_impl.cuh.
+        VramBudgetInput vbi_ver_rq = vbi_rep_rq;
+        vbi_ver_rq.reproducible = false;
+        vbi_ver_rq.verify_mode = true;
+        const auto p_ver_rq = compute_vram_budget_plan(vbi_ver_rq);
+        check(p_ver_rq.max_rung_applied == 0 && !p_ver_rq.pf_1buf && p_ver_rq.kv_mode == vx::KvMode::F16 &&
+                  p_ver_rq.dense_rq == DenseRqAuto::Q5_K && p_ver_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: verify_mode must disable auto rungs while honoring explicit RQ matching engine_impl.cuh");
+
+        // VX_AUTO_VRAM_PLAN=lossless blocks auto lossy RQ while still accounting for explicit RQ matching engine_impl.cuh.
+        VramBudgetInput vbi_ll_rq = vbi_rep_rq;
+        vbi_ll_rq.reproducible = false;
+        vbi_ll_rq.auto_lossless_only = true;
+        const auto p_ll_rq = compute_vram_budget_plan(vbi_ll_rq);
+        check(p_ll_rq.dense_rq == DenseRqAuto::Q5_K && p_ll_rq.head_rq == DenseRqAuto::Q6_K,
+              "PASS 41.5: auto_lossless_only must still honor explicit RQ matching loader");
+        vbi_ll_rq.dense_rq_explicit = false;
+        vbi_ll_rq.head_rq_explicit = false;
+        const auto p_ll_auto = compute_vram_budget_plan(vbi_ll_rq);
+        check(p_ll_auto.dense_rq == DenseRqAuto::None && p_ll_auto.head_rq == DenseRqAuto::None,
+              "PASS 41.5: auto_lossless_only must block automatic lossy dense/head RQ");
+
+        // Shared Selection RQ predicate parity across all modes/flags.
+        {
+          vx::kern::Selection s_def_ver;
+          s_def_ver.mode = vx::kern::Mode::Default;
+          s_def_ver.verify = true;
+          vx::kern::Selection s_def_inv = s_def_ver;
+          s_def_inv.require_batch_invariance = true;
+          vx::kern::Selection s_def_dis = s_def_ver;
+          s_def_dis.disable = {"dense_rq"};
+          vx::kern::Selection s_ex;
+          s_ex.mode = vx::kern::Mode::Exact;
+          vx::kern::Selection s_rep;
+          s_rep.mode = vx::kern::Mode::Reproducible;
+          check(vx::kern::explicit_dense_rq_allowed(s_def_ver) && vx::kern::explicit_head_rq_allowed(s_def_ver) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_def_inv) && !vx::kern::explicit_head_rq_allowed(s_def_inv) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_def_dis) && vx::kern::explicit_head_rq_allowed(s_def_dis) &&
+                    !vx::kern::explicit_dense_rq_allowed(s_ex) && !vx::kern::explicit_dense_rq_allowed(s_rep),
+                "PASS 41.5: shared Selection explicit RQ predicates match engine_impl.cuh across Default/verify/repro/exact/disable");
+        }
 
         // effective_card_vram_budget deducts 250 MB context margin from vram_free uniformly across all entrypoints
         {
@@ -7327,6 +7369,18 @@ int main(int argc, char** argv) {
               "PASS 57.5: pf_resolve_hilo enforces HiLo in Exact and allows Hi-only when --opt-in pf_hi is set in Default");
         check(vx::gpu::pf_compute_env_compat_hash(s_def) != vx::gpu::pf_compute_env_compat_hash(s_def_hi),
               "PASS 57.5: pf_compute_env_compat_hash distinguishes default HiLo vs opt-in pf_hi");
+        // Ampere SM86 automatic pf_hi vs explicit VX_PF_HILO=1 must resolve differently and split L3 compat hashes.
+        if constexpr (vx::gpu::pf_host::pf_arch_pack_is_ampere()) {
+          ScopedEnv clr_hilo("VX_PF_HILO", nullptr);
+          ScopedEnv clr_hi("VX_PF_HI", nullptr);
+          const bool sm86_auto_hilo = vx::gpu::pf_resolve_hilo(s_def, 8, 6);
+          const uint64_t h_sm86_auto = vx::gpu::pf_compute_env_compat_hash(s_def, false, 0, true, 8, 6);
+          ScopedEnv set_hilo("VX_PF_HILO", "1");
+          const bool sm86_force_hilo = vx::gpu::pf_resolve_hilo(s_def, 8, 6);
+          const uint64_t h_sm86_hilo = vx::gpu::pf_compute_env_compat_hash(s_def, false, 0, true, 8, 6);
+          check(!sm86_auto_hilo && sm86_force_hilo && h_sm86_auto != h_sm86_hilo,
+                "PASS 57.5: Ampere SM86 auto pf_hi vs VX_PF_HILO=1 must resolve differently and separate L3 compat hashes");
+        }
       }
 
       std::puts("PASS 57 VoltaXceed v0.3.9 portable sync (AdaptiveRelax, SuffixPool privacy, S3 R=16..64 Exact, HOBBIT/FITQ CPU FP32, KV7/HiLo hash) verified");

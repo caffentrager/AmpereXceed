@@ -5285,37 +5285,13 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   // invariance: same bits), VX_PF_TIMES = 1 a 'prefill times' line per run, 2 + in-stream phase stamps (cfg.timing)
   const char* env_chunk = std::getenv("VX_PF_CHUNK");
   const char* env_times = std::getenv("VX_PF_TIMES");
-  const char* env_hi = std::getenv("VX_PF_HI");
   const int times_level = env_times ? std::atoi(env_times) : 0;
   const bool explicit_chunk = env_chunk && std::atoi(env_chunk) > 0;
   if (explicit_chunk) cfg.chunk = std::atoi(env_chunk);
   else if (e.cfg.track_opts.count("s7") && e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance)
     cfg.chunk = 8192;
-  const auto& opt = e.cfg.sel.opt_in;
-  const auto& dis = e.cfg.sel.disable;
   const bool allow_lossy_pf = e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance;
-  const bool pf_hi_opted =
-      allow_lossy_pf &&
-      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
-       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
-      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "*") == dis.end();
-  const bool pf_hi_auto = pf_host::pf_hi_auto_default(e.cfg.card.cc_major, e.cfg.card.cc_minor, e.cfg.sel);
-  const char* env_hilo = std::getenv("VX_PF_HILO");
-  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
-                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
-                          pf_hi_default_on();
-  if (env_req_hi && !pf_hi_opted && !pf_hi_auto) {
-    fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
-  }
-  if (env_hilo && *env_hilo)
-    cfg.hilo = std::atoi(env_hilo) != 0;
-  else if (env_hi && *env_hi)
-    cfg.hilo = std::atoi(env_hi) == 0;
-  else if (pf_hi_opted || pf_hi_auto)
-    cfg.hilo = false;
+  cfg.hilo = pf_resolve_hilo(e.cfg.sel, e.cfg.card.cc_major, e.cfg.card.cc_minor, /*throw_on_invalid=*/true);
   cfg.timing = times_level >= 2;
   double stage_layer_max = -1;
   if (e.n_ram == 0 && !source) {

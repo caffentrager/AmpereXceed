@@ -1,5 +1,6 @@
 #include "serve/anthropic.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <format>
@@ -332,6 +333,18 @@ json parse_tool_input_obj(const std::string& args_str) {
   return json{{"_raw", args_str}};
 }
 
+json make_anthropic_usage(int64_t total_in_tok, int64_t cached_tok, int64_t out_tok) {
+  const int64_t safe_total = std::max<int64_t>(0, total_in_tok);
+  const int64_t clamped_cached = std::clamp<int64_t>(cached_tok, 0, safe_total);
+  const int64_t uncached_in = safe_total - clamped_cached;
+  return json{
+      {"input_tokens", uncached_in},
+      {"output_tokens", std::max<int64_t>(0, out_tok)},
+      {"cache_creation_input_tokens", 0},
+      {"cache_read_input_tokens", clamped_cached},
+  };
+}
+
 }  // namespace
 
 AnthropicResult anthropic_messages(Api& api, const std::string& body, const std::string& model_id,
@@ -411,11 +424,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         {"content", std::move(content)},
         {"stop_reason", stop_reason},
         {"stop_sequence", nullptr},
-        {"usage",
-         {{"input_tokens", in_tok},
-          {"output_tokens", out_tok},
-          {"cache_creation_input_tokens", 0},
-          {"cache_read_input_tokens", cached_tok}}},
+        {"usage", make_anthropic_usage(in_tok, cached_tok, out_tok)},
     };
     return AnthropicResult{HttpReply{200, "application/json", dumps(resp)}, nullptr, nullptr, r.request};
   }
@@ -453,11 +462,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
             {"content", json::array()},
             {"stop_reason", nullptr},
             {"stop_sequence", nullptr},
-            {"usage",
-             {{"input_tokens", in_tok},
-              {"output_tokens", 0},
-              {"cache_creation_input_tokens", 0},
-              {"cache_read_input_tokens", cached_tok}}}}},
+            {"usage", make_anthropic_usage(in_tok, cached_tok, 0)}}},
       };
       out += sse_event("message_start", ms);
     }
@@ -480,11 +485,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
       json md = {
           {"type", "message_delta"},
           {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
-          {"usage",
-           {{"input_tokens", in_tok},
-            {"cache_creation_input_tokens", 0},
-            {"cache_read_input_tokens", cached_tok},
-            {"output_tokens", out_tok}}},
+          {"usage", make_anthropic_usage(in_tok, cached_tok, out_tok)},
       };
       out += sse_event("message_delta", md);
       out += sse_event("message_stop", {{"type", "message_stop"}});

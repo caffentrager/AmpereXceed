@@ -494,8 +494,9 @@ size_t set_weight_cache(bool on);
 void selftest_engine_repairs(int device = 0);
 
 // Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = lossy FP16 hi-only),
-// shared by S4 `pf_default_cfg` and `SpecEngine::prefix_compat_hash`.
-inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = false) {
+// shared by S4 `pf_default_cfg`, VRAM planning (`vram_budget.cpp`), and `SpecEngine::prefix_compat_hash`.
+inline bool pf_resolve_hilo(const kern::Selection& sel, int cc_major = 0, int cc_minor = 0,
+                            bool throw_on_invalid = false) {
   const auto& opt = sel.opt_in;
   const auto& dis = sel.disable;
   const bool allow_lossy_pf = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
@@ -507,6 +508,7 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
       std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
       std::find(dis.begin(), dis.end(), "all") == dis.end() &&
       std::find(dis.begin(), dis.end(), "*") == dis.end();
+  const bool pf_hi_auto = (cc_major > 0) && kern::pf_hi_auto_default(cc_major, cc_minor, sel);
   const char* env_hi = std::getenv("VX_PF_HI");
   const char* env_hilo = std::getenv("VX_PF_HILO");
   const char* env_hi_def = std::getenv("VX_PF_HI_DEFAULT");
@@ -514,7 +516,7 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
   const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
                           (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
                           hi_default_on;
-  if (env_req_hi && !pf_hi_opted) {
+  if (env_req_hi && !pf_hi_opted && !pf_hi_auto) {
     if (throw_on_invalid) {
       fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
     }
@@ -522,7 +524,7 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
   }
   if (env_hilo && *env_hilo) return std::atoi(env_hilo) != 0;
   if (env_hi && *env_hi) return std::atoi(env_hi) == 0;
-  if (pf_hi_opted) return false;
+  if (pf_hi_opted || pf_hi_auto) return false;
   return true;
 }
 
@@ -581,7 +583,9 @@ inline int pf_hc_min_rows_env() {
 inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
                                            bool pf_r_gemm_on = false,
                                            int pf_r_max_rows = 0,
-                                           bool pf_hi_dense64_on = true) {
+                                           bool pf_hi_dense64_on = true,
+                                           int cc_major = 0,
+                                           int cc_minor = 0) {
   auto env_i = [](const char* k, int def) -> int {
     const char* s = std::getenv(k);
     return (s && *s) ? std::atoi(s) : def;
@@ -594,7 +598,7 @@ inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
       h *= 1099511628211ULL;
     }
   };
-  const bool eff_hilo = pf_resolve_hilo(sel, /*throw_on_invalid=*/false);
+  const bool eff_hilo = pf_resolve_hilo(sel, cc_major, cc_minor, /*throw_on_invalid=*/false);
   const PfFarEnvConfig far_cfg = resolve_pf_far_env();
   const uint64_t bits =
       (eff_hilo ? 1ULL : 0ULL) |

@@ -28,7 +28,7 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ### VoltaXceed v0.3.9 Portable Sync, S3 `R=16..64` Exact/Lossless Unlock, & PR #48 Security/Reliability Hardening
 - **S3 `R=16..64` Exact/Lossless Unlock & Auto Draft Window (`src/offload/s3_registry.{h,cpp}`, `src/serve/gpu_backend.cpp`)**:
-  - Extended S3 (`s3_plan`/`s3_pull`/`s3_pred`/`s3_join`/`s3_assemble`) exact/lossless kernel registration from `R=1..8` to `R=1..64` so `DFlash2 B=16` (`R=16`) runs natively under `--mode lossless` and `--mode exact` with `0` violations.
+  - Updated S3 exact/lossless selection validation (`s3_registry.cpp`) to accept window caps up to `R=64` while verifying kernels over `min(max_rows, 8)` (the existing verified `R=1..8` buckets), enabling `DFlash2 B=16` (`R=16`) to run natively under `--mode lossless` with `0` violations (while `--mode exact` keeps its existing strict non-DFlash2 gate).
   - Fixed `GpuBackend` auto draft policy (`gpu_backend.cpp`) to honor `c.sel.lossless_preset` alongside `Mode::Default`, unlocking full `chain15c0.4` (`nodes=15`, clamped to `min(c.max_rows, sc.max_rows) - 1`) automatically under `--mode lossless` instead of capping at `nodes=3`.
 - **Portable VoltaXceed v0.3.9 Core & Serving Hardening (strictly zero VTQ / Volta `sm_70` leakage)**:
   - **Adaptive Variable Relaxed Acceptance (`src/spec/adaptive_relax.h`, `src/serve/sched.cpp`)**: Per-request `AdaptiveRelaxState` (`VX_ADAPTIVE_RELAX=1` default) composed cleanly on top of AmpereXceed's 5-domain `prose`/`relax_domain` thresholds (auto-bypass on high exact hit, tighten/backoff on post-relax drift, 8-window probe; lossless `<think>` / `Json` domains remain strictly `0.0` without polluting EMA).

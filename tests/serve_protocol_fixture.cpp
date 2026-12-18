@@ -2326,7 +2326,8 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
   check(ns_res.reply.status == 200, "P1-15: non-streaming request succeeds");
   const json ns_j = json::parse(ns_res.reply.body);
   const int64_t expected_in = ns_j["usage"]["input_tokens"].get<int64_t>();
-  check(expected_in > 0, "P1-15: non-streaming input_tokens > 0");
+  check(expected_in > 0 && ns_j["usage"]["cache_read_input_tokens"].get<int64_t>() == 0,
+        "P1-15: cold non-streaming reports full uncached input_tokens and 0 cache_read_input_tokens");
 
   {
     json req_cold = base_req;
@@ -2352,20 +2353,30 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
   }
 
   {
+    // Warm non-streaming cache hit: input_tokens is uncached portion (0), cache_read_input_tokens is expected_in (no double-count).
+    auto ns_warm = vx::serve::anthropic_messages(api, req_ns.dump(), "qwen4-35b-a3b");
+    check(ns_warm.reply.status == 200, "P1-15: warm non-streaming request succeeds");
+    const json nsw_j = json::parse(ns_warm.reply.body);
+    check(nsw_j["usage"]["input_tokens"].get<int64_t>() == 0 &&
+              nsw_j["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in,
+          "P1-15: warm non-streaming separates uncached input_tokens (0) from cache_read_input_tokens");
+  }
+
+  {
     json req_warm = base_req;
     req_warm["stream"] = true;
     json ms, md;
     bool saw_err = false;
     run_stream(req_warm, ms, md, saw_err);
     check(!saw_err && ms.is_object() && md.is_object(), "P1-15: warm stream emits message_start and message_delta");
-    check(ms["message"]["usage"]["input_tokens"].get<int64_t>() == expected_in,
-          "P1-15: warm stream message_start input_tokens matches non-streaming");
+    check(ms["message"]["usage"]["input_tokens"].get<int64_t>() == 0,
+          "P1-15: warm stream message_start separates uncached input_tokens (0) on full cache hit");
     check(ms["message"]["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in,
           "P1-15: warm stream message_start reports exact cache_read_input_tokens on cache hit");
-    check(md["usage"]["input_tokens"].get<int64_t>() == expected_in &&
+    check(md["usage"]["input_tokens"].get<int64_t>() == 0 &&
               md["usage"]["cache_read_input_tokens"].get<int64_t>() == expected_in &&
               md["usage"]["output_tokens"].get<int64_t>() > 0,
-          "P1-15: warm stream message_delta reports exact input_tokens, cache_read_input_tokens, output_tokens");
+          "P1-15: warm stream message_delta separates uncached input_tokens from cache_read_input_tokens");
   }
 
   {

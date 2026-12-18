@@ -2915,7 +2915,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         rep_steady.push_back(dec);
         rep_overlap.push_back(overlap_dec_tok_s);
         rep_ttft.push_back(ttft / n);
-        meas_tok += total;
+        meas_tok += dec_tokens;
         meas_win += dw;
       }
       std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, win %llu, TTFT mean %.0f ms%s\n",
