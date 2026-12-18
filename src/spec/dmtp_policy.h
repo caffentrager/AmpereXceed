@@ -768,15 +768,16 @@ inline NativeMtpVramEstimate estimate_native_mtp_vram(const NativeMtpVramParams&
     base_body = body_for_resident_count(sharded_body, p.explicit_mtp_resident);
   }
 
-  // Draft head bytes: main-head=1 shares target lm_head (0 B); otherwise External uses 638 MB (full) or 148 MB (compact),
-  // and Embedded uses 148 MB (compact) or 0 B (full, shares target lm_head unless VX_MTP_HEAD_RQ).
+  // Draft head bytes: main-head=1 shares target lm_head (0 B); otherwise honor runtime-resolved
+  // vocab availability first (e.g. --mode exact skipping VX_DRAFT_VOCAB or missing file fallback),
+  // then explicit CLI/env draft-vocab specs, then auto-vocab eligibility.
   uint64_t base_head = 0ULL;
   if (!(p.has_explicit_main_head && p.explicit_main_head)) {
     bool want_full_vocab = false;
-    if (p.has_explicit_draft_vocab) {
-      want_full_vocab = p.explicit_draft_vocab.empty() || is_full_draft_vocab_spec(p.explicit_draft_vocab);
-    } else if (p.resolved_compact_vocab.has_value()) {
+    if (p.resolved_compact_vocab.has_value()) {
       want_full_vocab = !(*p.resolved_compact_vocab);
+    } else if (p.has_explicit_draft_vocab) {
+      want_full_vocab = p.explicit_draft_vocab.empty() || is_full_draft_vocab_spec(p.explicit_draft_vocab);
     } else if (!p.allow_auto_vocab) {
       want_full_vocab = true;
     }

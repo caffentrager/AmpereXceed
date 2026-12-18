@@ -7038,6 +7038,18 @@ int main(int argc, char** argv) {
             check(e_mh.base_bytes == kExternalMtpBodyEstBytes && !e_mh.diet_can_share_head && e_mh.diet_can_shrink_exp,
                   "PASS 56.5: external MTP --main-head 1 charges 1.062GB body only (0B head)");
 
+            // Round 5 P1-1 regression: runtime resolved_compact_vocab=false must take priority over
+            // has_explicit_draft_vocab=true (e.g. VX_DRAFT_VOCAB set while --mode exact skips auto-vocab)
+            NativeMtpVramParams p_res_full = p_def;
+            p_res_full.has_explicit_draft_vocab = true;
+            p_res_full.explicit_draft_vocab = "vocab64k_ids.txt";
+            p_res_full.resolved_compact_vocab = false;
+            p_res_full.has_explicit_mtp_resident = true;
+            p_res_full.explicit_mtp_resident = 256;
+            const auto e_res_full = estimate_native_mtp_vram(p_res_full);
+            check(e_res_full.base_bytes == 1'700'000'000ULL && e_res_full.diet_bytes == 1'700'000'000ULL,
+                  "PASS 56.5: resolved_compact_vocab=false with has_explicit_draft_vocab=true must charge 1.70GB");
+
             // End-to-end evaluate_model_vram_plan planned_non_expert_bytes checks (P1-1 + P1-2)
             const auto dmtp_dir = tmp_root / "dmtp_ckpt";
             std::filesystem::create_directories(dmtp_dir, ec_rm);
@@ -7086,6 +7098,7 @@ int main(int argc, char** argv) {
             vx::kern::Selection sel_d{};
             sel_d.mode = vx::kern::Mode::Default;
 
+            ScopedEnv env_avp_clr("VX_AUTO_VRAM_PLAN", nullptr);
             ScopedEnv env_d2_dev_clr("VX_DFLASH2_DEVICE", nullptr);
             ScopedEnv env_d2_dev2_clr("VX_DFLASH2_DEVICE2", nullptr);
             ScopedEnv env_dv_clr("VX_DRAFT_VOCAB", nullptr);

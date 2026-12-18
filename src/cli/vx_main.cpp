@@ -112,7 +112,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
@@ -618,6 +618,7 @@ int cmd_plan(const Args& a) {
     if (a.has("draft")) cli_vp.draft_opt = draft_s;
     cli_vp.has_drafter_opt = a.has("drafter");
     cli_vp.drafter_opt = drafter_s;
+    cli_vp.allow_auto_drafter = !a.has("arm");
     cli_vp.has_main_head_opt = a.has("main-head");
     cli_vp.main_head_opt = a.get("main-head", "0") != "0";
     cli_vp.has_draft_vocab_opt = a.has("draft-vocab");
