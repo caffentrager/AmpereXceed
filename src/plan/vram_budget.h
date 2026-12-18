@@ -170,7 +170,16 @@ struct ModelVramPlanOptions {
   bool kv_explicit = false;
   bool allow_dflash2 = false;
   std::optional<bool> prefer_en_vocab{};
+  spec::dflash2::MtpDrafterKind mtp_drafter_kind = spec::dflash2::MtpDrafterKind::None;
   uint64_t external_mtp_bytes = 0;  // estimated body bytes when DMTP attaches via external .vxd/.gguf MTP drafter
+  bool allow_auto_vocab = true;     // false under --arm where auto draft-vocab discovery is disabled
+  bool has_explicit_main_head = false;
+  bool explicit_main_head = false;
+  bool has_explicit_draft_vocab = false;
+  std::string explicit_draft_vocab{};
+  bool has_explicit_mtp_resident = false;
+  int explicit_mtp_resident = -1;
+  int explicit_mtp_rows = -1;
   std::string dflash2_model_dir{};
   std::vector<int> planned_stage_devs{};
   uint64_t stage_dense_for_hint = 0;

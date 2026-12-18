@@ -279,6 +279,12 @@ struct CliVramPlanInputs {
   bool has_drafter_opt = false;
   std::string_view drafter_opt{};
   bool allow_auto_drafter = true;
+  bool has_main_head_opt = false;
+  bool main_head_opt = false;
+  bool has_draft_vocab_opt = false;
+  std::string_view draft_vocab_opt{};
+  std::optional<std::string_view> mtp_resident_opt{};
+  std::optional<std::string_view> mtp_rows_opt{};
   std::string_view parallel_opt{};
   int cc_major = 8;
   int cc_minor = 0;
@@ -356,10 +362,34 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
           cli_in.has_drafter_opt, cli_in.drafter_opt, cli_in.allow_auto_drafter);
       if (!dr.usable()) {
         opts.allow_dflash2 = false;
-      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
-        opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+      } else {
+        opts.mtp_drafter_kind = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
       }
     }
+  }
+  opts.allow_auto_vocab = cli_in.allow_auto_drafter;
+  opts.has_explicit_main_head = cli_in.has_main_head_opt;
+  opts.explicit_main_head = cli_in.main_head_opt;
+  opts.has_explicit_draft_vocab = cli_in.has_draft_vocab_opt;
+  if (cli_in.has_draft_vocab_opt) opts.explicit_draft_vocab.assign(cli_in.draft_vocab_opt);
+  if (cli_in.mtp_resident_opt.has_value()) {
+    const int64_t r64 = parse_strict_i64_cli(*cli_in.mtp_resident_opt, "--mtp-resident");
+    if (r64 < static_cast<int64_t>(std::numeric_limits<int>::min()) ||
+        r64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      fail("--mtp-resident {}: out of range", std::string(*cli_in.mtp_resident_opt));
+    }
+    opts.has_explicit_mtp_resident = true;
+    opts.explicit_mtp_resident = static_cast<int>(r64);
+  }
+  if (cli_in.mtp_rows_opt.has_value()) {
+    const int64_t mr64 = parse_strict_i64_cli(*cli_in.mtp_rows_opt, "--mtp-rows");
+    if (mr64 < 1 || mr64 > 65536) {
+      fail("--mtp-rows {}: expected in [1, 65536]", std::string(*cli_in.mtp_rows_opt));
+    }
+    opts.explicit_mtp_rows = static_cast<int>(mr64);
   }
   opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;

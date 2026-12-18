@@ -669,24 +669,48 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.draft_cb_savings = b_he > b_hcb ? (b_he - b_hcb) : 0ULL;
       vbi.draft_q4_savings = b_hcb > b_q4 ? (b_hcb - b_q4) : 0ULL;
       vbi.draft_head64k_savings = b_h64_ref > b_h64_cmp ? (b_h64_ref - b_h64_cmp) : 0ULL;
-      if (vp_full.is_dmtp) {
-        vbi.is_dmtp = true;
-        const uint64_t raw_mtp_bytes = (opts.external_mtp_bytes > 0) ? opts.external_mtp_bytes : mb.bytes.mtp;
-        if (raw_mtp_bytes > 0) {
-          const uint64_t mtp_base =
-              tp_ep_cliff ? (raw_mtp_bytes / std::max<size_t>(1, n_stages)) : raw_mtp_bytes;
-          const uint64_t mtp_head_est = 148'000'000ULL;  // default 64K Q8_0 compact head when !draft_with_main_head
-          vbi.mtp_fixed_bytes = mtp_base + mtp_head_est;
-          // Lossless DMTP Native MTP diet: share target lm_head (0 B) + LRU 3/8 expert residency (96/256 on Qwen4-35B)
-          const uint64_t mtp_exp_save = (!tp_ep_cliff && mb.hp.n_expert >= 128) ? ((mtp_base * 5ULL) / 8ULL) : 0ULL;
-          vbi.mtp_diet_savings = mtp_head_est + mtp_exp_save;
-        }
-      }
       if (vbi.dflash2_q4_explicit) {
         auto vp_eq4 = vp_hcb;
         vp_eq4.q4_mode = spec::dflash2::resolve_q4_mode(vbi.explicit_dflash2_q4, vbi.cc_major);
         const uint64_t b_eq4 = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_eq4);
         vbi.explicit_draft_q4_savings = b_hcb > b_eq4 ? (b_hcb - b_eq4) : 0ULL;
+      }
+    }
+    // Native MTP ALWAYS runs on the target rank(s), even when DFlash2 runs on a separate auxiliary GPU (VX_DFLASH2_DEVICE).
+    if (spec::dflash2::checkpoint_has_dmtp_header(d2_dir)) {
+      vbi.is_dmtp = true;
+      spec::dflash2::MtpDrafterKind mtp_kind = opts.mtp_drafter_kind;
+      if (mtp_kind == spec::dflash2::MtpDrafterKind::None) {
+        if (opts.external_mtp_bytes > 0) mtp_kind = spec::dflash2::MtpDrafterKind::External;
+        else if (mb.bytes.mtp > 0) mtp_kind = spec::dflash2::MtpDrafterKind::Embedded;
+      }
+      if (mtp_kind != spec::dflash2::MtpDrafterKind::None) {
+        const char* env_dv = opts.allow_auto_vocab ? std::getenv("VX_DRAFT_VOCAB") : nullptr;
+        const bool has_exp_dv = opts.has_explicit_draft_vocab || (env_dv && *env_dv);
+        const std::string_view exp_dv =
+            opts.has_explicit_draft_vocab ? std::string_view(opts.explicit_draft_vocab)
+                                          : (env_dv ? std::string_view(env_dv) : std::string_view{});
+        spec::dflash2::NativeMtpVramParams mp{};
+        mp.kind = mtp_kind;
+        mp.embedded_mtp_bytes = mb.bytes.mtp;
+        mp.external_mtp_bytes = opts.external_mtp_bytes;
+        mp.n_expert = mb.hp.n_expert;
+        mp.n_expert_used = mb.hp.n_expert_used;
+        mp.n_stages = n_stages;
+        mp.tp_ep = opts.tp_ep;
+        mp.slots = eff_slots;
+        mp.explicit_mtp_rows = opts.explicit_mtp_rows;
+        mp.allow_auto_vocab = opts.allow_auto_vocab;
+        mp.allow_mtp_lru = !sel.has_disable("mtp_resident") && !sel.has_disable("lru");
+        mp.has_explicit_main_head = opts.has_explicit_main_head;
+        mp.explicit_main_head = opts.explicit_main_head;
+        mp.has_explicit_draft_vocab = has_exp_dv;
+        mp.explicit_draft_vocab = exp_dv;
+        mp.has_explicit_mtp_resident = opts.has_explicit_mtp_resident;
+        mp.explicit_mtp_resident = opts.explicit_mtp_resident;
+        const auto mtp_est = spec::dflash2::estimate_native_mtp_vram(mp);
+        vbi.mtp_fixed_bytes = mtp_est.base_bytes;
+        vbi.mtp_diet_savings = mtp_est.diet_savings;
       }
     }
   }
@@ -758,8 +782,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       const auto dr = spec::dflash2::resolve_dmtp_drafter(model_dir, mb.has_embedded_mtp, is_fn);
       if (!dr.usable()) {
         opts.allow_dflash2 = false;
-      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
-        opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+      } else {
+        opts.mtp_drafter_kind = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
       }
     }
   }

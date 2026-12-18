@@ -2119,6 +2119,9 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const std::string pf_ws_s = a.get("prefill-ws-mb", "");
   const std::string draft_s = a.get("draft", "");
   const std::string drafter_s = a.get("drafter", "");
+  const std::string draft_vocab_s = a.get("draft-vocab", "");
+  const std::string mtp_res_s = a.get("mtp-resident", "");
+  const std::string mtp_rows_s = a.has("mtp-rows") ? a.get("mtp-rows", "") : a.get("rows", "");
   const std::string par_s = a.get("parallel", "");
   const std::string lg_s = a.get("lang-guard", "");
   const std::string lp_s = a.get("lang-profile", "");
@@ -2135,6 +2138,12 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   cli_vp.has_drafter_opt = a.has("drafter");
   cli_vp.drafter_opt = drafter_s;
   cli_vp.allow_auto_drafter = !a.has("arm");
+  cli_vp.has_main_head_opt = a.has("main-head");
+  cli_vp.main_head_opt = a.get("main-head", "0") != "0";
+  cli_vp.has_draft_vocab_opt = a.has("draft-vocab");
+  cli_vp.draft_vocab_opt = draft_vocab_s;
+  if (a.has("mtp-resident")) cli_vp.mtp_resident_opt = mtp_res_s;
+  if (a.has("mtp-rows") || a.has("rows")) cli_vp.mtp_rows_opt = mtp_rows_s;
   cli_vp.parallel_opt = par_s;
   cli_vp.cc_major = min_cc_major;
   cli_vp.cc_minor = min_cc_minor;

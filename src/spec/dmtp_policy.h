@@ -678,8 +678,144 @@ struct MtpDrafterResolution {
   bool usable() const { return kind != MtpDrafterKind::None; }
 };
 
-// External native MTP body estimate matching gpu_backend (1.062 GB body + 148 MB compact 64K head = 1.21 GB).
+// External native MTP body & head estimates shared across planner (vram_budget) and runtime (gpu_backend):
+//   - body: 1.062 GB (with ~96 MB non-expert dense weights + ~966 MB routed experts)
+//   - compact 64K head: 148 MB (body + compact head = 1.210 GB)
+//   - full 248K external draft_head: 638 MB (body + full head = 1.700 GB)
 inline constexpr uint64_t kExternalMtpBodyEstBytes = 1'062'000'000ULL;
+inline constexpr uint64_t kMtpCompactHeadEstBytes = 148'000'000ULL;
+inline constexpr uint64_t kExternalMtpFullHeadEstBytes = 638'000'000ULL;
+inline constexpr uint64_t kMtpDenseFixedEstBytes = 96'000'000ULL;
+
+inline bool is_full_draft_vocab_spec(std::string_view sv) {
+  return iequals_ascii(sv, "full") || iequals_ascii(sv, "none") ||
+         iequals_ascii(sv, "off") || sv == "0";
+}
+
+inline int align_mtp_row_bucket(int r) {
+  return r <= 8 ? std::max(1, r) : ((r + 7) & ~7);
+}
+
+inline int dmtp_diet_default_mtp_rows(int slots) {
+  return align_mtp_row_bucket(std::max(4, std::min(std::max(1, slots), 16)));
+}
+
+inline int compute_dmtp_diet_mtp_resident(int n_expert, int n_expert_used, int mtp_rows) {
+  if (n_expert < 128 || n_expert_used <= 0) return 0;
+  const int most_diet = std::max(1, mtp_rows) * n_expert_used;
+  const int diet_res = std::min(n_expert, std::max(most_diet + 32, (n_expert * 3) / 8));
+  return (diet_res > 0 && diet_res < n_expert) ? diet_res : 0;
+}
+
+struct NativeMtpVramParams {
+  MtpDrafterKind kind = MtpDrafterKind::None;
+  uint64_t embedded_mtp_bytes = 0;  // mb.bytes.mtp when kind == Embedded
+  uint64_t external_mtp_bytes = 0;  // body bytes override when kind == External (0 -> kExternalMtpBodyEstBytes)
+  int n_expert = 0;
+  int n_expert_used = 8;
+  size_t n_stages = 1;
+  bool tp_ep = false;
+  int slots = 1;
+  int explicit_mtp_rows = -1;       // >0 when --mtp-rows / --rows explicitly set
+  bool allow_auto_vocab = true;     // false under --arm where auto draft-vocab discovery is disabled
+  bool allow_mtp_lru = true;        // false when --disable mtp_resident / lru / all
+  bool has_explicit_main_head = false;
+  bool explicit_main_head = false;
+  bool has_explicit_draft_vocab = false;
+  std::string_view explicit_draft_vocab{};
+  // Optional runtime override once auto-vocab lookup ran (nullopt = planner assumes compact vocab available).
+  std::optional<bool> resolved_compact_vocab{};
+  bool has_explicit_mtp_resident = false;
+  int explicit_mtp_resident = -1;
+};
+
+struct NativeMtpVramEstimate {
+  uint64_t base_bytes = 0;
+  uint64_t diet_savings = 0;
+  uint64_t diet_bytes = 0;
+  bool diet_can_share_head = false;
+  bool diet_can_shrink_exp = false;
+  int diet_resident_experts = 0;
+};
+
+// Single source of truth for Native MTP VRAM footprint and lossless DMTP diet savings across
+// vram_budget.cpp, gpu_backend.cpp (main + single-GPU fallback), vx plan, and vx plan --notice.
+inline NativeMtpVramEstimate estimate_native_mtp_vram(const NativeMtpVramParams& p) {
+  NativeMtpVramEstimate out{};
+  if (p.kind == MtpDrafterKind::None) return out;
+  const uint64_t raw_body =
+      (p.kind == MtpDrafterKind::External)
+          ? (p.external_mtp_bytes > 0 ? p.external_mtp_bytes : kExternalMtpBodyEstBytes)
+          : p.embedded_mtp_bytes;
+  if (raw_body == 0) return out;
+
+  const size_t n_stg = std::max<size_t>(1, p.n_stages);
+  const bool single_stage = (n_stg <= 1);
+  const bool tp_ep_multi = (!single_stage && p.tp_ep);
+  const uint64_t sharded_body = tp_ep_multi ? (raw_body / static_cast<uint64_t>(n_stg)) : raw_body;
+
+  auto body_for_resident_count = [&](uint64_t full_body, int resident_k) -> uint64_t {
+    if (resident_k <= 0 || p.n_expert <= 0 || resident_k >= p.n_expert) return full_body;
+    const uint64_t dense_part = std::min<uint64_t>(full_body / 8ULL, kMtpDenseFixedEstBytes);
+    const uint64_t exp_part = full_body - dense_part;
+    return dense_part + (exp_part * static_cast<uint64_t>(resident_k)) / static_cast<uint64_t>(p.n_expert);
+  };
+
+  // Explicit --mtp-resident K (0 < K < n_expert) shrinks baseline body before diet; 0 or >= n_expert keeps all resident.
+  uint64_t base_body = sharded_body;
+  if (!tp_ep_multi && p.has_explicit_mtp_resident && p.explicit_mtp_resident > 0 &&
+      p.n_expert > 0 && p.explicit_mtp_resident < p.n_expert) {
+    base_body = body_for_resident_count(sharded_body, p.explicit_mtp_resident);
+  }
+
+  // Draft head bytes: main-head=1 shares target lm_head (0 B); otherwise External uses 638 MB (full) or 148 MB (compact),
+  // and Embedded uses 148 MB (compact) or 0 B (full, shares target lm_head unless VX_MTP_HEAD_RQ).
+  uint64_t base_head = 0ULL;
+  if (!(p.has_explicit_main_head && p.explicit_main_head)) {
+    bool want_full_vocab = false;
+    if (p.has_explicit_draft_vocab) {
+      want_full_vocab = p.explicit_draft_vocab.empty() || is_full_draft_vocab_spec(p.explicit_draft_vocab);
+    } else if (p.resolved_compact_vocab.has_value()) {
+      want_full_vocab = !(*p.resolved_compact_vocab);
+    } else if (!p.allow_auto_vocab) {
+      want_full_vocab = true;
+    }
+    if (p.kind == MtpDrafterKind::External) {
+      base_head = want_full_vocab ? kExternalMtpFullHeadEstBytes : kMtpCompactHeadEstBytes;
+    } else {
+      base_head = want_full_vocab ? 0ULL : kMtpCompactHeadEstBytes;
+    }
+    if (tp_ep_multi) base_head /= static_cast<uint64_t>(n_stg);
+  }
+
+  out.base_bytes = base_body + base_head;
+
+  // Lossless DMTP diet applies only on single-stage deployments and never overrides explicit user flags.
+  uint64_t head_save = 0ULL;
+  if (single_stage && !p.has_explicit_main_head && !p.has_explicit_draft_vocab && base_head > 0) {
+    out.diet_can_share_head = true;
+    head_save = base_head;
+  }
+
+  uint64_t exp_save = 0ULL;
+  if (single_stage && !p.tp_ep && p.allow_mtp_lru && !p.has_explicit_mtp_resident && p.n_expert >= 128) {
+    const int eff_mtp_rows =
+        (p.explicit_mtp_rows > 0) ? align_mtp_row_bucket(p.explicit_mtp_rows) : dmtp_diet_default_mtp_rows(p.slots);
+    const int diet_k = compute_dmtp_diet_mtp_resident(p.n_expert, p.n_expert_used, eff_mtp_rows);
+    if (diet_k > 0 && diet_k < p.n_expert) {
+      const uint64_t diet_body = body_for_resident_count(base_body, diet_k);
+      if (base_body > diet_body) {
+        out.diet_can_shrink_exp = true;
+        out.diet_resident_experts = diet_k;
+        exp_save = base_body - diet_body;
+      }
+    }
+  }
+
+  out.diet_savings = head_save + exp_save;
+  out.diet_bytes = (out.base_bytes > out.diet_savings) ? (out.base_bytes - out.diet_savings) : 0ULL;
+  return out;
+}
 
 inline bool is_valid_mtp_drafter_file(const std::filesystem::path& p, bool require_min_size_and_magic = true) {
   std::error_code ec;

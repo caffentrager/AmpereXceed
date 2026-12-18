@@ -474,15 +474,41 @@ class GpuBackend final : public Backend {
         (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
         !c.sel.require_batch_invariance && !c.sel.verify;
     bool d2_policy_ok = draft_enabled_opt && d2_mode_ok;
+    const bool allow_auto_vocab_early = !o.count("arm");
+    const bool allow_mtp_lru_early = !c.sel.has_disable("mtp_resident") && !c.sel.has_disable("lru");
+    const bool has_explicit_main_head_early = o.count("main-head") > 0;
+    const bool explicit_main_head_early = get(o, "main-head", "0") != "0";
+    const char* env_dv_early = allow_auto_vocab_early ? std::getenv("VX_DRAFT_VOCAB") : nullptr;
+    const bool has_explicit_draft_vocab_cli_early = o.count("draft-vocab") > 0;
+    const bool has_explicit_draft_vocab_early = has_explicit_draft_vocab_cli_early || (env_dv_early && *env_dv_early);
+    const std::string explicit_draft_vocab_early =
+        has_explicit_draft_vocab_cli_early ? get(o, "draft-vocab", "")
+                                           : (env_dv_early ? std::string(env_dv_early) : std::string());
+    const bool has_explicit_mtp_resident_early = o.count("mtp-resident") > 0;
+    const int explicit_mtp_resident_early =
+        has_explicit_mtp_resident_early ? parse_strict_int(o.at("mtp-resident"), "--mtp-resident") : -1;
+    const bool has_explicit_mtp_rows_early = (o.count("mtp-rows") > 0 || o.count("rows") > 0);
+    int explicit_mtp_rows_early = -1;
+    if (has_explicit_mtp_rows_early) {
+      const int raw_mr_early = parse_strict_int(get(o, "mtp-rows", get(o, "rows", "1")), "--mtp-rows");
+      if (raw_mr_early < 1 || raw_mr_early > kMaxRows) {
+        fail("--mtp-rows {}: expected in [1, {}]", raw_mr_early, kMaxRows);
+      }
+      explicit_mtp_rows_early = raw_mr_early;
+    }
+    spec::dflash2::MtpDrafterKind d2_mtp_kind_early = spec::dflash2::MtpDrafterKind::None;
     uint64_t d2_ext_mtp_bytes_early = 0ULL;
     if (d2_policy_ok && d2_build_live && d2_env && !d2_env->empty() && spec::dflash2::checkpoint_is_dmtp(*d2_env)) {
       const auto dr = spec::dflash2::resolve_dmtp_drafter(
           gguf_dir_d2, mb.has_embedded_mtp, is_flash_next_early,
-          o.count("drafter") > 0, get(o, "drafter", ""), !o.count("arm"));
+          o.count("drafter") > 0, get(o, "drafter", ""), allow_auto_vocab_early);
       if (!dr.usable()) {
         d2_policy_ok = false;
-      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
-        d2_ext_mtp_bytes_early = spec::dflash2::kExternalMtpBodyEstBytes;
+      } else {
+        d2_mtp_kind_early = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          d2_ext_mtp_bytes_early = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
       }
     }
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
@@ -646,7 +672,16 @@ class GpuBackend final : public Backend {
       vp_opts.kv_explicit = rkv.is_explicit;
       vp_opts.allow_dflash2 = allow_d2_env && d2_env && !d2_env->empty();
       vp_opts.prefer_en_vocab = prefer_en_vocab_early;
+      vp_opts.mtp_drafter_kind = d2_mtp_kind_early;
       vp_opts.external_mtp_bytes = d2_ext_mtp_bytes_early;
+      vp_opts.allow_auto_vocab = allow_auto_vocab_early;
+      vp_opts.has_explicit_main_head = has_explicit_main_head_early;
+      vp_opts.explicit_main_head = explicit_main_head_early;
+      vp_opts.has_explicit_draft_vocab = has_explicit_draft_vocab_cli_early;
+      if (has_explicit_draft_vocab_cli_early) vp_opts.explicit_draft_vocab = get(o, "draft-vocab", "");
+      vp_opts.has_explicit_mtp_resident = has_explicit_mtp_resident_early;
+      vp_opts.explicit_mtp_resident = explicit_mtp_resident_early;
+      vp_opts.explicit_mtp_rows = explicit_mtp_rows_early;
       if (vp_opts.allow_dflash2) vp_opts.dflash2_model_dir = *d2_env;
       vp_opts.planned_stage_devs = has_multi_stages ? planned_stage_devs : std::vector<int>{c.device};
       vp_opts.stage_dense_for_hint = stg_dense_hint_now;
@@ -1360,15 +1395,15 @@ class GpuBackend final : public Backend {
     const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
     sc.drafter = get(o, "drafter", "");
     sc.draft_vocab = get(o, "draft-vocab", "");
-    if (sc.draft_vocab == "full" || sc.draft_vocab == "none" || sc.draft_vocab == "off" || sc.draft_vocab == "0") {
+    if (spec::dflash2::is_full_draft_vocab_spec(sc.draft_vocab)) {
       sc.draft_vocab.clear();
     }
     sc.draft_pph = get(o, "draft-pph", "");
     sc.mtp_joint_norm = get(o, "mtp-norm", "joint") != "stream";
-    sc.draft_with_main_head = get(o, "main-head", "0") != "0";
+    sc.draft_with_main_head = explicit_main_head_early;
     const bool dmtp_diet_active = d2_is_dmtp_dir && vram_plan.dmtp_diet && !has_multi_stages &&
                                   c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance;
-    if (dmtp_diet_active && !o.count("main-head") && !o.count("draft-vocab")) {
+    if (dmtp_diet_active && !has_explicit_main_head_early && !has_explicit_draft_vocab_early) {
       sc.draft_with_main_head = true;  // M6.2: share target lm_head (0 B vs 147 MB duplicate Q8_0 head, exact 248K T1 vocab)
     }
     bool drafter_was_auto = false;
@@ -1493,7 +1528,7 @@ class GpuBackend final : public Backend {
       auto resolve_auto_vocab = [&](const std::string& drafter_ref) -> std::string {
         const char* ev = std::getenv("VX_DRAFT_VOCAB");
         const std::string_view ev_sv = (ev && *ev) ? std::string_view(ev) : std::string_view{};
-        if (ev_sv == "full" || ev_sv == "none" || ev_sv == "off" || ev_sv == "0") return "";
+        if (!ev_sv.empty() && spec::dflash2::is_full_draft_vocab_spec(ev_sv)) return "";
         const fs::path d_dir = (drafter_ref == "@embedded" || drafter_ref == "embedded")
                                    ? model_dir
                                    : utf8_path(drafter_ref).parent_path();
@@ -1559,14 +1594,41 @@ class GpuBackend final : public Backend {
       }
     }
     const int dflt_mtp_rows =
-        (dmtp_diet_active && !o.count("mtp-rows") && !o.count("rows"))
-            ? std::max(4, std::min(slots, 16))
-            : ((!o.count("mtp-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
+        (dmtp_diet_active && !has_explicit_mtp_rows_early)
+            ? spec::dflash2::dmtp_diet_default_mtp_rows(slots)
+            : ((!has_explicit_mtp_rows_early && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
                    ? 16
                    : 32);
-    const int raw_mtp_rows = parse_strict_int(get(o, "mtp-rows", get(o, "rows", std::to_string(dflt_mtp_rows))), "--mtp-rows");
-    if (raw_mtp_rows < 1 || raw_mtp_rows > kMaxRows) fail("--mtp-rows {}: expected in [1, {}]", raw_mtp_rows, kMaxRows);
+    const int raw_mtp_rows = has_explicit_mtp_rows_early ? explicit_mtp_rows_early : dflt_mtp_rows;
     sc.mtp_max_rows = align_bucket(raw_mtp_rows);
+    auto estimate_mtp_vram_now = [&](const spec::SpecConfig& cur_sc, size_t cur_stages, bool cur_tp_ep,
+                                     int cur_slots, bool cur_dmtp_diet) -> uint64_t {
+      if (cur_sc.drafter.empty()) return 0ULL;
+      spec::dflash2::NativeMtpVramParams mp{};
+      mp.kind = (cur_sc.drafter == "@embedded" || cur_sc.drafter == "embedded")
+                    ? spec::dflash2::MtpDrafterKind::Embedded
+                    : spec::dflash2::MtpDrafterKind::External;
+      mp.embedded_mtp_bytes = mb.bytes.mtp;
+      mp.n_expert = mb.hp.n_expert;
+      mp.n_expert_used = mb.hp.n_expert_used;
+      mp.n_stages = std::max<size_t>(1, cur_stages);
+      mp.tp_ep = cur_tp_ep;
+      mp.slots = cur_slots;
+      mp.explicit_mtp_rows = has_explicit_mtp_rows_early ? explicit_mtp_rows_early : -1;
+      mp.allow_auto_vocab = allow_auto_vocab_early;
+      mp.allow_mtp_lru = allow_mtp_lru_early;
+      mp.has_explicit_main_head = has_explicit_main_head_early;
+      mp.explicit_main_head = explicit_main_head_early;
+      mp.has_explicit_draft_vocab = has_explicit_draft_vocab_early;
+      mp.explicit_draft_vocab = explicit_draft_vocab_early;
+      if (!cur_sc.draft_with_main_head) {
+        mp.resolved_compact_vocab = !cur_sc.draft_vocab.empty();
+      }
+      mp.has_explicit_mtp_resident = has_explicit_mtp_resident_early;
+      mp.explicit_mtp_resident = explicit_mtp_resident_early;
+      const auto est = spec::dflash2::estimate_native_mtp_vram(mp);
+      return cur_dmtp_diet ? est.diet_bytes : est.base_bytes;
+    };
     {
       const uint64_t fit_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
       if (fit_vram > 0) {
@@ -1584,12 +1646,7 @@ class GpuBackend final : public Backend {
                                  : (pf_1buf_fit ? 1'100'000'000ULL : 1'570'000'000ULL))
                           : 0ULL;
         const uint64_t mtp_est_b =
-            sc.drafter.empty()
-                ? 0ULL
-                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
-                       ? (dmtp_diet_active ? (mb.bytes.mtp * 3ULL / 8ULL + 96'000'000ULL)
-                                           : (mb.bytes.mtp + 128'000'000ULL))
-                       : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
+            estimate_mtp_vram_now(sc, has_multi_stages ? n_planned_stages : 1, planned_tp_ep, slots, dmtp_diet_active);
         const uint64_t base_rt_b =
             has_multi_stages ? 900'000'000ULL : (c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL);
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
@@ -1727,11 +1784,12 @@ class GpuBackend final : public Backend {
     sc.mtp_attn_c16 = get(o, "mtp-attn-c16", "1") != "0";
     sc.mtp_in_fuse = get(o, "mtp-in-fuse", "1") != "0";
     sc.mtp_miss_skip = get(o, "mtp-miss-skip", "0") != "0";
-    sc.mtp_resident = parse_strict_int(get(o, "mtp-resident", "-1"), "--mtp-resident");
-    if (dmtp_diet_active && !o.count("mtp-resident") && sc.mtp_resident < 0 && mb.hp.n_expert >= 128) {
-      const int most_diet = sc.mtp_max_rows * mb.hp.n_expert_used;
-      const int diet_res = std::min(mb.hp.n_expert, std::max(most_diet + 32, (mb.hp.n_expert * 3) / 8));
-      if (diet_res < mb.hp.n_expert) sc.mtp_resident = diet_res;
+    sc.mtp_resident = explicit_mtp_resident_early;
+    if (dmtp_diet_active && !has_explicit_mtp_resident_early && sc.mtp_resident < 0 &&
+        mb.hp.n_expert >= 128 && allow_mtp_lru_early) {
+      const int diet_res =
+          spec::dflash2::compute_dmtp_diet_mtp_resident(mb.hp.n_expert, mb.hp.n_expert_used, sc.mtp_max_rows);
+      if (diet_res > 0) sc.mtp_resident = diet_res;
       std::fprintf(stderr,
                    "[vx serve] note: lightweight DMTP diet active (main-head=%d, mtp_rows=%d, mtp_resident=%d/%d, dflash2 q4=%d)\n",
                    sc.draft_with_main_head ? 1 : 0, sc.mtp_max_rows, sc.mtp_resident, mb.hp.n_expert, vram_plan.dflash2_q4);
@@ -1923,6 +1981,23 @@ class GpuBackend final : public Backend {
         // Re-evaluate fallback GPU bandwidth, unpinned slots/ctx KV budget, VRAM plan, auto rows, and DFlash2 plan.
         refresh_stage_budget_from_devs({c.device}, /*is_tp_ep_now=*/false, true, fb_eff_vram, fb_tier_vram);
         sync_auto_rows_after_topology(fb_tier_vram);
+        const bool fb_dmtp_diet_active = d2_is_dmtp_dir && vram_plan.dmtp_diet &&
+                                         c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance;
+        if (fb_dmtp_diet_active) {
+          if (!has_explicit_main_head_early && !has_explicit_draft_vocab_early) {
+            sc.draft_with_main_head = true;
+            sc.draft_vocab.clear();
+          }
+          if (!has_explicit_mtp_rows_early) {
+            sc.mtp_max_rows = spec::dflash2::dmtp_diet_default_mtp_rows(slots);
+          }
+          if (!has_explicit_mtp_resident_early && sc.mtp_resident < 0 &&
+              mb.hp.n_expert >= 128 && allow_mtp_lru_early) {
+            const int diet_res =
+                spec::dflash2::compute_dmtp_diet_mtp_resident(mb.hp.n_expert, mb.hp.n_expert_used, sc.mtp_max_rows);
+            if (diet_res > 0) sc.mtp_resident = diet_res;
+          }
+        }
         const bool s4_active_fb = c.prefill_allowed && !s4_track_off;
         const bool pf_1buf_fb = c.auto_prefill_bufs == 1 ||
                                 (std::getenv("VX_PF_BUFS") && std::atoi(std::getenv("VX_PF_BUFS")) == 1);
@@ -1931,12 +2006,7 @@ class GpuBackend final : public Backend {
                                 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
                                 : (pf_1buf_fb ? 1'100'000'000ULL : 1'570'000'000ULL))
                          : 0ULL;
-        const uint64_t mtp_est_b =
-            sc.drafter.empty()
-                ? 0ULL
-                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
-                       ? (mb.bytes.mtp + 128'000'000ULL)
-                       : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
+        const uint64_t mtp_est_b = estimate_mtp_vram_now(sc, 1, false, slots, fb_dmtp_diet_active);
         const uint64_t base_rt_b = c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL;
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
