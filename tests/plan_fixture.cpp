@@ -6673,7 +6673,7 @@ int main(int argc, char** argv) {
       check(reb_noop.usable_pages == 256 && reb_noop.total_pages == 257 && !reb_noop.upfront_single,
             "PASS 55.4: explicit pool cap must not be overridden by auto RAM-KV rebalance");
 
-      // 55.5: Unified FITQ + E2 CPU INT8 activation gate (honors explicit cpu_act=f32, --disable cpu-act-q8, Exact/repro, VX_FITQ_CPU_I8=0)
+      // 55.5: Unified FITQ + E2 CPU INT8 activation gate (separated flags; honors cpu_act=f32, --disable cpu-act-q8, Exact/repro, VX_FITQ_CPU_I8=0)
       check(vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
                                        static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 2048, true) &&
                 !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
@@ -6681,23 +6681,65 @@ int main(int argc, char** argv) {
                 !vx::offload::fitq_q8_layer(static_cast<uint32_t>(vx::GgmlType::Q4_K),
                                             static_cast<uint32_t>(vx::GgmlType::Q4_K), 2048, true),
             "PASS 55.5: fitq_q8_layer must match FITQ types with env enabled and reject env=0 or non-FITQ");
-      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/true, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
-                                             /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false),
-            "PASS 55.5: explicit cpu_act=f32 must disable FITQ CPU INT8 activations");
-      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/false,
-                                             /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false),
-            "PASS 55.5: --disable cpu-act-q8 / Exact / reproducible (reg_act_q8=false) must disable FITQ CPU INT8");
-      check(vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
-                                            /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false),
-            "PASS 55.5: Default non-reproducible FITQ offload must enable CPU INT8 activations when permitted");
-      check(vx::offload::resolve_cpu_act_q8(/*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
-                                            /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false),
-            "PASS 55.5: explicit cpu_act=q8 on FITQ must enable CPU INT8 activations when reg_act_q8=true");
-      check(!vx::offload::resolve_cpu_act_q8(/*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
-                                             /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false),
+      const auto pol_f32 = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/true, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_f32.e2 && !pol_f32.fitq && !pol_f32.any(),
+            "PASS 55.5: explicit cpu_act=f32 must disable both E2 and FITQ CPU INT8 activations");
+      const auto pol_dis = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/false,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_dis.e2 && !pol_dis.fitq && !pol_dis.any(),
+            "PASS 55.5: --disable cpu-act-q8 / Exact / reproducible (reg_act_q8=false) must disable both E2 and FITQ");
+      const auto pol_fitq_only = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_fitq_only.e2 && pol_fitq_only.fitq,
+            "PASS 55.5: Default non-reproducible FITQ-only offload must enable FITQ INT8 without enabling E2");
+      const auto pol_fitq_exp = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_fitq_exp.e2 && pol_fitq_exp.fitq,
+            "PASS 55.5: explicit cpu_act=q8 on FITQ-only model must enable act_q8_fitq");
+      const auto pol_mixed = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
+      check(!pol_mixed.e2 && pol_mixed.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false must NOT bypass E2 INT8 gate");
+      const auto pol_e2_hi = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_e2_hi.e2 && !pol_e2_hi.fitq,
             "PASS 55.5: non-FITQ E2 layers must preserve fv < 0.95 auto gate");
 
-      std::puts("PASS 55 auto RAM-KV rebalance and unified FITQ/E2 CPU INT8 activation gate verified");
+      // 55.6: MoeStage::Impl::load() finalizer keeps FITQ-only INT8 alive and preserves E2/FITQ isolation
+      {
+        vx::offload::CpuLaneConfig cfg_fitq_only;
+        cfg_fitq_only.act_q8 = pol_fitq_only.e2;
+        cfg_fitq_only.act_q8_fitq = pol_fitq_only.fitq;
+        vx::offload::finalize_cpu_act_q8(cfg_fitq_only, /*e2_q8_built=*/true, /*simd_ok=*/true,
+                                         /*any_e2_offload=*/false, /*any_fitq_offload=*/true);
+        check(!cfg_fitq_only.act_q8 && cfg_fitq_only.act_q8_fitq,
+              "PASS 55.6: FITQ-only model must retain act_q8_fitq=true after MoeStage finalizer");
+
+        vx::offload::CpuLaneConfig cfg_no_e2_build;
+        cfg_no_e2_build.act_q8 = true;
+        cfg_no_e2_build.act_q8_fitq = true;
+        vx::offload::finalize_cpu_act_q8(cfg_no_e2_build, /*e2_q8_built=*/false, /*simd_ok=*/true,
+                                         /*any_e2_offload=*/true, /*any_fitq_offload=*/true);
+        check(!cfg_no_e2_build.act_q8 && cfg_no_e2_build.act_q8_fitq,
+              "PASS 55.6: e2_q8_built=false must only gate E2 act_q8, not FITQ act_q8_fitq");
+
+        vx::offload::CpuLaneConfig cfg_no_simd;
+        cfg_no_simd.act_q8 = true;
+        cfg_no_simd.act_q8_fitq = true;
+        vx::offload::finalize_cpu_act_q8(cfg_no_simd, /*e2_q8_built=*/true, /*simd_ok=*/false,
+                                         /*any_e2_offload=*/true, /*any_fitq_offload=*/true);
+        check(!cfg_no_simd.act_q8 && !cfg_no_simd.act_q8_fitq,
+              "PASS 55.6: simd_ok=false must disable both E2 and FITQ INT8 paths");
+      }
+
+      std::puts("PASS 55 auto RAM-KV rebalance and separated FITQ/E2 CPU INT8 activation gate verified");
     }
 
 #if defined(VX_HAVE_CUDA)

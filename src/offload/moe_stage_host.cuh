@@ -1565,6 +1565,7 @@ namespace vx::offload {
     // CPU lane
     if (!cfg.reproducible && !all_vram_static && !cfg.cpu.p_cpus.empty()) {
       bool any_e2_q8_fmt = false;
+      bool any_fitq_q8_fmt = false;
       for (int l = 0; l < NL; ++l) {
         bool layer_has_offload = cfg.tier != nullptr;
         if (!layer_has_offload) {
@@ -1579,7 +1580,9 @@ namespace vx::offload {
         const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(L[l].t_gu)));
         if (e2_q8_gu(bt, cfg.cpu.act_q8_nl3, cfg.cpu.act_q8_b32) && e2_q8_dn(L[l].t_down)) {
           any_e2_q8_fmt = true;
-          break;
+        }
+        if (fitq_q8_layer(bt, L[l].t_down, H)) {
+          any_fitq_q8_fmt = true;
         }
       }
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1587,10 +1590,9 @@ namespace vx::offload {
 #else
       const bool e2_q8_built = false;
 #endif
-      if (cfg.cpu.act_q8 && (!e2_q8_built || !host_cpu_has_avx2() || !cpu::is_x86_simd(cpu::select_isa()) || !any_e2_q8_fmt)) {
-        cfg.cpu.act_q8 = false;
-      }
-      if (cfg.cpu.act_q8) {
+      const bool simd_ok = host_cpu_has_avx2() && cpu::is_x86_simd(cpu::select_isa());
+      finalize_cpu_act_q8(cfg.cpu, e2_q8_built, simd_ok, any_e2_q8_fmt, any_fitq_q8_fmt);
+      if (cfg.cpu.act_q8 || cfg.cpu.act_q8_fitq) {
         q2_note += ", cpu_act=int8 (lossy)";
       }
       std::vector<LayerFmt> lf(NL);
@@ -1641,6 +1643,7 @@ namespace vx::offload {
       lane->start();
     } else {
       cfg.cpu.act_q8 = false;
+      cfg.cpu.act_q8_fitq = false;
     }
     if (D.dq && !lane) fail("s3: defer_cpu needs the CPU lane (s3:cpus=...)");
     if (prewarm_on()) {
