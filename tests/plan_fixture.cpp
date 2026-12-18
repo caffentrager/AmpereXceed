@@ -6956,6 +6956,31 @@ int main(int argc, char** argv) {
               8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_ko);
           check(vp_ko.head_vocab_rows == 6,
                 "PASS 56.3: make_env_engine_vram_params explicit prefer_en_vocab=false must override VX_LANG_PROFILE=en");
+          // Shared CLI resolver parity (`vx plan`, `vx plan --notice`, `vx serve`)
+          check(vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab honors VX_LANG_PROFILE=en when CLI omitted");
+          check(!vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, "ko-en"),
+                "PASS 56.4: resolve_cli_prefer_en_vocab explicit --lang-profile ko-en overrides env");
+          check(vx::plan::resolve_cli_prefer_en_vocab("auto-en", std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab --lang-guard auto-en resolves EN");
+        }
+        // P1 #4 regression: unified DMTP drafter availability across serve/bench/plan
+        {
+          ScopedEnv env_dr_clr("VX_DRAFTER", nullptr);
+          ScopedEnv env_hm_clr("VX_DFLASH2_HYBRID_MTP", nullptr);
+          check(vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false),
+                "PASS 56.5: embedded MTP makes DMTP drafter usable by default");
+          check(!vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false),
+                "PASS 56.5: model lacking embedded/external MTP disables DMTP in planner and runtime");
+          {
+            ScopedEnv env_hm_off("VX_DFLASH2_HYBRID_MTP", "0");
+            check(!vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false),
+                  "PASS 56.5: VX_DFLASH2_HYBRID_MTP=0 without explicit drafter disables DMTP budgeting");
+            check(vx::spec::dflash2::dmtp_has_usable_drafter(
+                      tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false,
+                      /*has_explicit_drafter_flag=*/true, "@embedded"),
+                  "PASS 56.5: explicit --drafter @embedded still enables DMTP when VX_DFLASH2_HYBRID_MTP=0");
+          }
         }
         std::filesystem::remove_all(tmp_root, ec_rm);
       }

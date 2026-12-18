@@ -2118,7 +2118,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const std::string track_off_s = a.get("track-off", "none");
   const std::string pf_ws_s = a.get("prefill-ws-mb", "");
   const std::string draft_s = a.get("draft", "");
+  const std::string drafter_s = a.get("drafter", "");
   const std::string par_s = a.get("parallel", "");
+  const std::string lg_s = a.get("lang-guard", "");
+  const std::string lp_s = a.get("lang-profile", "");
   plan::CliVramPlanInputs cli_vp{};
   cli_vp.slots = req_slots_hint;
   cli_vp.ctx = req_ctx_hint;
@@ -2129,26 +2132,15 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
   cli_vp.no_drafter = a.has("no-drafter");
   if (a.has("draft")) cli_vp.draft_opt = draft_s;
+  cli_vp.has_drafter_opt = a.has("drafter");
+  cli_vp.drafter_opt = drafter_s;
   cli_vp.parallel_opt = par_s;
   cli_vp.cc_major = min_cc_major;
   cli_vp.cc_minor = min_cc_minor;
   cli_vp.card_devs = plan_devs;
-  {
-    const std::string lg_s = a.has("lang-guard")
-                                 ? a.get("lang-guard")
-                                 : ((std::getenv("VX_LANG_GUARD") && *std::getenv("VX_LANG_GUARD"))
-                                        ? std::string(std::getenv("VX_LANG_GUARD"))
-                                        : std::string("off"));
-    const std::string lp_s = a.has("lang-profile")
-                                 ? a.get("lang-profile")
-                                 : ((std::getenv("VX_LANG_PROFILE") && *std::getenv("VX_LANG_PROFILE"))
-                                        ? std::string(std::getenv("VX_LANG_PROFILE"))
-                                        : std::string());
-    spec::LangGuardMode lg_m = spec::LangGuardMode::Off;
-    spec::LangGuardProfile lg_p = spec::LangGuardProfile::KoEn;
-    spec::parse_lang_guard_spec(lg_s, lp_s, lg_m, lg_p);
-    cli_vp.prefer_en_vocab = (lg_p == spec::LangGuardProfile::En || lg_p == spec::LangGuardProfile::Latin);
-  }
+  cli_vp.prefer_en_vocab = plan::resolve_cli_prefer_en_vocab(
+      a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
+      a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {

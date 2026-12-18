@@ -4351,6 +4351,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       ck.line(dn_rel < 1e-5 && inj_rel < 1e-5 && up_rel < 1e-5,
               std::format("pf-hc-ext-cache norm_f16 -> down(EPI_SILU_DIV4) -> inject -> up rel L2: dn={:.2e} inj={:.2e} up={:.2e}",
                           dn_rel, inj_rel, up_rel));
+    } else {
+      std::puts("skip pf-hc-ext-cache (cuBLAS unavailable or disabled)");
     }
   }
   check_tc2_16816(ck, device, timing);

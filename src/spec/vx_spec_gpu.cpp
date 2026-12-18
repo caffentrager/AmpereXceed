@@ -2101,24 +2101,18 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
     bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
     const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
-    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
-      bool has_dmtp_dr = false;
-      if (!has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
-        if (const char* ed = std::getenv("VX_DRAFTER"); ed && *ed) {
-          const std::string_view ev(ed);
-          has_dmtp_dr = (ev == "@embedded" || ev == "embedded") ? mb.has_embedded_mtp : !pick_existing({ed}).empty();
-        } else {
-          has_dmtp_dr = !resolve_auto_drafter_spec().empty();
-        }
-      }
-      if (!has_dmtp_dr) {
+    if (d2_is_dmtp_spec) {
+      const bool allow_auto_dr = !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none";
+      if (!dflash2::dmtp_has_usable_drafter(
+              model_dir, mb.has_embedded_mtp, is_flash_next,
+              has(o, "drafter"), s.sc.drafter, allow_auto_dr, /*require_min_size_and_magic=*/false)) {
         s.sc.allow_dflash2 = false;
         d2_on_spec = false;
       }
     }
     const bool d2_hybrid_spec = [&] {
       const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
-      if (e && *e) return std::atoi(e) != 0;
+      if (e && *e) return std::atoi(e) > 0;
       return d2_is_dmtp_spec;
     }();
     bool d2_can_attach_spec = !has(o, "stages");

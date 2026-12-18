@@ -748,6 +748,17 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.allow_dflash2 =
       allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
       !sel.require_batch_invariance && !sel.verify;
+  if (opts.allow_dflash2) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+        d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
+      const std::filesystem::path model_dir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      if (!spec::dflash2::dmtp_has_usable_drafter(model_dir, mb.has_embedded_mtp, is_fn)) {
+        opts.allow_dflash2 = false;
+      }
+    }
+  }
   opts.prefer_en_vocab = prefer_en_vocab;
   opts.planned_stage_devs = card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);

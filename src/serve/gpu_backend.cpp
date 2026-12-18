@@ -466,17 +466,6 @@ class GpuBackend final : public Backend {
     const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
     const std::filesystem::path gguf_dir_d2 =
         mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
-    auto is_valid_drafter_file_early = [](const std::filesystem::path& p) -> bool {
-      std::error_code ec;
-      if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return false;
-      const uint64_t fsz = std::filesystem::file_size(p, ec);
-      if (ec || fsz < (64ULL << 20)) return false;
-      std::ifstream in(p, std::ios::binary);
-      char magic[4] = {0, 0, 0, 0};
-      if (!in.read(magic, 4)) return false;
-      return (magic[0] == 'V' && magic[1] == 'X') ||
-             (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
-    };
     const bool is_flash_next_early = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
@@ -486,23 +475,11 @@ class GpuBackend final : public Backend {
         !c.sel.require_batch_invariance && !c.sel.verify;
     bool d2_policy_ok = draft_enabled_opt && d2_mode_ok;
     if (d2_policy_ok && d2_build_live && d2_env && !d2_env->empty() && spec::dflash2::checkpoint_is_dmtp(*d2_env)) {
-      bool has_dmtp_drafter = !get(o, "drafter", "").empty();
-      if (!has_dmtp_drafter && !o.count("drafter") && !o.count("arm")) {
-        if (const char* env_dr = std::getenv("VX_DRAFTER"); env_dr && *env_dr) {
-          const std::string_view ev(env_dr);
-          has_dmtp_drafter = (ev == "@embedded" || ev == "embedded")
-                                 ? mb.has_embedded_mtp
-                                 : is_valid_drafter_file_early(utf8_path(env_dr));
-        } else if (mb.has_embedded_mtp) {
-          has_dmtp_drafter = true;
-        } else if (!gguf_dir_d2.empty()) {
-          has_dmtp_drafter = is_valid_drafter_file_early(gguf_dir_d2 / "mtp.vxd") ||
-                             (is_flash_next_early &&
-                              (is_valid_drafter_file_early(gguf_dir_d2 / "qwen38fn_mtp.vxd") ||
-                               is_valid_drafter_file_early(gguf_dir_d2 / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd")));
-        }
+      if (!spec::dflash2::dmtp_has_usable_drafter(
+              gguf_dir_d2, mb.has_embedded_mtp, is_flash_next_early,
+              o.count("drafter") > 0, get(o, "drafter", ""), !o.count("arm"))) {
+        d2_policy_ok = false;
       }
-      if (!has_dmtp_drafter) d2_policy_ok = false;
     }
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
     const bool allow_d2_env = d2_build_live && d2_policy_ok;
@@ -1814,13 +1791,17 @@ class GpuBackend final : public Backend {
             ko_en_cfg_ = spec::KoEnPenaltyConfig{};
           }
         }
-        if (ko_en_cfg_.enabled && lg_mask_.has_en_soft()) {
+        if (lg_mask_.has_en_soft()) {
+          // Upload soft mask whenever built so per-request `vx_ko_en_penalty` overrides apply consistently
+          // across both token 0 and subsequent GPU decode steps (slot code gates active penalty strength).
           sc.lang_guard_en_soft_bits = lg_mask_.en_soft_bits;
-          std::fprintf(stderr,
-                       "[vx serve] ko-en-penalty=%s (%.2f on %d/%d Latin prose tokens, %s)\n",
-                       ko_en_cfg_.force ? "force" : "auto",
-                       ko_en_cfg_.penalty, lg_mask_.n_en_soft, lg_mask_.vocab,
-                       ko_en_cfg_.force ? "all requests" : "Korean conversations only");
+          if (ko_en_cfg_.enabled) {
+            std::fprintf(stderr,
+                         "[vx serve] ko-en-penalty=%s (%.2f on %d/%d Latin prose tokens, %s)\n",
+                         ko_en_cfg_.force ? "force" : "auto",
+                         ko_en_cfg_.penalty, lg_mask_.n_en_soft, lg_mask_.vocab,
+                         ko_en_cfg_.force ? "all requests" : "Korean conversations only");
+          }
         }
       }
       has_lang_guard_engine_ = !sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty();

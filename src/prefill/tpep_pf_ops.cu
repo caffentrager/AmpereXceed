@@ -6193,7 +6193,14 @@ void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok,
 
 bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_out, double* up_rel_out) {
   if (dev < 0 || dev >= 64) return false;
-  if (!pf_tpep_cublas_api_ok()) return false;
+  if (!pf_tpep_cublas_api_ok() || pf_tpep_device_shared(dev)) return false;
+  struct ActiveGuard {
+    int dev;
+    bool prev;
+    ~ActiveGuard() { pf_tpep_cublas_set_active(dev, prev); }
+  } active_guard{dev, pf_tpep_cublas_is_tpep_active(dev)};
+  pf_tpep_cublas_set_active(dev, true);
+  if (!pf_tpep_cublas_enabled(false)) return false;
   const int n_tok = 16, K = 256, M_dn = 32, M_inj = 4, M_up = 256;
   const size_t w_max = static_cast<size_t>(M_up) * static_cast<size_t>(K);
   const size_t x_max = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
@@ -6222,8 +6229,24 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
   float *d_x32 = nullptr, *d_dn_ref = nullptr, *d_inj_ref = nullptr, *d_up_ref = nullptr;
   float *d_dn_got = nullptr, *d_inj_got = nullptr, *d_up_got = nullptr;
   __half *d_x16 = nullptr, *d_wdn = nullptr, *d_winj = nullptr, *d_wup = nullptr;
+  auto cleanup = [&]() {
+    pf_tpep_cublas_invalidate_x(dev);
+    if (d_x32) cudaFree(d_x32);
+    if (d_x16) cudaFree(d_x16);
+    if (d_wdn) cudaFree(d_wdn);
+    if (d_winj) cudaFree(d_winj);
+    if (d_wup) cudaFree(d_wup);
+    if (d_dn_ref) cudaFree(d_dn_ref);
+    if (d_inj_ref) cudaFree(d_inj_ref);
+    if (d_up_ref) cudaFree(d_up_ref);
+    if (d_dn_got) cudaFree(d_dn_got);
+    if (d_inj_got) cudaFree(d_inj_got);
+    if (d_up_got) cudaFree(d_up_got);
+  };
   VX_CK(cudaMalloc(&d_x32, h_x32.size() * sizeof(float)));
-  VX_CK(cudaMalloc(&d_x16, h_x16.size() * sizeof(__half)));
+  // Match real `normed` buffer allocation size (FP32 capacity) so even a regression cache-miss cannot read OOB.
+  VX_CK(cudaMalloc(&d_x16, h_x16.size() * sizeof(float)));
+  VX_CK(cudaMemset(d_x16, 0, h_x16.size() * sizeof(float)));
   VX_CK(cudaMalloc(&d_wdn, h_wdn.size() * sizeof(__half)));
   VX_CK(cudaMalloc(&d_winj, h_winj.size() * sizeof(__half)));
   VX_CK(cudaMalloc(&d_wup, h_wup.size() * sizeof(__half)));
@@ -6239,10 +6262,12 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
   VX_CK(cudaMemcpy(d_winj, h_winj.data(), h_winj.size() * sizeof(__half), cudaMemcpyHostToDevice));
   VX_CK(cudaMemcpy(d_wup, h_wup.data(), h_wup.size() * sizeof(__half), cudaMemcpyHostToDevice));
 
-  auto run_seq = [&](const float* raw_x, bool bind_ext, float* y_dn, float* y_inj, float* y_up) {
+  auto run_seq = [&](const float* raw_x, bool bind_ext, float* y_dn, float* y_inj, float* y_up) -> bool {
     pf_tpep_cublas_invalidate_x(dev);
     if (bind_ext) {
-      (void)pf_tpep_cublas_register_xhi_ext(dev, raw_x, d_x16, K, n_tok, K, nullptr);
+      if (!pf_tpep_cublas_register_xhi_ext(dev, raw_x, d_x16, K, n_tok, K, nullptr)) return false;
+      std::lock_guard<std::mutex> lk(D.op_mu);
+      if (D.x_hi_ext != d_x16 || D.last_raw_x != raw_x) return false;
     }
     PfGemmArgs ad{};
     ad.M = M_dn; ad.K = K; ad.n_tok = n_tok; ad.raw_x = raw_x; ad.raw_ldx = K; ad.y = y_dn; ad.ldy = M_dn;
@@ -6258,11 +6283,14 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
     au.M = M_up; au.K = M_dn; au.n_tok = n_tok; au.raw_x = y_dn; au.raw_ldx = M_dn; au.y = y_up; au.ldy = M_up;
     au.epi = EPI_NONE;
     pf_tpep_cublas_prepare_x_and_gemm(D, au, d_wup, false, nullptr, 1.0f, false);
+    return true;
   };
-  run_seq(d_x32, false, d_dn_ref, d_inj_ref, d_up_ref);
-  run_seq(reinterpret_cast<const float*>(d_x16), true, d_dn_got, d_inj_got, d_up_got);
+  if (!run_seq(d_x32, false, d_dn_ref, d_inj_ref, d_up_ref) ||
+      !run_seq(reinterpret_cast<const float*>(d_x16), true, d_dn_got, d_inj_got, d_up_got)) {
+    cleanup();
+    return false;
+  }
   VX_CK(cudaDeviceSynchronize());
-  pf_tpep_cublas_invalidate_x(dev);
 
   auto rel_l2 = [](const float* d_a, const float* d_b, size_t n) -> double {
     std::vector<float> a(n), b(n);
@@ -6280,9 +6308,7 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
   if (inj_rel_out) *inj_rel_out = rel_l2(d_inj_got, d_inj_ref, static_cast<size_t>(n_tok) * M_inj);
   if (up_rel_out) *up_rel_out = rel_l2(d_up_got, d_up_ref, static_cast<size_t>(n_tok) * M_up);
 
-  cudaFree(d_x32); cudaFree(d_x16); cudaFree(d_wdn); cudaFree(d_winj); cudaFree(d_wup);
-  cudaFree(d_dn_ref); cudaFree(d_inj_ref); cudaFree(d_up_ref);
-  cudaFree(d_dn_got); cudaFree(d_inj_got); cudaFree(d_up_got);
+  cleanup();
   return true;
 }
 

@@ -18,7 +18,10 @@
 #include "kern/registry.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dmtp_policy.h"
+#include "spec/lang_guard.h"
 
 namespace vx::plan {
 
@@ -273,12 +276,31 @@ struct CliVramPlanInputs {
   std::optional<std::string_view> prefill_ws_mb_opt{};
   bool no_drafter = false;
   std::optional<std::string_view> draft_opt{};
+  bool has_drafter_opt = false;
+  std::string_view drafter_opt{};
   std::string_view parallel_opt{};
   int cc_major = 8;
   int cc_minor = 0;
   std::vector<int> card_devs{};
   std::optional<bool> prefer_en_vocab{};
 };
+
+// Shared CLI + env language-profile resolution for `vx plan`, `vx plan --notice`, and `vx serve`
+// so EN-64K vs 128K DFlash2 vocab selection matches identically across all entry points.
+inline bool resolve_cli_prefer_en_vocab(std::optional<std::string_view> lang_guard_opt,
+                                        std::optional<std::string_view> lang_profile_opt) {
+  std::string lg_s;
+  if (lang_guard_opt.has_value()) lg_s.assign(*lang_guard_opt);
+  else if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_s = elg;
+  else lg_s = "off";
+  std::string lp_s;
+  if (lang_profile_opt.has_value()) lp_s.assign(*lang_profile_opt);
+  else if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_s = elp;
+  spec::LangGuardMode lg_m = spec::LangGuardMode::Off;
+  spec::LangGuardProfile lg_p = spec::LangGuardProfile::KoEn;
+  spec::parse_lang_guard_spec(lg_s, lp_s, lg_m, lg_p);
+  return (lg_p == spec::LangGuardProfile::En || lg_p == spec::LangGuardProfile::Latin);
+}
 
 // Unified CLI entry point shared by both `vx plan` and `vx plan --notice`.
 // Validates --prefill-ws-mb and --draft identically to gpu_backend, forwards --parallel tp_ep,
@@ -322,6 +344,18 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.kv_explicit = rkv.is_explicit;
   opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
                        !sel.require_batch_invariance && !sel.verify;
+  if (opts.allow_dflash2) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+        d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
+      const std::filesystem::path model_dir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      if (!spec::dflash2::dmtp_has_usable_drafter(
+              model_dir, mb.has_embedded_mtp, is_fn, cli_in.has_drafter_opt, cli_in.drafter_opt)) {
+        opts.allow_dflash2 = false;
+      }
+    }
+  }
   opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);

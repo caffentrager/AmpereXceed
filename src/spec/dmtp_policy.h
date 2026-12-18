@@ -668,6 +668,62 @@ inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
   return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
 }
 
+// Shared native-MTP drafter file validation and DMTP attachment eligibility across serve, bench, and plan
+// so initial VRAM/KV budgeting and runtime loading always agree.
+inline bool is_valid_mtp_drafter_file(const std::filesystem::path& p, bool require_min_size_and_magic = true) {
+  std::error_code ec;
+  if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return false;
+  if (!require_min_size_and_magic) return true;
+  const uint64_t fsz = std::filesystem::file_size(p, ec);
+  if (ec || fsz < (64ULL << 20)) return false;
+  std::ifstream in(p, std::ios::binary);
+  char magic[4] = {0, 0, 0, 0};
+  if (!in.read(magic, 4)) return false;
+  return (magic[0] == 'V' && magic[1] == 'X') ||
+         (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
+}
+
+inline std::string resolve_auto_mtp_drafter_path(const std::filesystem::path& model_dir,
+                                                 bool has_embedded_mtp,
+                                                 bool is_flash_next,
+                                                 bool require_min_size_and_magic = true) {
+  if (has_embedded_mtp) return "@embedded";
+  if (model_dir.empty()) return "";
+  std::vector<std::filesystem::path> cands = {model_dir / "mtp.vxd"};
+  if (is_flash_next) {
+    cands.push_back(model_dir / "qwen38fn_mtp.vxd");
+    cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
+  }
+  for (const auto& p : cands) {
+    if (is_valid_mtp_drafter_file(p, require_min_size_and_magic)) {
+      return vx::platform::path_to_utf8(p);
+    }
+  }
+  return "";
+}
+
+inline bool dmtp_has_usable_drafter(const std::filesystem::path& model_dir,
+                                    bool has_embedded_mtp,
+                                    bool is_flash_next,
+                                    bool has_explicit_drafter_flag = false,
+                                    std::string_view explicit_drafter_val = {},
+                                    bool allow_auto_drafter = true,
+                                    bool require_min_size_and_magic = true) {
+  if (has_explicit_drafter_flag) return !explicit_drafter_val.empty();
+  if (!allow_auto_drafter) return false;
+  if (const auto ed = vx::platform::env_utf8("VX_DRAFTER"); ed && !ed->empty()) {
+    const std::string_view ev(*ed);
+    if (ev == "@embedded" || ev == "embedded") return has_embedded_mtp;
+    return is_valid_mtp_drafter_file(vx::platform::utf8_path(ev), require_min_size_and_magic);
+  }
+  // Explicit VX_DFLASH2_HYBRID_MTP=0 disables automatic hybrid MTP attachment (standalone mode),
+  // leaving sc.drafter empty so a DMTP checkpoint cannot attach without an explicit drafter.
+  if (const char* hm = std::getenv("VX_DFLASH2_HYBRID_MTP"); hm && *hm && std::atoi(hm) <= 0) {
+    return false;
+  }
+  return !resolve_auto_mtp_drafter_path(model_dir, has_embedded_mtp, is_flash_next, require_min_size_and_magic).empty();
+}
+
 // Parses and validates a compact output-vocab file (.txt or .bin) against [0, active_vocab).
 // Shared by CUDA loader (`dflash2_engine.cuh`) and host regression tests.
 inline std::vector<int32_t> load_compact_vocab_ids(const std::string& vocab_file, int active_vocab,
