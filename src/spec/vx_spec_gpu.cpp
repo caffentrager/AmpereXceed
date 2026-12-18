@@ -273,8 +273,15 @@ void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, S
   if (bm_path.empty()) {
     if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
   }
-  s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size)
-                               : build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
+  if (!bm_path.empty()) {
+    s.lg_mask = load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size, s.lg_profile);
+    if (!populate_lang_guard_aux_from_gguf(s.lg_mask, mf, vocab_size, s.lg_profile)) {
+      std::fprintf(stderr,
+                   "vx-spec: note: GGUF lacks tokenizer.ggml.tokens; --ban-mask auto mode uses raw ban bits without role/punct/hangul heuristics\n");
+    }
+  } else {
+    s.lg_mask = build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
+  }
   s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
   std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
               lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
@@ -2029,7 +2036,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     fail("bench --no-prefill requires --prefill-route certain (registered S4 hooks remain active)");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
   init_lang_guard(mf, mb.hp.n_vocab, o, s);
-  if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.verify) {
+  if ((s.cfg.sel.mode == kern::Mode::Default || s.cfg.sel.lossless_preset) && !s.cfg.sel.verify) {
     namespace fs = std::filesystem;
     const fs::path mp(pos[0]);
     const fs::path model_dir = mp.parent_path();
@@ -2079,9 +2086,36 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
       s.sc.allow_dflash2 = false;
     }
+    auto resolve_auto_drafter_spec = [&]() -> std::string {
+      if (mb.has_embedded_mtp) return "@embedded";
+      std::vector<std::string> d_cands;
+      if (!model_dir.empty()) {
+        d_cands.push_back((model_dir / "mtp.vxd").string());
+        if (is_flash_next) {
+          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
+          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        }
+      }
+      return pick_existing(d_cands);
+    };
     const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
-    const bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
     const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
+      bool has_dmtp_dr = false;
+      if (!has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
+        if (const char* ed = std::getenv("VX_DRAFTER"); ed && *ed) {
+          const std::string_view ev(ed);
+          has_dmtp_dr = (ev == "@embedded" || ev == "embedded") ? mb.has_embedded_mtp : !pick_existing({ed}).empty();
+        } else {
+          has_dmtp_dr = !resolve_auto_drafter_spec().empty();
+        }
+      }
+      if (!has_dmtp_dr) {
+        s.sc.allow_dflash2 = false;
+        d2_on_spec = false;
+      }
+    }
     const bool d2_hybrid_spec = [&] {
       const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
       if (e && *e) return std::atoi(e) != 0;
@@ -2108,18 +2142,6 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
     }
     const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
-    auto resolve_auto_drafter_spec = [&]() -> std::string {
-      if (mb.has_embedded_mtp) return "@embedded";
-      std::vector<std::string> d_cands;
-      if (!model_dir.empty()) {
-        d_cands.push_back((model_dir / "mtp.vxd").string());
-        if (is_flash_next) {
-          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
-          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
-        }
-      }
-      return pick_existing(d_cands);
-    };
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {

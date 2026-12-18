@@ -3089,6 +3089,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
         D.x_lo = nullptr;
         D.xlo_cap = 0;
         D.last_raw_x = nullptr;
+        D.x_hi_ext = nullptr;
         cudaMemGetInfo(&free_b, &tot_b);
       }
       if (free_b >= req_b + kGuardB) {
@@ -3098,6 +3099,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
           D.x_lo = nl;
           D.xlo_cap = req_e;
           D.last_raw_x = nullptr;
+          D.x_hi_ext = nullptr;
         } else {
           (void)cudaGetLastError();
         }
@@ -3526,7 +3528,8 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
   }
   if (a.epi != EPI_NONE && c_type == TpCublasApi::R_32F) {
     const size_t tot = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.M);
-    if (a.epi == EPI_SILU_DIV4 && !hilo && a.ldy == a.M && (a.M & 3) == 0 &&
+    if (a.epi == EPI_SILU_DIV4 && !hilo && !ext_hit && D.x_hi_ext == nullptr &&
+        a.ldy == a.M && (a.M & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(a.y) & 15u) == 0u &&
         D.x_hi != nullptr && D.x_cap >= tot && a.y != D.last_raw_x) {
       const size_t tot4 = tot >> 2;
@@ -4219,6 +4222,7 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
       x_hi_out = D.x_hi;
       x_lo_out = hilo ? D.x_lo : nullptr;
       D.last_raw_x = mixed;
+      D.x_hi_ext = nullptr;
       D.last_ldx = view.H;
       D.last_K = view.H;
       D.last_n = n;
@@ -4226,6 +4230,7 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
       D.last_stream = s;
     } else {
       D.last_raw_x = nullptr;
+      D.x_hi_ext = nullptr;
     }
   }
   if (view.host_mode != 0 && view.host_barrier_fn) {
@@ -4241,6 +4246,7 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
       if (CD.x_hi && CD.x_cap >= static_cast<size_t>(n) * static_cast<size_t>(view.H)) {
         f16_stage = CD.x_hi;
         CD.last_raw_x = nullptr;
+        CD.x_hi_ext = nullptr;
       }
     }
     const bool can_pipe = (D != nullptr) && (!fp16_w || f16_stage != nullptr);
@@ -4400,6 +4406,7 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
       if (CD.x_hi && CD.x_cap >= static_cast<size_t>(n) * static_cast<size_t>(view.H)) {
         f16_stage = CD.x_hi;
         CD.last_raw_x = nullptr;
+        CD.x_hi_ext = nullptr;
       }
     }
     const bool can_pipe = (D != nullptr) && (!fp16_w || f16_stage != nullptr);
@@ -6182,6 +6189,101 @@ void pf_ampere_fitq_cublas_to_yfx(int dev, int n_f, int k_keep, const float* wts
 void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s) {
   (void)pf_tpep_cublas_register_xhi_ext(dev, normed, const_cast<__half*>(reinterpret_cast<const __half*>(normed)),
                                         HCH, n_tok, HCH, s);
+}
+
+bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_out, double* up_rel_out) {
+  if (dev < 0 || dev >= 64) return false;
+  if (!pf_tpep_cublas_api_ok()) return false;
+  const int n_tok = 16, K = 256, M_dn = 32, M_inj = 4, M_up = 256;
+  const size_t w_max = static_cast<size_t>(M_up) * static_cast<size_t>(K);
+  const size_t x_max = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
+  auto& D = g_cublas_dev[dev];
+  {
+    std::lock_guard<std::mutex> lk(D.op_mu);
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, w_max, x_max, false, nullptr)) return false;
+  }
+  auto make_f16_vec = [](size_t n, uint32_t seed, float scale) {
+    std::vector<__half> v(n);
+    uint32_t st = seed;
+    for (size_t i = 0; i < n; ++i) {
+      st = st * 1664525u + 1013904223u;
+      const float r = (static_cast<float>((st >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+      v[i] = __float2half_rn(r);
+    }
+    return v;
+  };
+  const std::vector<__half> h_x16 = make_f16_vec(static_cast<size_t>(n_tok) * K, 0x11223344u, 1.25f);
+  std::vector<float> h_x32(h_x16.size());
+  for (size_t i = 0; i < h_x16.size(); ++i) h_x32[i] = __half2float(h_x16[i]);
+  const std::vector<__half> h_wdn = make_f16_vec(static_cast<size_t>(M_dn) * K, 0x22334455u, 0.25f);
+  const std::vector<__half> h_winj = make_f16_vec(static_cast<size_t>(M_inj) * K, 0x33445566u, 0.25f);
+  const std::vector<__half> h_wup = make_f16_vec(static_cast<size_t>(M_up) * M_dn, 0x44556677u, 0.25f);
+
+  float *d_x32 = nullptr, *d_dn_ref = nullptr, *d_inj_ref = nullptr, *d_up_ref = nullptr;
+  float *d_dn_got = nullptr, *d_inj_got = nullptr, *d_up_got = nullptr;
+  __half *d_x16 = nullptr, *d_wdn = nullptr, *d_winj = nullptr, *d_wup = nullptr;
+  VX_CK(cudaMalloc(&d_x32, h_x32.size() * sizeof(float)));
+  VX_CK(cudaMalloc(&d_x16, h_x16.size() * sizeof(__half)));
+  VX_CK(cudaMalloc(&d_wdn, h_wdn.size() * sizeof(__half)));
+  VX_CK(cudaMalloc(&d_winj, h_winj.size() * sizeof(__half)));
+  VX_CK(cudaMalloc(&d_wup, h_wup.size() * sizeof(__half)));
+  VX_CK(cudaMalloc(&d_dn_ref, static_cast<size_t>(n_tok) * M_dn * sizeof(float)));
+  VX_CK(cudaMalloc(&d_inj_ref, static_cast<size_t>(n_tok) * M_inj * sizeof(float)));
+  VX_CK(cudaMalloc(&d_up_ref, static_cast<size_t>(n_tok) * M_up * sizeof(float)));
+  VX_CK(cudaMalloc(&d_dn_got, static_cast<size_t>(n_tok) * M_dn * sizeof(float)));
+  VX_CK(cudaMalloc(&d_inj_got, static_cast<size_t>(n_tok) * M_inj * sizeof(float)));
+  VX_CK(cudaMalloc(&d_up_got, static_cast<size_t>(n_tok) * M_up * sizeof(float)));
+  VX_CK(cudaMemcpy(d_x32, h_x32.data(), h_x32.size() * sizeof(float), cudaMemcpyHostToDevice));
+  VX_CK(cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * sizeof(__half), cudaMemcpyHostToDevice));
+  VX_CK(cudaMemcpy(d_wdn, h_wdn.data(), h_wdn.size() * sizeof(__half), cudaMemcpyHostToDevice));
+  VX_CK(cudaMemcpy(d_winj, h_winj.data(), h_winj.size() * sizeof(__half), cudaMemcpyHostToDevice));
+  VX_CK(cudaMemcpy(d_wup, h_wup.data(), h_wup.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+  auto run_seq = [&](const float* raw_x, bool bind_ext, float* y_dn, float* y_inj, float* y_up) {
+    pf_tpep_cublas_invalidate_x(dev);
+    if (bind_ext) {
+      (void)pf_tpep_cublas_register_xhi_ext(dev, raw_x, d_x16, K, n_tok, K, nullptr);
+    }
+    PfGemmArgs ad{};
+    ad.M = M_dn; ad.K = K; ad.n_tok = n_tok; ad.raw_x = raw_x; ad.raw_ldx = K; ad.y = y_dn; ad.ldy = M_dn;
+    ad.epi = EPI_SILU_DIV4;
+    pf_tpep_cublas_prepare_x_and_gemm(D, ad, d_wdn, false, nullptr, 1.0f, false);
+
+    PfGemmArgs ai{};
+    ai.M = M_inj; ai.K = K; ai.n_tok = n_tok; ai.raw_x = raw_x; ai.raw_ldx = K; ai.y = y_inj; ai.ldy = M_inj;
+    ai.epi = EPI_2SIGMOID_DIV4;
+    pf_tpep_cublas_prepare_x_and_gemm(D, ai, d_winj, false, nullptr, 1.0f, false);
+
+    PfGemmArgs au{};
+    au.M = M_up; au.K = M_dn; au.n_tok = n_tok; au.raw_x = y_dn; au.raw_ldx = M_dn; au.y = y_up; au.ldy = M_up;
+    au.epi = EPI_NONE;
+    pf_tpep_cublas_prepare_x_and_gemm(D, au, d_wup, false, nullptr, 1.0f, false);
+  };
+  run_seq(d_x32, false, d_dn_ref, d_inj_ref, d_up_ref);
+  run_seq(reinterpret_cast<const float*>(d_x16), true, d_dn_got, d_inj_got, d_up_got);
+  VX_CK(cudaDeviceSynchronize());
+  pf_tpep_cublas_invalidate_x(dev);
+
+  auto rel_l2 = [](const float* d_a, const float* d_b, size_t n) -> double {
+    std::vector<float> a(n), b(n);
+    VX_CK(cudaMemcpy(a.data(), d_a, n * sizeof(float), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(b.data(), d_b, n * sizeof(float), cudaMemcpyDeviceToHost));
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+      num += diff * diff;
+      den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return std::sqrt(num / std::max(den, 1e-30));
+  };
+  if (down_rel_out) *down_rel_out = rel_l2(d_dn_got, d_dn_ref, static_cast<size_t>(n_tok) * M_dn);
+  if (inj_rel_out) *inj_rel_out = rel_l2(d_inj_got, d_inj_ref, static_cast<size_t>(n_tok) * M_inj);
+  if (up_rel_out) *up_rel_out = rel_l2(d_up_got, d_up_ref, static_cast<size_t>(n_tok) * M_up);
+
+  cudaFree(d_x32); cudaFree(d_x16); cudaFree(d_wdn); cudaFree(d_winj); cudaFree(d_wup);
+  cudaFree(d_dn_ref); cudaFree(d_inj_ref); cudaFree(d_up_ref);
+  cudaFree(d_dn_got); cudaFree(d_inj_got); cudaFree(d_up_got);
+  return true;
 }
 
 void pf_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* hyper, const float* w,

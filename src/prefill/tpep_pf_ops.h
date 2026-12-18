@@ -72,6 +72,8 @@ bool pf_tpep_device_shared(int dev);
 bool pf_tpep_can_hc_f16_io(int dev, int n_tok, int K, int up_k, size_t max_w_elems,
                            bool down_native_ok, bool up_native_ok, bool all_cublas_ok, cudaStream_t s);
 void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s);
+// Synthetic GPU regression test verifying external FP16 x_hi_ext preservation across down(EPI_SILU_DIV4)->inject->up.
+bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_out, double* up_rel_out);
 bool pf_tpep_f32_pair_f16x(int dev, const uint8_t* w1, int64_t rb1, const uint8_t* w2, int64_t rb2,
                            const float* raw_x, int64_t raw_ldx, int n_tok, int M, int K,
                            float* y1, int64_t ldy1, float* y2, int64_t ldy2, cudaStream_t s);

@@ -463,20 +463,53 @@ class GpuBackend final : public Backend {
     spec::parse_lang_guard_spec(lg_opt_early, lp_opt_early, lg_mode_early, lg_profile_early);
     const bool prefer_en_vocab_early =
         (lg_profile_early == spec::LangGuardProfile::En || lg_profile_early == spec::LangGuardProfile::Latin);
+    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+    const std::filesystem::path gguf_dir_d2 =
+        mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+    auto is_valid_drafter_file_early = [](const std::filesystem::path& p) -> bool {
+      std::error_code ec;
+      if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return false;
+      const uint64_t fsz = std::filesystem::file_size(p, ec);
+      if (ec || fsz < (64ULL << 20)) return false;
+      std::ifstream in(p, std::ios::binary);
+      char magic[4] = {0, 0, 0, 0};
+      if (!in.read(magic, 4)) return false;
+      return (magic[0] == 'V' && magic[1] == 'X') ||
+             (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
+    };
+    const bool is_flash_next_early = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
     const bool draft_enabled_opt = !o.count("no-drafter") && (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
-    const bool d2_policy_ok =
-        draft_enabled_opt &&
+    const bool d2_mode_ok =
         (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
         !c.sel.require_batch_invariance && !c.sel.verify;
+    bool d2_policy_ok = draft_enabled_opt && d2_mode_ok;
+    if (d2_policy_ok && d2_build_live && d2_env && !d2_env->empty() && spec::dflash2::checkpoint_is_dmtp(*d2_env)) {
+      bool has_dmtp_drafter = !get(o, "drafter", "").empty();
+      if (!has_dmtp_drafter && !o.count("drafter") && !o.count("arm")) {
+        if (const char* env_dr = std::getenv("VX_DRAFTER"); env_dr && *env_dr) {
+          const std::string_view ev(env_dr);
+          has_dmtp_drafter = (ev == "@embedded" || ev == "embedded")
+                                 ? mb.has_embedded_mtp
+                                 : is_valid_drafter_file_early(utf8_path(env_dr));
+        } else if (mb.has_embedded_mtp) {
+          has_dmtp_drafter = true;
+        } else if (!gguf_dir_d2.empty()) {
+          has_dmtp_drafter = is_valid_drafter_file_early(gguf_dir_d2 / "mtp.vxd") ||
+                             (is_flash_next_early &&
+                              (is_valid_drafter_file_early(gguf_dir_d2 / "qwen38fn_mtp.vxd") ||
+                               is_valid_drafter_file_early(gguf_dir_d2 / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd")));
+        }
+      }
+      if (!has_dmtp_drafter) d2_policy_ok = false;
+    }
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
     const bool allow_d2_env = d2_build_live && d2_policy_ok;
     if (allow_d2_env) {
       dflash2_pin_.dev = spec::dflash2::acquire_replica_draft_device();
     }
     spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
-    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
     const auto* emb_t_d2 = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
     const int emb_type_d2 = emb_t_d2 ? static_cast<int>(emb_t_d2->type) : 8;
     const uint64_t emb_rows_d2 = (emb_t_d2 && emb_t_d2->shape.size() >= 2) ? emb_t_d2->shape[1] : 0ULL;
@@ -484,8 +517,6 @@ class GpuBackend final : public Backend {
                          : (mf.tensor("output") ? mf.tensor("output") : emb_t_d2);
     const int out_type_d2 = out_t_d2 ? static_cast<int>(out_t_d2->type) : emb_type_d2;
     const uint64_t out_rows_d2 = (out_t_d2 && out_t_d2->shape.size() >= 2) ? out_t_d2->shape[1] : 0ULL;
-    const std::filesystem::path gguf_dir_d2 =
-        mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     auto cc_major_for_dev = [&](int dev_idx, int fallback = 8) -> int {
       const auto itc = cc_major_by_dev.find(dev_idx);
       if (itc != cc_major_by_dev.end() && itc->second > 0) return itc->second;
@@ -992,6 +1023,7 @@ class GpuBackend final : public Backend {
           pre_opts["vx_quiet_preselect"] = "1";
           spec::SpecConfig sc_pre;
           sc_pre.allow_dflash2 = allow_d2_env;
+          sc_pre.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
           sc_pre.max_rows = std::max(40, c_pre.max_rows);
           sc_pre.max_req = pre_slots;
           sc_pre.max_save = parse_strict_int(get(o, "max-save", "24"), "--max-save");
@@ -1090,6 +1122,7 @@ class GpuBackend final : public Backend {
                                                             : default_engine_max_rows(true, min_stage_tier_vram, slots));
             spec::SpecConfig sc_pre_exp;
             sc_pre_exp.allow_dflash2 = allow_d2_env;
+            sc_pre_exp.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
             sc_pre_exp.max_rows = std::max(40, c_pre_exp.max_rows);
             sc_pre_exp.max_req = slots;
             sc_pre_exp.max_save = parse_strict_int(get(o, "max-save", "24"), "--max-save");
@@ -1262,6 +1295,7 @@ class GpuBackend final : public Backend {
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
     sc.allow_dflash2 = allow_d2_session;
+    sc.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
     sc.auto_max_rows = !explicit_rows;
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
     const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
@@ -1356,7 +1390,7 @@ class GpuBackend final : public Backend {
       sc.draft_with_main_head = true;  // M6.2: share target lm_head (0 B vs 147 MB duplicate Q8_0 head, exact 248K T1 vocab)
     }
     bool drafter_was_auto = false;
-    if (c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm")) {
+    if (d2_mode_ok && !o.count("arm")) {
       namespace fs = std::filesystem;
       const fs::path model_dir = mf.shards().empty() ? fs::path() : mf.shards().front().path.parent_path();
       auto pick_existing = [](const std::vector<fs::path>& cands) -> std::string {
@@ -1757,10 +1791,14 @@ class GpuBackend final : public Backend {
           if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
         }
         if (lg_mode_ != spec::LangGuardMode::Off) {
-          lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), mb.hp.n_vocab)
-                                      : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab, lg_profile);
-          if (!bm_path.empty() && ko_en_cfg_.enabled) {
-            spec::populate_en_soft_from_gguf(lg_mask_, mf, mb.hp.n_vocab);
+          if (!bm_path.empty()) {
+            lg_mask_ = spec::load_lang_guard_mask_file(utf8_path(bm_path), mb.hp.n_vocab, lg_profile);
+            if (!spec::populate_lang_guard_aux_from_gguf(lg_mask_, mf, mb.hp.n_vocab, lg_profile)) {
+              std::fprintf(stderr,
+                           "[vx serve] note: GGUF lacks tokenizer.ggml.tokens; --ban-mask auto mode uses raw ban bits without role/punct/hangul heuristics\n");
+            }
+          } else {
+            lg_mask_ = spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab, lg_profile);
           }
           sc.lang_guard_ban_bits = lg_mask_.ban_bits;
           std::fprintf(stderr, "[vx serve] lang-guard=%s profile=%s active (%d/%d banned tokens, source=%s)\n",

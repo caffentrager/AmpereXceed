@@ -1618,6 +1618,13 @@ void test_v050_m6_lora_and_model_hotswap() {
   check(r_chat && r_chat->status == 200 && json::parse(r_chat->body)["model"] == "model-beta-v2",
         "M6 POST /v1/chat/completions serves cleanly from hot-swapped model-beta-v2");
 
+  // P1 #4 regression: explicit dry_multiplier=0 and repetition_penalty=1.1 in JSON override server ApiConfig defaults cleanly.
+  auto r_samp = cli.Post("/v1/chat/completions",
+                         R"({"model":"model-beta-v2","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0,"repetition_penalty":1.1,"dry_multiplier":0.0})",
+                         "application/json");
+  check(r_samp && r_samp->status == 200,
+        "POST /v1/chat/completions accepts explicit repetition_penalty and dry_multiplier=0.0");
+
   if (sB) sB->stop();
   svr.stop();
 }

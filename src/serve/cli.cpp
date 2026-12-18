@@ -65,6 +65,7 @@ extern char** environ;
 #include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/lang_guard.h"
 #include "spec/prose.h"
 #include "vision/image.h"
 #include "vision/vision_model.h"
@@ -1814,6 +1815,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
+  const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
+  const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
@@ -1823,6 +1826,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_top_p && (*opt_top_p < 0.0 || *opt_top_p > 1.0)) fail("--top-p {}: expected in [0, 1]", *opt_top_p);
   if (opt_top_k && *opt_top_k < -1) fail("--top-k {}: expected >= -1", *opt_top_k);
   if (opt_min_p && (*opt_min_p < 0.0 || *opt_min_p > 1.0)) fail("--min-p {}: expected in [0, 1]", *opt_min_p);
+  if (opt_rep_pen && (*opt_rep_pen <= 0.0 || *opt_rep_pen > 100.0)) fail("--repeat-penalty {}: expected in (0, 100]", *opt_rep_pen);
+  if (opt_dry_mult && (*opt_dry_mult < 0.0 || *opt_dry_mult > 100.0)) fail("--dry-multiplier {}: expected in [0, 100]", *opt_dry_mult);
   if (opt_max_tokens && *opt_max_tokens < 1) fail("--max-tokens {}: expected >= 1", *opt_max_tokens);
   if (opt_relax && (*opt_relax < 0.0 || *opt_relax > 1.0)) fail("--relax {}: expected in [0, 1]", *opt_relax);
   if (opt_relax_prose && (*opt_relax_prose < -1.0 || *opt_relax_prose > 1.0)) fail("--relax-prose {}: expected in [-1, 1]", *opt_relax_prose);
@@ -1909,6 +1914,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (opt_top_p.has_value()) body["top_p"] = *opt_top_p;
     if (opt_top_k.has_value()) body["top_k"] = *opt_top_k;
     if (opt_min_p.has_value()) body["min_p"] = *opt_min_p;
+    if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
+    if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
     if (opt_seed.has_value()) body["seed"] = *opt_seed;
     if (opt_max_tokens.has_value()) body["max_tokens"] = *opt_max_tokens;
     if (chat_no_relax) {
@@ -2126,6 +2133,22 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   cli_vp.cc_major = min_cc_major;
   cli_vp.cc_minor = min_cc_minor;
   cli_vp.card_devs = plan_devs;
+  {
+    const std::string lg_s = a.has("lang-guard")
+                                 ? a.get("lang-guard")
+                                 : ((std::getenv("VX_LANG_GUARD") && *std::getenv("VX_LANG_GUARD"))
+                                        ? std::string(std::getenv("VX_LANG_GUARD"))
+                                        : std::string("off"));
+    const std::string lp_s = a.has("lang-profile")
+                                 ? a.get("lang-profile")
+                                 : ((std::getenv("VX_LANG_PROFILE") && *std::getenv("VX_LANG_PROFILE"))
+                                        ? std::string(std::getenv("VX_LANG_PROFILE"))
+                                        : std::string());
+    spec::LangGuardMode lg_m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile lg_p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(lg_s, lp_s, lg_m, lg_p);
+    cli_vp.prefer_en_vocab = (lg_p == spec::LangGuardProfile::En || lg_p == spec::LangGuardProfile::Latin);
+  }
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {

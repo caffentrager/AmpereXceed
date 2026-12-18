@@ -717,7 +717,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              bool allow_dflash2,
                                              int cc_major,
                                              int cc_minor,
-                                             const std::vector<int>& card_devs) {
+                                             const std::vector<int>& card_devs,
+                                             std::optional<bool> prefer_en_vocab) {
   if (cards.empty()) return {};
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
@@ -747,6 +748,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.allow_dflash2 =
       allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
       !sel.require_batch_invariance && !sel.verify;
+  opts.prefer_en_vocab = prefer_en_vocab;
   opts.planned_stage_devs = card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }

@@ -75,7 +75,7 @@ struct DraftPlanOverride {
   bool host_cb = false;
   int q4_mode = 0;
   bool prefer_128k = true;
-  bool prefer_en_vocab = false;
+  std::optional<bool> prefer_en_vocab{};
 };
 
 // Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
@@ -547,7 +547,7 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
 inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                            int hidden_size, int active_vocab, bool prefer_128k,
                                            const std::filesystem::path& exe_dir_in = {},
-                                           bool prefer_en_override = false) {
+                                           std::optional<bool> prefer_en_override = std::nullopt) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
@@ -583,7 +583,7 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   }
   dirs.push_back(std::filesystem::path("assets"));
   const bool is_fn = (hidden_size == 2560);
-  const bool want_en_vocab = prefer_en_override || [&]() {
+  const bool want_en_vocab = prefer_en_override.has_value() ? *prefer_en_override : [&]() {
     if (const char* lp = std::getenv("VX_LANG_PROFILE"); lp && *lp) {
       std::string s_lp(lp);
       for (char& ch : s_lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -637,7 +637,7 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
 inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                    int hidden_size, int active_vocab, bool prefer_128k,
                                    const std::filesystem::path& exe_dir = {},
-                                   bool prefer_en_override = false) {
+                                   std::optional<bool> prefer_en_override = std::nullopt) {
   const int full_v = std::max(1, active_vocab);
   const std::string vp =
       resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir, prefer_en_override);

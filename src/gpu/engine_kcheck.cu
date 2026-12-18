@@ -30,6 +30,7 @@
 #include "kern/dense_expert.cuh"
 #include "kern/hc3_expert.cuh"
 #include "kern/expert_lane_layout.h"
+#include "prefill/tpep_pf_ops.h"
 #include "quant/dequant.h"
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
@@ -4342,6 +4343,14 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       ck.line(rel_l2 < rc.max_l2,
               std::format("dense-rq Q8_0 -> {:4} round-trip vs dequant_row ({}x{}): rel L2 = {:.4f} (lim {:.3f})",
                           rc.name, rq_nr, rq_nc, rel_l2, rc.max_l2));
+    }
+  }
+  {
+    double dn_rel = 0.0, inj_rel = 0.0, up_rel = 0.0;
+    if (pf_tpep_kcheck_hc_ext_cache(device, &dn_rel, &inj_rel, &up_rel)) {
+      ck.line(dn_rel < 1e-5 && inj_rel < 1e-5 && up_rel < 1e-5,
+              std::format("pf-hc-ext-cache norm_f16 -> down(EPI_SILU_DIV4) -> inject -> up rel L2: dn={:.2e} inj={:.2e} up={:.2e}",
+                          dn_rel, inj_rel, up_rel));
     }
   }
   check_tc2_16816(ck, device, timing);

@@ -277,6 +277,7 @@ struct CliVramPlanInputs {
   int cc_major = 8;
   int cc_minor = 0;
   std::vector<int> card_devs{};
+  std::optional<bool> prefer_en_vocab{};
 };
 
 // Unified CLI entry point shared by both `vx plan` and `vx plan --notice`.
@@ -319,7 +320,9 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.cc_minor = cli_in.cc_minor;
   opts.explicit_kv_mode = rkv.mode;
   opts.kv_explicit = rkv.is_explicit;
-  opts.allow_dflash2 = draft_allowed && sel.mode == kern::Mode::Default && !sel.require_batch_invariance && !sel.verify;
+  opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
+                       !sel.require_batch_invariance && !sel.verify;
+  opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }

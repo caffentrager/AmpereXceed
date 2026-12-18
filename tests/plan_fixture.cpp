@@ -4053,6 +4053,34 @@ int main(int argc, char** argv) {
                 "PASS 35.3: KoOnly auto requires at least one Hangul token in prompt");
           check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m_ko, {11, 12, 0, 7, 11, 13}),
                 "PASS 35.3: KoOnly force always enforces pure Korean output");
+          // P1 #5 regression: KoOnly must still populate en_soft_bits independently so auto-ko-only + --ko-en-penalty works when hard guard disarms
+          check(m_ko.has_en_soft() && m_ko.is_en_soft(0),
+                "PASS 35.3: KoOnly must preserve en_soft_bits for English prose tokens independently of hard ban");
+          // P1 #6 regression: --ban-mask reload + aux population must preserve profile, role-header skipping, and non-trigger fullwidth punct
+          {
+            ScopedTempFile ko_ban_file("ko_only_ban_mask");
+            {
+              std::ofstream bf(ko_ban_file.path, std::ios::binary | std::ios::trunc);
+              bf.write(reinterpret_cast<const char*>(m_ko.ban_bits.data()),
+                       static_cast<std::streamsize>(m_ko.ban_bits.size() * sizeof(uint32_t)));
+            }
+            auto m_reloaded = vx::spec::load_lang_guard_mask_file(
+                ko_ban_file.path, static_cast<int32_t>(ko_toks.size()), vx::spec::LangGuardProfile::KoOnly);
+            // Without tokenizer aux, KoOnly fallback must not silently disable auto mode on clean Hangul prompts
+            check(m_reloaded.profile == vx::spec::LangGuardProfile::KoOnly,
+                  "PASS 35.3: load_lang_guard_mask_file must store selected profile");
+            check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {1, 14}),
+                  "PASS 35.3: --ban-mask without tokenizer aux must not silently disable auto-ko-only");
+            // With tokenizer aux populated, full KoOnly role-header skip + fullwidth-punct non-trigger rules are restored
+            vx::spec::populate_lang_guard_aux_from_tokens(
+                m_reloaded, ko_toks, ko_types, 15, vx::spec::LangGuardProfile::KoOnly);
+            check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {11, 12, 1, 8, 14, 7, 11, 13}),
+                  "PASS 35.3: --ban-mask + aux must restore KoOnly role-header skipping and non-trigger fullwidth punct");
+            check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {11, 12, 1, 0, 7, 11, 13}),
+                  "PASS 35.3: --ban-mask + aux must still disarm auto-ko-only on English user tokens");
+            check(m_reloaded.has_en_soft() && m_reloaded.is_en_soft(0),
+                  "PASS 35.3: --ban-mask + aux must populate en_soft_bits");
+          }
         }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
@@ -6877,7 +6905,30 @@ int main(int argc, char** argv) {
             vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
             /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
         check(got_ko_def.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
-              "PASS 56.3: default prefer_en_override=false must still select qwen4_enko_vocab128k_ids.txt");
+              "PASS 56.3: explicit prefer_en_override=false must select qwen4_enko_vocab128k_ids.txt");
+        // P1 #3 regression: explicit CLI ko-en (prefer_en_override=false) must override VX_LANG_PROFILE=en in env,
+        // while std::nullopt falls back to VX_LANG_PROFILE=en.
+        {
+          ScopedEnv env_lp_en("VX_LANG_PROFILE", "en");
+          const std::string got_env_fallback = vx::spec::dflash2::resolve_vocab_file_path(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+              2048, 248320, true, {}, std::nullopt);
+          check(got_env_fallback.find("qwen4_en_vocab64k_ids.txt") != std::string::npos,
+                "PASS 56.3: std::nullopt must fall back to VX_LANG_PROFILE=en");
+          const std::string got_cli_override = vx::spec::dflash2::resolve_vocab_file_path(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+              2048, 248320, true, {}, false);
+          check(got_cli_override.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+                "PASS 56.3: explicit CLI prefer_en_override=false must take precedence over VX_LANG_PROFILE=en");
+          check(vx::spec::dflash2::resolve_vocab_head_rows(
+                    vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                    2048, 248320, true, {}, false) == 6,
+                "PASS 56.3: resolve_vocab_head_rows explicit false must override VX_LANG_PROFILE=en");
+          check(vx::spec::dflash2::resolve_vocab_head_rows(
+                    vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                    2048, 248320, true, {}, std::nullopt) == 4,
+                "PASS 56.3: resolve_vocab_head_rows std::nullopt must honor VX_LANG_PROFILE=en");
+        }
         check(vx::spec::dflash2::resolve_vocab_head_rows(
                   vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
                   2048, 248320, true, {}, true) == 4,
@@ -6885,7 +6936,7 @@ int main(int argc, char** argv) {
         check(vx::spec::dflash2::resolve_vocab_head_rows(
                   vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
                   2048, 248320, true, {}, false) == 6,
-              "PASS 56.3: resolve_vocab_head_rows default must read 128K file row count");
+              "PASS 56.3: resolve_vocab_head_rows explicit false must read 128K file row count");
         vx::spec::dflash2::CheckpointShape d2_sh_t{};
         d2_sh_t.hidden_size = 2048;
         d2_sh_t.vocab = 248320;
@@ -6896,6 +6947,16 @@ int main(int argc, char** argv) {
             8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_en);
         check(vp_en.head_vocab_rows == 4,
               "PASS 56.3: make_env_engine_vram_params must propagate plan_ov.prefer_en_vocab to head_vocab_rows");
+        {
+          ScopedEnv env_lp_en2("VX_LANG_PROFILE", "en");
+          vx::spec::dflash2::DraftPlanOverride ov_ko{};
+          ov_ko.prefer_en_vocab = false;
+          const auto vp_ko = vx::spec::dflash2::make_env_engine_vram_params(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), d2_sh_t, tmp_root / "gguf_dir",
+              8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_ko);
+          check(vp_ko.head_vocab_rows == 6,
+                "PASS 56.3: make_env_engine_vram_params explicit prefer_en_vocab=false must override VX_LANG_PROFILE=en");
+        }
         std::filesystem::remove_all(tmp_root, ec_rm);
       }
 

@@ -127,8 +127,20 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
 // Populate `en_soft_bits` and UTF-8 token table on an existing mask (e.g. loaded via `--ban-mask`) from GGUF metadata.
 void populate_en_soft_from_gguf(LangGuardMask& mask, const gguf::ModelFiles& mf, int32_t vocab_size);
 
+// Populate profile + auxiliary auto-trigger/control/role/hangul/en-soft metadata from token metadata while
+// preserving the user-supplied output `ban_bits`.
+void populate_lang_guard_aux_from_tokens(LangGuardMask& mask, const std::vector<std::string>& tokens,
+                                         const std::vector<int32_t>& token_types, int32_t special_floor,
+                                         LangGuardProfile profile);
+
+// Populate profile + auxiliary auto-trigger/control/role/hangul/en-soft metadata from GGUF tokenizer while
+// preserving the user-supplied output `ban_bits` (returns true when GGUF tokenizer metadata was present).
+bool populate_lang_guard_aux_from_gguf(LangGuardMask& mask, const gguf::ModelFiles& mf, int32_t vocab_size,
+                                       LangGuardProfile profile);
+
 // Load a precomputed raw little-endian uint32_t[(vocab+31)/32] bitmask file (e.g. ban_mask_248k.bin).
-LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size);
+LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size,
+                                        LangGuardProfile profile = LangGuardProfile::KoEn);
 
 // Decide whether a request with `prompt_tokens` should activate the hard foreign-script guard under `mode`.
 bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
