@@ -2265,26 +2265,30 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
   if constexpr (KvTypes<KM>::k_is_q4) {
     if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv, qjl, lane);
   }
+  const bool has_ram = (p.n_ram_pages > 0);
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
     bool is_ram = false;
-    const int64_t k_base = kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram);
+    const int64_t k_base = has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
+                                   : kv_index(d, p, ql, page_id, ti % d.page, j);
     float s = 0.f;
     if constexpr (KvTypes<KM>::k_is_int8) {
       float kf8[8];
-      kvq8_load8(p.k_tier_as<const int8_t>(is_ram), p.k_scale_tier(is_ram), k_base + lane * 8, kf8);
+      kvq8_load8(has_ram ? p.k_tier_as<const int8_t>(is_ram) : p.k_as<const int8_t>(),
+                 has_ram ? p.k_scale_tier(is_ram) : p.k_scale, k_base + lane * 8, kf8);
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
     } else if constexpr (KvTypes<KM>::k_is_q4) {
       float kf8[8];
-      kvq4_load8(p.k_tier_as<const uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), k_base + lane * 8, kf8);
+      kvq4_load8(has_ram ? p.k_tier_as<const uint8_t>(is_ram) : p.k_as<const uint8_t>(),
+                 has_ram ? p.k_scale_u8_tier(is_ram) : p.k_scale_u8(), k_base + lane * 8, kf8);
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
-      if (const uint32_t* qjl_p = p.k_qjl_tier(is_ram)) s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl, lane);
+      if (const uint32_t* qjl_p = (has_ram ? p.k_qjl_tier(is_ram) : p.k_qjl)) s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl, lane);
     } else {
       using KT = typename KvTypes<KM>::k_t;
-      const KT* kr = p.k_tier_as<const KT>(is_ram) + k_base + lane * 8;
+      const KT* kr = (has_ram ? p.k_tier_as<const KT>(is_ram) : p.k_as<const KT>()) + k_base + lane * 8;
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kv_get(kr[k]), s);
     }
@@ -2321,14 +2325,17 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
     const int ti = tok[t];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
     bool is_ram = false;
-    const int64_t v_base = kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram) + tid;
+    const int64_t v_base = (has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
+                                    : kv_index(d, p, ql, page_id, ti % d.page, j)) + tid;
     if constexpr (KvTypes<KM>::v_is_int8) {
-      acc = fmaf(sc[t], kvq8_get(p.v_tier_as<const int8_t>(is_ram), p.v_scale_tier(is_ram), v_base), acc);
+      acc = fmaf(sc[t], kvq8_get(has_ram ? p.v_tier_as<const int8_t>(is_ram) : p.v_as<const int8_t>(),
+                                 has_ram ? p.v_scale_tier(is_ram) : p.v_scale, v_base), acc);
     } else if constexpr (KvTypes<KM>::v_is_q4) {
-      acc = fmaf(sc[t], kvq4_get(p.v_tier_as<const uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), v_base), acc);
+      acc = fmaf(sc[t], kvq4_get(has_ram ? p.v_tier_as<const uint8_t>(is_ram) : p.v_as<const uint8_t>(),
+                                 has_ram ? p.v_scale_u8_tier(is_ram) : p.v_scale_u8(), v_base), acc);
     } else {
       using VT = typename KvTypes<KM>::v_t;
-      acc = fmaf(sc[t], kv_get(p.v_tier_as<const VT>(is_ram)[v_base]), acc);
+      acc = fmaf(sc[t], kv_get((has_ram ? p.v_tier_as<const VT>(is_ram) : p.v_as<const VT>())[v_base]), acc);
     }
   }
   const float gate = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + h * 2 * d.hd + d.hd + tid];

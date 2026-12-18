@@ -103,6 +103,7 @@ struct SamplerConfig {
   // relax_r_prose on the windows the prose rule calls prose (`prose` set; spec/prose.h, the request's ProseState).
   float relax_r = 0.f;        // 0 = exact; threshold 0.30
   float relax_r_prose = 0.f;  // threshold 0.10 (with `prose`)
+  bool relax_domain = false;  // 5-domain adaptive profile (--mode fast / --relax auto: Prose 0.10, Struct 0.25, Code 0.45, JSON/Think 0.0)
   std::shared_ptr<const ProseTable> prose;
 
   bool greedy() const { return temperature <= 0.f; }

@@ -1375,10 +1375,11 @@ struct Api::Impl {
     const bool has_relax_prose_alias = !has_vx_relax_prose && j.contains("relax_r_prose") && !j["relax_r_prose"].is_null();
     const bool has_req_relax_prose = has_vx_relax_prose || has_relax_prose_alias;
     const char* relax_prose_key = has_vx_relax_prose ? "vx_relax_prose" : (has_relax_prose_alias ? "relax_r_prose" : "vx_relax_prose");
-    const float req_relax = has_req_relax ? num_float(j, relax_key, c.relax_r) : c.relax_r;
+    const bool req_relax_auto = has_req_relax && j[relax_key].is_string() && j[relax_key].get<std::string>() == "auto";
+    const float req_relax = req_relax_auto ? 0.30f : (has_req_relax ? num_float(j, relax_key, c.relax_r) : c.relax_r);
     const float req_relax_prose = has_req_relax_prose
                                       ? num_float(j, relax_prose_key, c.relax_r_prose)
-                                      : ((has_req_relax && req_relax == 0.f) ? 0.f : c.relax_r_prose);
+                                      : (req_relax_auto ? 0.10f : ((has_req_relax && req_relax == 0.f) ? 0.f : c.relax_r_prose));
     if (req_relax < 0.f || req_relax > 1.f)
       throw ApiError(400, "vx_relax must be in [0, 1]", "invalid_request_error", "vx_relax");
     if (has_req_relax_prose && (req_relax_prose < -1.f || req_relax_prose > 1.f))
@@ -1408,6 +1409,7 @@ struct Api::Impl {
         (req_relax > 0.f || req_relax_prose > 0.f)) {
       sc.relax_r = req_relax;
       sc.relax_r_prose = (req_relax_prose >= 0.f) ? req_relax_prose : req_relax;
+      sc.relax_domain = req_relax_auto || (!has_req_relax && c.relax_domain);
     }
     g.reuse = bool_field(j, "vx_reuse", c.reuse);
     if (j.contains("vx_ko_en_penalty") && !j["vx_ko_en_penalty"].is_null()) {
@@ -1941,6 +1943,7 @@ struct Api::Impl {
       }
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = -1.f;
+      g.sampler.relax_domain = false;
     }
     // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
     const bool allow_think_open = !reasoning && thinking_enabled && gbnf.empty();
@@ -2043,6 +2046,7 @@ struct Api::Impl {
       }
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = -1.f;
+      g.sampler.relax_domain = false;
     }
     Router router(false, false, false, parse_stops(j), json(nullptr));
     const bool want_lp = g.want_top_logprobs >= 0;

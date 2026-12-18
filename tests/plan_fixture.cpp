@@ -29,11 +29,13 @@
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
+#include "spec/prose.h"
 #include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
@@ -166,13 +168,14 @@ void scrub_vx_environment() {
 }
 
 struct TestKv {
-  enum Kind { Str, I32, F32, I32Arr };
+  enum Kind { Str, I32, F32, I32Arr, StrArr };
   std::string key;
   Kind kind = I32;
   std::string s;
   int32_t i = 0;
   float f = 0.0f;
   std::vector<int32_t> ints;
+  std::vector<std::string> strs;
 
   static TestKv str(std::string k, std::string v) {
     TestKv kv;
@@ -200,6 +203,13 @@ struct TestKv {
     kv.key = std::move(k);
     kv.kind = I32Arr;
     kv.ints = std::move(v);
+    return kv;
+  }
+  static TestKv str_arr(std::string k, std::vector<std::string> v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = StrArr;
+    kv.strs = std::move(v);
     return kv;
   }
 };
@@ -275,6 +285,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
         push_u32(static_cast<uint32_t>(vx::gguf::ValueType::I32));
         push_u64(static_cast<uint64_t>(kv.ints.size()));
         for (int32_t x : kv.ints) push_i32(x);
+        break;
+      case TestKv::StrArr:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        push_u64(static_cast<uint64_t>(kv.strs.size()));
+        for (const auto& sv : kv.strs) push_str(sv);
         break;
     }
   }
@@ -6455,6 +6471,136 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 53 v0.5.1 GitHub Issues #28/#29/#30 regressions verified");
+    }
+
+    // PASS 54: 5-domain adaptive relaxed acceptance (--mode fast / --relax auto) + domain threshold & CLI policy tests
+    {
+      using vx::spec::ProseState;
+      using vx::spec::ProseTable;
+      using vx::spec::RelaxDomain;
+      using vx::spec::domain_relax_threshold;
+
+      // 54.1: domain_relax_threshold exact per-domain thresholds (Prose=0.10, Structured=0.25, Code=0.45, Json/Reasoning=0.0)
+      check(std::fabs(domain_relax_threshold(RelaxDomain::Prose, 0.30f, 0.10f) - 0.10f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Structured, 0.30f, 0.10f) - 0.25f) < 1e-6f &&
+                std::fabs(domain_relax_threshold(RelaxDomain::Code, 0.30f, 0.10f) - 0.45f) < 1e-6f &&
+                domain_relax_threshold(RelaxDomain::Json, 0.30f, 0.10f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Reasoning, 0.30f, 0.10f) == 0.0f &&
+                domain_relax_threshold(RelaxDomain::Prose, 0.0f, 0.0f) == 0.0f,
+            "PASS 54.1: domain_relax_threshold must map Prose->0.10, Structured->0.25, Code->0.45, Json/Reasoning->0.0");
+
+      // 54.2: ProseTable::from_model + ProseState 5-domain classification across all transitions
+      ScopedTempFile tmp_prose("vx_test_prose54.gguf");
+      // Tokens: 0="hello", 1="|", 2="```", 3="python", 4="{", 5="}", 6="<think>", 7="</think>", 8="12345", 9="world"
+      const std::vector<std::string> vocab54 = {
+          "hello", "|", "```", "python", "{", "}", "<think>", "</think>", "12345", "world"};
+      // Mark <think> (6) and </think> (7) as control tokens (token_type=3) to verify tagging occurs before control skip!
+      const std::vector<int32_t> ttypes54 = {1, 1, 1, 1, 1, 1, 3, 3, 1, 1};
+      write_test_gguf(tmp_prose.path,
+                      {TestKv::str("general.architecture", "qwen4exp"),
+                       TestKv::str_arr("tokenizer.ggml.tokens", vocab54),
+                       TestKv::i32_arr("tokenizer.ggml.token_type", ttypes54)},
+                      {}, 0);
+      const auto mf54 = vx::gguf::ModelFiles::open(tmp_prose.path);
+      const auto tab54 = ProseTable::from_model(mf54);
+      check(tab54 && tab54->think_tag.size() == vocab54.size() &&
+                tab54->think_tag[6] == 1 && tab54->think_tag[7] == 2,
+            "PASS 54.2: ProseTable::from_model must tag control tokens <think>=1 and </think>=2");
+
+      // (a) Natural prose + grammar override -> Json (0.0)
+      {
+        ProseState st_prose(tab54);
+        for (int k = 0; k < 20; ++k) st_prose.push(k % 2 == 0 ? 0 : 9);
+        check(st_prose.domain(false) == RelaxDomain::Prose &&
+                  st_prose.domain(true) == RelaxDomain::Json,
+              "PASS 54.2a: natural words classify as Prose; active grammar overrides to Json (0.0)");
+      }
+      // (b) Markdown table (pipes > 1) -> Structured (0.25)
+      {
+        ProseState st_md(tab54);
+        st_md.push(1);
+        st_md.push(0);
+        st_md.push(1);
+        st_md.push(9);
+        check(st_md.domain(false) == RelaxDomain::Structured,
+              "PASS 54.2b: markdown pipes classify as Structured (0.25)");
+      }
+      // (c) Code fence ```python ... ``` -> Code (0.45), closing restores Prose
+      {
+        ProseState st_code(tab54);
+        for (int k = 0; k < 20; ++k) st_code.push(0);
+        st_code.push(2);  // ``` (run=3)
+        st_code.push(3);  // python (toggles in_fence=1)
+        check(st_code.domain(false) == RelaxDomain::Code && !st_code.prose(),
+              "PASS 54.2c: inside ``` code fence must classify as Code (0.45)");
+        st_code.push(2);  // closing ```
+        st_code.push(0);  // next prose token toggles in_fence=0
+        check(st_code.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2c: closing ``` fence must return to Prose");
+      }
+      // (d) Free JSON {...} -> Json (0.0), closing restores Prose
+      {
+        ProseState st_json(tab54);
+        st_json.push(4);  // {
+        st_json.push(0);
+        check(st_json.domain(false) == RelaxDomain::Json && !st_json.prose(),
+              "PASS 54.2d: open JSON brace depth > 0 must classify as Json (0.0)");
+        st_json.push(5);  // }
+        check(st_json.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2d: balanced JSON brace must leave Json domain");
+      }
+      // (e) <think>...</think> (including prompt-synced open <think> and stray brace isolation) -> Reasoning (0.0)
+      {
+        ProseState st_th(tab54);
+        st_th.sync_prompt_think({0, 6}, false);  // prompt ends with open <think>
+        check(st_th.domain(false) == RelaxDomain::Reasoning && !st_th.prose(),
+              "PASS 54.2e: prompt-opened <think> must start in Reasoning (0.0)");
+        st_th.push(4);  // stray '{' inside <think> must NOT pollute post-</think> answer
+        st_th.push(8);  // digits inside <think> must NOT pollute post-</think> answer
+        check(st_th.domain(false) == RelaxDomain::Reasoning,
+              "PASS 54.2e: tokens inside <think> stay in Reasoning (0.0)");
+        st_th.push(7);  // </think>
+        st_th.push(0);  // "hello"
+        check(st_th.domain(false) == RelaxDomain::Prose,
+              "PASS 54.2e: </think> must reset stray think state and restore clean answer domain");
+      }
+      // (f) Digit-dense math outside <think> (>=25% digits with >=8 nonspace) -> Reasoning (0.0)
+      {
+        ProseState st_math(tab54);
+        st_math.push(8);  // "12345"
+        st_math.push(8);  // "12345" (10/10 digits = 100% >= 25%)
+        check(st_math.domain(false) == RelaxDomain::Reasoning,
+              "PASS 54.2f: digit-dense output (>=25% digits) must classify as Reasoning (0.0)");
+      }
+
+      // 54.3: resolve_serve_relax_defaults policy matrix (default=lossless, fast=domain, --relax auto=domain, explicit numeric=legacy 2-tier)
+      {
+        ScopedEnv e_dr("VX_DEFAULT_RELAX", "");
+        auto run_pol = [](std::map<std::string, std::string> opts) {
+          vx::kern::Selection sel54 = vx::serve::build_serve_selection(opts);
+          float rr = -1.f, rp = -1.f;
+          bool rd = false;
+          vx::serve::resolve_serve_relax_defaults(opts, sel54, rr, rp, &rd);
+          return std::tuple<float, float, bool>{rr, rp, rd};
+        };
+        const auto [d_rr, d_rp, d_rd] = run_pol({});
+        check(d_rr == 0.0f && d_rp < 0.0f && !d_rd,
+              "PASS 54.3: --mode default must stay strictly lossless (relax=0.0, domain=false)");
+        const auto [f_rr, f_rp, f_rd] = run_pol({{"mode", "fast"}});
+        check(std::fabs(f_rr - 0.30f) < 1e-6f && std::fabs(f_rp - 0.10f) < 1e-6f && f_rd,
+              "PASS 54.3: --mode fast must activate 5-domain adaptive relax (0.30/0.10/domain=true)");
+        const auto [a_rr, a_rp, a_rd] = run_pol({{"relax", "auto"}});
+        check(std::fabs(a_rr - 0.30f) < 1e-6f && std::fabs(a_rp - 0.10f) < 1e-6f && a_rd,
+              "PASS 54.3: --relax auto must activate 5-domain adaptive relax (0.30/0.10/domain=true)");
+        const auto [e_rr, e_rp, e_rd] = run_pol({{"relax", "0.30"}});
+        check(std::fabs(e_rr - 0.30f) < 1e-6f && std::fabs(e_rp - 0.10f) < 1e-6f && !e_rd,
+              "PASS 54.3: explicit numeric --relax 0.30 must keep legacy 2-tier mode (domain=false)");
+        const auto [n_rr, n_rp, n_rd] = run_pol({{"mode", "fast"}, {"no-relax", "1"}});
+        check(n_rr == 0.0f && n_rp < 0.0f && !n_rd,
+              "PASS 54.3: --mode fast --no-relax must disable relax completely");
+      }
+
+      std::puts("PASS 54 5-domain adaptive relaxed acceptance (--mode fast / --relax auto) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

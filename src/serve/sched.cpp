@@ -337,7 +337,10 @@ uint64_t Scheduler::submit_local(GenRequest g) {
     if (sp.token_offset >= 0) r->first_vision_pos = std::min(r->first_vision_pos, static_cast<size_t>(sp.token_offset));
   }
   if (!r->g.sampler.prose && c_.prose) r->g.sampler.prose = c_.prose;
-  if (r->g.sampler.prose) r->prose = spec::ProseState(r->g.sampler.prose);
+  if (r->g.sampler.prose) {
+    r->prose = spec::ProseState(r->g.sampler.prose);
+    r->prose.sync_prompt_think(r->g.prompt, r->g.start_in_think);
+  }
   r->prefill_path = c_.prefill_path;
   r->t_submit = Clock::now();
   inflight_.fetch_add(1, std::memory_order_relaxed);
@@ -2582,8 +2585,15 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.policy = c_.policy;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
-    const bool pr = r.g.sampler.prose && r.prose.prose();
-    it.relax_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
+    if (r.g.sampler.relax_domain && r.g.sampler.prose) {
+      const spec::RelaxDomain dom = r.in_think
+                                        ? spec::RelaxDomain::Reasoning
+                                        : r.prose.domain(r.g.sampler.grammar != nullptr);
+      it.relax_r = spec::domain_relax_threshold(dom, r.g.sampler.relax_r, r.g.sampler.relax_r_prose);
+    } else {
+      const bool pr = r.g.sampler.prose && r.prose.prose();
+      it.relax_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
+    }
   }
   if (it.policy.depth_rule) {
     const auto& sc = r.g.sampler;
@@ -2689,8 +2699,12 @@ void Scheduler::decode_window_sync() {
           const char* s = std::getenv("VX_TPEP_FAIR_M8");
           return (s && *s) ? std::atoi(s) : -1;
         }();
-        const int def_f2 = d2_batch_on ? (rows >= 32 ? 16 : 8) : 4;
-        const int def_f4 = d2_batch_on ? (rows >= 64 ? 16 : (rows >= 48 ? 12 : 8)) : 4;
+        // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
+        // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
+        // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
+        const bool tp_ep = b_.info().tp_ep;
+        const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
+        const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
         const int def_f8 = d2_batch_on ? 8 : 2;
         const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
         const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
@@ -2866,8 +2880,12 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
           const char* s = std::getenv("VX_TPEP_FAIR_M8");
           return (s && *s) ? std::atoi(s) : -1;
         }();
-        const int def_f2 = d2_batch_on ? (rows >= 32 ? 16 : 8) : 4;
-        const int def_f4 = d2_batch_on ? (rows >= 64 ? 16 : (rows >= 48 ? 12 : 8)) : 4;
+        // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
+        // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
+        // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
+        const bool tp_ep = b_.info().tp_ep;
+        const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
+        const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
         const int def_f8 = d2_batch_on ? 8 : 2;
         const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
         const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
