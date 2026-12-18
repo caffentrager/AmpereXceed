@@ -668,8 +668,19 @@ inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
   return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
 }
 
-// Shared native-MTP drafter file validation and DMTP attachment eligibility across serve, bench, and plan
-// so initial VRAM/KV budgeting and runtime loading always agree.
+// Shared native-MTP drafter file validation, kind resolution, and DMTP attachment eligibility across serve,
+// bench, and plan so initial VRAM/KV budgeting and runtime loading always agree.
+enum class MtpDrafterKind { None, Embedded, External };
+
+struct MtpDrafterResolution {
+  MtpDrafterKind kind = MtpDrafterKind::None;
+  std::string path{};
+  bool usable() const { return kind != MtpDrafterKind::None; }
+};
+
+// External native MTP body estimate matching gpu_backend (1.062 GB body + 148 MB compact 64K head = 1.21 GB).
+inline constexpr uint64_t kExternalMtpBodyEstBytes = 1'062'000'000ULL;
+
 inline bool is_valid_mtp_drafter_file(const std::filesystem::path& p, bool require_min_size_and_magic = true) {
   std::error_code ec;
   if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return false;
@@ -702,6 +713,41 @@ inline std::string resolve_auto_mtp_drafter_path(const std::filesystem::path& mo
   return "";
 }
 
+inline MtpDrafterResolution resolve_dmtp_drafter(const std::filesystem::path& model_dir,
+                                                 bool has_embedded_mtp,
+                                                 bool is_flash_next,
+                                                 bool has_explicit_drafter_flag = false,
+                                                 std::string_view explicit_drafter_val = {},
+                                                 bool allow_auto_drafter = true,
+                                                 bool require_min_size_and_magic = true) {
+  auto resolve_spec = [&](std::string_view spec) -> MtpDrafterResolution {
+    if (spec.empty()) return {};
+    if (spec == "@embedded" || spec == "embedded") {
+      return has_embedded_mtp ? MtpDrafterResolution{MtpDrafterKind::Embedded, "@embedded"} : MtpDrafterResolution{};
+    }
+    const auto fp = vx::platform::utf8_path(spec);
+    if (is_valid_mtp_drafter_file(fp, require_min_size_and_magic)) {
+      return MtpDrafterResolution{MtpDrafterKind::External, vx::platform::path_to_utf8(fp)};
+    }
+    return {};
+  };
+  if (has_explicit_drafter_flag) return resolve_spec(explicit_drafter_val);
+  if (!allow_auto_drafter) return {};
+  if (const auto ed = vx::platform::env_utf8("VX_DRAFTER"); ed && !ed->empty()) {
+    return resolve_spec(*ed);
+  }
+  // Explicit VX_DFLASH2_HYBRID_MTP=0 disables automatic hybrid MTP attachment (standalone mode),
+  // leaving sc.drafter empty so a DMTP checkpoint cannot attach without an explicit drafter.
+  if (const char* hm = std::getenv("VX_DFLASH2_HYBRID_MTP"); hm && *hm && std::atoi(hm) <= 0) {
+    return {};
+  }
+  const std::string auto_p =
+      resolve_auto_mtp_drafter_path(model_dir, has_embedded_mtp, is_flash_next, require_min_size_and_magic);
+  if (auto_p.empty()) return {};
+  return (auto_p == "@embedded") ? MtpDrafterResolution{MtpDrafterKind::Embedded, auto_p}
+                                 : MtpDrafterResolution{MtpDrafterKind::External, auto_p};
+}
+
 inline bool dmtp_has_usable_drafter(const std::filesystem::path& model_dir,
                                     bool has_embedded_mtp,
                                     bool is_flash_next,
@@ -709,19 +755,10 @@ inline bool dmtp_has_usable_drafter(const std::filesystem::path& model_dir,
                                     std::string_view explicit_drafter_val = {},
                                     bool allow_auto_drafter = true,
                                     bool require_min_size_and_magic = true) {
-  if (has_explicit_drafter_flag) return !explicit_drafter_val.empty();
-  if (!allow_auto_drafter) return false;
-  if (const auto ed = vx::platform::env_utf8("VX_DRAFTER"); ed && !ed->empty()) {
-    const std::string_view ev(*ed);
-    if (ev == "@embedded" || ev == "embedded") return has_embedded_mtp;
-    return is_valid_mtp_drafter_file(vx::platform::utf8_path(ev), require_min_size_and_magic);
-  }
-  // Explicit VX_DFLASH2_HYBRID_MTP=0 disables automatic hybrid MTP attachment (standalone mode),
-  // leaving sc.drafter empty so a DMTP checkpoint cannot attach without an explicit drafter.
-  if (const char* hm = std::getenv("VX_DFLASH2_HYBRID_MTP"); hm && *hm && std::atoi(hm) <= 0) {
-    return false;
-  }
-  return !resolve_auto_mtp_drafter_path(model_dir, has_embedded_mtp, is_flash_next, require_min_size_and_magic).empty();
+  return resolve_dmtp_drafter(model_dir, has_embedded_mtp, is_flash_next,
+                              has_explicit_drafter_flag, explicit_drafter_val,
+                              allow_auto_drafter, require_min_size_and_magic)
+      .usable();
 }
 
 // Parses and validates a compact output-vocab file (.txt or .bin) against [0, active_vocab).

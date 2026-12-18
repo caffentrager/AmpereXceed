@@ -6961,17 +6961,43 @@ int main(int argc, char** argv) {
                 "PASS 56.4: resolve_cli_prefer_en_vocab honors VX_LANG_PROFILE=en when CLI omitted");
           check(!vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, "ko-en"),
                 "PASS 56.4: resolve_cli_prefer_en_vocab explicit --lang-profile ko-en overrides env");
-          check(vx::plan::resolve_cli_prefer_en_vocab("auto-en", std::nullopt),
-                "PASS 56.4: resolve_cli_prefer_en_vocab --lang-guard auto-en resolves EN");
         }
-        // P1 #4 regression: unified DMTP drafter availability across serve/bench/plan
+        {
+          ScopedEnv env_lp_clr("VX_LANG_PROFILE", nullptr);
+          ScopedEnv env_lg_clr("VX_LANG_GUARD", nullptr);
+          check(!vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab defaults to non-EN when CLI and env are unset");
+          check(vx::plan::resolve_cli_prefer_en_vocab("auto-en", std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab --lang-guard auto-en resolves EN independently of env");
+        }
+        // P1 #4 / Round 3 regression: unified DMTP drafter resolution (`None`/`Embedded`/`External`, --arm, external MTP validation)
         {
           ScopedEnv env_dr_clr("VX_DRAFTER", nullptr);
           ScopedEnv env_hm_clr("VX_DFLASH2_HYBRID_MTP", nullptr);
-          check(vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false),
-                "PASS 56.5: embedded MTP makes DMTP drafter usable by default");
-          check(!vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false),
+          const auto r_emb = vx::spec::dflash2::resolve_dmtp_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false);
+          check(r_emb.kind == vx::spec::dflash2::MtpDrafterKind::Embedded && r_emb.usable(),
+                "PASS 56.5: embedded MTP resolves to Embedded");
+          const auto r_arm = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false, false, {}, /*allow_auto_drafter=*/false);
+          check(r_arm.kind == vx::spec::dflash2::MtpDrafterKind::None && !r_arm.usable(),
+                "PASS 56.5: --arm (allow_auto_drafter=false) disables auto embedded MTP and DMTP");
+          const auto r_none = vx::spec::dflash2::resolve_dmtp_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false);
+          check(r_none.kind == vx::spec::dflash2::MtpDrafterKind::None && !r_none.usable(),
                 "PASS 56.5: model lacking embedded/external MTP disables DMTP in planner and runtime");
+          const auto r_bad_emb = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false, true, "@embedded");
+          check(!r_bad_emb.usable(),
+                "PASS 56.5: explicit --drafter @embedded on model without embedded MTP must resolve to None");
+          const auto ext_vxd = tmp_root / "gguf_dir" / "ext_mtp.vxd";
+          {
+            std::ofstream ef(ext_vxd, std::ios::binary | std::ios::trunc);
+            ef << "VXD1dummy";
+          }
+          const auto r_ext = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false, true,
+              vx::platform::path_to_utf8(ext_vxd), true, /*require_min_size_and_magic=*/false);
+          check(r_ext.kind == vx::spec::dflash2::MtpDrafterKind::External && r_ext.usable(),
+                "PASS 56.5: explicit external --drafter resolves to External for unified external MTP VRAM accounting");
           {
             ScopedEnv env_hm_off("VX_DFLASH2_HYBRID_MTP", "0");
             check(!vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false),

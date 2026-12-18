@@ -278,6 +278,7 @@ struct CliVramPlanInputs {
   std::optional<std::string_view> draft_opt{};
   bool has_drafter_opt = false;
   std::string_view drafter_opt{};
+  bool allow_auto_drafter = true;
   std::string_view parallel_opt{};
   int cc_major = 8;
   int cc_minor = 0;
@@ -350,9 +351,13 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
       const std::filesystem::path model_dir =
           mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
       const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
-      if (!spec::dflash2::dmtp_has_usable_drafter(
-              model_dir, mb.has_embedded_mtp, is_fn, cli_in.has_drafter_opt, cli_in.drafter_opt)) {
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(
+          model_dir, mb.has_embedded_mtp, is_fn,
+          cli_in.has_drafter_opt, cli_in.drafter_opt, cli_in.allow_auto_drafter);
+      if (!dr.usable()) {
         opts.allow_dflash2 = false;
+      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+        opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
       }
     }
   }

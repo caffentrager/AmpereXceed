@@ -2134,6 +2134,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (a.has("draft")) cli_vp.draft_opt = draft_s;
   cli_vp.has_drafter_opt = a.has("drafter");
   cli_vp.drafter_opt = drafter_s;
+  cli_vp.allow_auto_drafter = !a.has("arm");
   cli_vp.parallel_opt = par_s;
   cli_vp.cc_major = min_cc_major;
   cli_vp.cc_minor = min_cc_minor;

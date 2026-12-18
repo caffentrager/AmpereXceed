@@ -4347,10 +4347,13 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
   }
   {
     double dn_rel = 0.0, inj_rel = 0.0, up_rel = 0.0;
-    if (pf_tpep_kcheck_hc_ext_cache(device, &dn_rel, &inj_rel, &up_rel)) {
+    const int rc_hc = pf_tpep_kcheck_hc_ext_cache(device, &dn_rel, &inj_rel, &up_rel);
+    if (rc_hc > 0) {
       ck.line(dn_rel < 1e-5 && inj_rel < 1e-5 && up_rel < 1e-5,
               std::format("pf-hc-ext-cache norm_f16 -> down(EPI_SILU_DIV4) -> inject -> up rel L2: dn={:.2e} inj={:.2e} up={:.2e}",
                           dn_rel, inj_rel, up_rel));
+    } else if (rc_hc < 0) {
+      ck.line(false, "pf-hc-ext-cache: external FP16 cache registration failed despite cuBLAS active");
     } else {
       std::puts("skip pf-hc-ext-cache (cuBLAS unavailable or disabled)");
     }

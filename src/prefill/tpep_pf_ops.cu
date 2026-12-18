@@ -6191,23 +6191,23 @@ void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok,
                                         HCH, n_tok, HCH, s);
 }
 
-bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_out, double* up_rel_out) {
-  if (dev < 0 || dev >= 64) return false;
-  if (!pf_tpep_cublas_api_ok() || pf_tpep_device_shared(dev)) return false;
+int pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_out, double* up_rel_out) {
+  if (dev < 0 || dev >= 64) return 0;
+  if (!pf_tpep_cublas_api_ok() || pf_tpep_device_shared(dev)) return 0;
   struct ActiveGuard {
     int dev;
     bool prev;
     ~ActiveGuard() { pf_tpep_cublas_set_active(dev, prev); }
   } active_guard{dev, pf_tpep_cublas_is_tpep_active(dev)};
   pf_tpep_cublas_set_active(dev, true);
-  if (!pf_tpep_cublas_enabled(false)) return false;
+  if (!pf_tpep_cublas_enabled(false)) return 0;
   const int n_tok = 16, K = 256, M_dn = 32, M_inj = 4, M_up = 256;
   const size_t w_max = static_cast<size_t>(M_up) * static_cast<size_t>(K);
   const size_t x_max = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
   auto& D = g_cublas_dev[dev];
   {
     std::lock_guard<std::mutex> lk(D.op_mu);
-    if (!pf_tpep_cublas_ensure_ready_locked(dev, w_max, x_max, false, nullptr)) return false;
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, w_max, x_max, false, nullptr)) return 0;
   }
   auto make_f16_vec = [](size_t n, uint32_t seed, float scale) {
     std::vector<__half> v(n);
@@ -6288,7 +6288,7 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
   if (!run_seq(d_x32, false, d_dn_ref, d_inj_ref, d_up_ref) ||
       !run_seq(reinterpret_cast<const float*>(d_x16), true, d_dn_got, d_inj_got, d_up_got)) {
     cleanup();
-    return false;
+    return -1;
   }
   VX_CK(cudaDeviceSynchronize());
 
@@ -6309,7 +6309,7 @@ bool pf_tpep_kcheck_hc_ext_cache(int dev, double* down_rel_out, double* inj_rel_
   if (up_rel_out) *up_rel_out = rel_l2(d_up_got, d_up_ref, static_cast<size_t>(n_tok) * M_up);
 
   cleanup();
-  return true;
+  return 1;
 }
 
 void pf_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* hyper, const float* w,

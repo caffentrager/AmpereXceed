@@ -474,11 +474,15 @@ class GpuBackend final : public Backend {
         (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
         !c.sel.require_batch_invariance && !c.sel.verify;
     bool d2_policy_ok = draft_enabled_opt && d2_mode_ok;
+    uint64_t d2_ext_mtp_bytes_early = 0ULL;
     if (d2_policy_ok && d2_build_live && d2_env && !d2_env->empty() && spec::dflash2::checkpoint_is_dmtp(*d2_env)) {
-      if (!spec::dflash2::dmtp_has_usable_drafter(
-              gguf_dir_d2, mb.has_embedded_mtp, is_flash_next_early,
-              o.count("drafter") > 0, get(o, "drafter", ""), !o.count("arm"))) {
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(
+          gguf_dir_d2, mb.has_embedded_mtp, is_flash_next_early,
+          o.count("drafter") > 0, get(o, "drafter", ""), !o.count("arm"));
+      if (!dr.usable()) {
         d2_policy_ok = false;
+      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+        d2_ext_mtp_bytes_early = spec::dflash2::kExternalMtpBodyEstBytes;
       }
     }
     const bool allow_d2_session = d2_build_session && d2_policy_ok;
@@ -642,6 +646,7 @@ class GpuBackend final : public Backend {
       vp_opts.kv_explicit = rkv.is_explicit;
       vp_opts.allow_dflash2 = allow_d2_env && d2_env && !d2_env->empty();
       vp_opts.prefer_en_vocab = prefer_en_vocab_early;
+      vp_opts.external_mtp_bytes = d2_ext_mtp_bytes_early;
       if (vp_opts.allow_dflash2) vp_opts.dflash2_model_dir = *d2_env;
       vp_opts.planned_stage_devs = has_multi_stages ? planned_stage_devs : std::vector<int>{c.device};
       vp_opts.stage_dense_for_hint = stg_dense_hint_now;

@@ -170,6 +170,7 @@ struct ModelVramPlanOptions {
   bool kv_explicit = false;
   bool allow_dflash2 = false;
   std::optional<bool> prefer_en_vocab{};
+  uint64_t external_mtp_bytes = 0;  // estimated body bytes when DMTP attaches via external .vxd/.gguf MTP drafter
   std::string dflash2_model_dir{};
   std::vector<int> planned_stage_devs{};
   uint64_t stage_dense_for_hint = 0;

@@ -671,9 +671,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.draft_head64k_savings = b_h64_ref > b_h64_cmp ? (b_h64_ref - b_h64_cmp) : 0ULL;
       if (vp_full.is_dmtp) {
         vbi.is_dmtp = true;
-        if (mb.bytes.mtp > 0) {
+        const uint64_t raw_mtp_bytes = (opts.external_mtp_bytes > 0) ? opts.external_mtp_bytes : mb.bytes.mtp;
+        if (raw_mtp_bytes > 0) {
           const uint64_t mtp_base =
-              tp_ep_cliff ? (mb.bytes.mtp / std::max<size_t>(1, n_stages)) : mb.bytes.mtp;
+              tp_ep_cliff ? (raw_mtp_bytes / std::max<size_t>(1, n_stages)) : raw_mtp_bytes;
           const uint64_t mtp_head_est = 148'000'000ULL;  // default 64K Q8_0 compact head when !draft_with_main_head
           vbi.mtp_fixed_bytes = mtp_base + mtp_head_est;
           // Lossless DMTP Native MTP diet: share target lm_head (0 B) + LRU 3/8 expert residency (96/256 on Qwen4-35B)
@@ -754,8 +755,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       const std::filesystem::path model_dir =
           mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
       const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
-      if (!spec::dflash2::dmtp_has_usable_drafter(model_dir, mb.has_embedded_mtp, is_fn)) {
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(model_dir, mb.has_embedded_mtp, is_fn);
+      if (!dr.usable()) {
         opts.allow_dflash2 = false;
+      } else if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+        opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
       }
     }
   }
