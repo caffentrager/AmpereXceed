@@ -79,7 +79,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_DFLASH2_TREE", "0", "dmtp", "Opt-in Free-Slot Top-2 sibling branching for standalone DFlash2 verify buckets (0=off, 1=all, 2=strict)."},
     {"VX_DFLASH2_SOLO_LOOKAHEAD", "0", "dmtp", "Opt-in async speculative lookahead draft for solo DFlash2 (0 disables, 1 enables)."},
     {"VX_DFLASH2_AUX_ALT", "0", "dmtp", "Opt-in top-2 alternate candidate token preservation on auxiliary DFlash2 stream (0 disables, 1 enables)."},
-    {"VX_DFLASH2_OFFLOAD_ADAPT", "auto", "dmtp", "Offload-aware DmtpBucketEwma verify-bucket latency scaling (auto activates at expert coverage < 0.85, 0 disables, 1 forces on)."},
+    {"VX_DFLASH2_OFFLOAD_ADAPT", "", "dmtp", "Offload-aware DmtpBucketEwma verify-bucket latency scaling (unset=auto at expert coverage < 0.85, 0 disables, 1 forces on)."},
     {"VX_DFLASH2_PRE_SUFFIX", "1", "dmtp", "Pre-DFlash2 lossless Suffix Decoding 2.0 fast bypass (0=off, 1=intra-request history, 2=intra+cross-request shared pool)."},
     {"VX_DMTP_BUCKET_COST", "1", "dmtp", "Enable bucket-aware DMTP verify cost model (0 disables; manual ms priors via VX_DMTP_R{2,3,4,8,12,16}_MS)."},
     {"VX_DMTP_BATCH_MIN_CAP", "4", "dmtp", "Per-request draft budget below which batched DMTP falls back to Native MTP."},

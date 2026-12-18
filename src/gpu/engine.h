@@ -607,7 +607,7 @@ inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
       (far_cfg.far_default_on ? 8ULL : 0ULL) |
       (pf_hi_dense64_env_on() ? 16ULL : 0ULL) |
       (far_cfg.hi_default_on ? 32ULL : 0ULL);
-  mix_u64(0x5658504643464734ULL);  // "VXPFCFG4"
+  mix_u64(0x5658504643464735ULL);  // "VXPFCFG5" (bumped when Ampere auto-pf_hi joined eff_hilo)
   mix_u64(bits);
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_max_rows)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_min_rows_env())));

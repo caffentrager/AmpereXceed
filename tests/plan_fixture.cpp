@@ -5412,7 +5412,9 @@ int main(int argc, char** argv) {
               "PASS 41.5: verify_mode must disable auto rungs while honoring explicit RQ matching engine_impl.cuh");
 
         // VX_AUTO_VRAM_PLAN=lossless blocks auto lossy RQ while still accounting for explicit RQ matching engine_impl.cuh.
+        // Use a tightly constrained 5.5 GB budget where Rung 5b triggers when auto_lossless_only=false.
         VramBudgetInput vbi_ll_rq = vbi_rep_rq;
+        vbi_ll_rq.vram_avail_bytes = 5'500'000'000ULL;
         vbi_ll_rq.reproducible = false;
         vbi_ll_rq.auto_lossless_only = true;
         const auto p_ll_rq = compute_vram_budget_plan(vbi_ll_rq);
@@ -5420,9 +5422,13 @@ int main(int argc, char** argv) {
               "PASS 41.5: auto_lossless_only must still honor explicit RQ matching loader");
         vbi_ll_rq.dense_rq_explicit = false;
         vbi_ll_rq.head_rq_explicit = false;
+        VramBudgetInput vbi_ll_unconstrained = vbi_ll_rq;
+        vbi_ll_unconstrained.auto_lossless_only = false;
+        const auto p_ll_unconstrained = compute_vram_budget_plan(vbi_ll_unconstrained);
         const auto p_ll_auto = compute_vram_budget_plan(vbi_ll_rq);
-        check(p_ll_auto.dense_rq == DenseRqAuto::None && p_ll_auto.head_rq == DenseRqAuto::None,
-              "PASS 41.5: auto_lossless_only must block automatic lossy dense/head RQ");
+        check(p_ll_unconstrained.dense_rq != DenseRqAuto::None && p_ll_unconstrained.head_rq != DenseRqAuto::None &&
+                  p_ll_auto.dense_rq == DenseRqAuto::None && p_ll_auto.head_rq == DenseRqAuto::None,
+              "PASS 41.5: auto_lossless_only must suppress Rung 5b auto dense/head RQ that fires when unconstrained");
 
         // Shared Selection RQ predicate parity across all modes/flags.
         {
@@ -7378,8 +7384,26 @@ int main(int argc, char** argv) {
           ScopedEnv set_hilo("VX_PF_HILO", "1");
           const bool sm86_force_hilo = vx::gpu::pf_resolve_hilo(s_def, 8, 6);
           const uint64_t h_sm86_hilo = vx::gpu::pf_compute_env_compat_hash(s_def, false, 0, true, 8, 6);
-          check(!sm86_auto_hilo && sm86_force_hilo && h_sm86_auto != h_sm86_hilo,
-                "PASS 57.5: Ampere SM86 auto pf_hi vs VX_PF_HILO=1 must resolve differently and separate L3 compat hashes");
+          // Reconstruct legacy VXPFCFG4 digest (where auto-Hi was mis-hashed as eff_hilo=1) and assert VXPFCFG5 invalidates it.
+          const uint64_t h_legacy_v4_hilo = []() {
+            uint64_t h = 14695981039346656037ULL;
+            auto mix_u64 = [&](uint64_t v) {
+              const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+              for (size_t i = 0; i < sizeof(v); ++i) {
+                h ^= static_cast<uint64_t>(b[i]);
+                h *= 1099511628211ULL;
+              }
+            };
+            const uint64_t bits = 1ULL | 4ULL | 16ULL;  // eff_hilo=1, pf_hi_dense64_on=1, pf_hi_dense64_env_on=1
+            mix_u64(0x5658504643464734ULL);  // legacy "VXPFCFG4"
+            mix_u64(bits);
+            const int64_t tail_vals[] = {0, 17, 513, -1, 0, 1, 128, 1, 1, 1, 1, 0, 1, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0};
+            for (int64_t v : tail_vals) mix_u64(static_cast<uint64_t>(v));
+            return h ? h : 1ULL;
+          }();
+          check(!sm86_auto_hilo && sm86_force_hilo && h_sm86_auto != h_sm86_hilo &&
+                    h_sm86_hilo != h_legacy_v4_hilo && h_sm86_auto != h_legacy_v4_hilo,
+                "PASS 57.5: Ampere SM86 auto pf_hi vs VX_PF_HILO=1 resolve differently, split L3 compat hashes, and VXPFCFG5 invalidates legacy VXPFCFG4");
         }
       }
 
