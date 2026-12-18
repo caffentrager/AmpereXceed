@@ -2746,7 +2746,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       return base_model_hint;
     };
     auto plan_for_draft_dev = [&](int d_dev) -> DraftPlanOverride {
-      return is_dedicated_aux_dev(d_dev) ? DraftPlanOverride{} : draft_plan;
+      if (!is_dedicated_aux_dev(d_dev)) return draft_plan;
+      DraftPlanOverride aux_ov{};
+      aux_ov.prefer_en_vocab = draft_plan.prefer_en_vocab;
+      return aux_ov;
     };
     const ModelFootprintHint model_hint = hint_for_draft_dev(s->draft_device);
     const DraftPlanOverride plan_ov1 = plan_for_draft_dev(s->draft_device);

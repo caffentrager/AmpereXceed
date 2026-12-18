@@ -2797,7 +2797,8 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
 #endif
       const bool d2_eligible = caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
                                !o.count("no-drafter") && get("draft", "auto") != "0" &&
-                               get("policies", "") != "none" && pc.base.sel.mode == kern::Mode::Default &&
+                               get("policies", "") != "none" &&
+                               (pc.base.sel.mode == kern::Mode::Default || pc.base.sel.lossless_preset) &&
                                !pc.base.sel.require_batch_invariance && !pc.base.sel.verify;
       in.prefer_tp_for_dflash2 = d2_eligible;
       if (d2_eligible) {
@@ -2843,9 +2844,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
               })
             : ((da.dev1 >= 0) &&
                std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev1; }));
-        const spec::dflash2::DraftPlanOverride sp_plan_ov =
+        spec::dflash2::DraftPlanOverride sp_plan_ov =
             (spec_cfg && spec_cfg->dflash2_plan.active && !d1_is_aux) ? spec_cfg->dflash2_plan
                                                                       : spec::dflash2::DraftPlanOverride{};
+        if (spec_cfg) sp_plan_ov.prefer_en_vocab = spec_cfg->dflash2_plan.prefer_en_vocab;
         const spec::dflash2::ModelFootprintHint sp_model_hint =
             (spec_cfg && !d1_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
         const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
@@ -2891,9 +2893,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
           const int d2_cc = (in.dflash2_dev2_cc_major > 0) ? in.dflash2_dev2_cc_major : 8;
           const bool d2_is_aux =
               std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == eff_dev2; });
-          const spec::dflash2::DraftPlanOverride sp_plan_ov2 =
+          spec::dflash2::DraftPlanOverride sp_plan_ov2 =
               (spec_cfg && spec_cfg->dflash2_plan.active && !d2_is_aux) ? spec_cfg->dflash2_plan
                                                                         : spec::dflash2::DraftPlanOverride{};
+          if (spec_cfg) sp_plan_ov2.prefer_en_vocab = spec_cfg->dflash2_plan.prefer_en_vocab;
           const spec::dflash2::ModelFootprintHint sp_model_hint2 =
               (spec_cfg && !d2_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
           auto vp2_128k = spec::dflash2::make_env_engine_vram_params(

@@ -1,5 +1,6 @@
 // Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
@@ -3967,28 +3968,120 @@ int main(int argc, char** argv) {
             bpe_encode_bytes("\xE5\x8D"),              // 5: incomplete CJK lead 0xE5 -> ban
             bpe_encode_bytes("\xED\x95"),              // 6: incomplete Hangul lead 0xED -> keep
             "<|im_end|>",                              // 7: control token -> keep
+            bpe_encode_bytes("\xE3\x80\x90"),          // 8: CJK fullwidth punct '【' -> ban output, do NOT disarm auto
         };
-        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3};
-        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 8);
+        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3, 1};
+        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 9);
         check(!m.is_banned(0) && !m.is_banned(1) && !m.is_banned(6) && !m.is_banned(7),
               "PASS 35.3: lang_guard must keep ASCII, Hangul, Hangul lead fragments, and control tokens");
-        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.n_banned == 4,
-              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, and incomplete CJK lead fragments");
+        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.is_banned(8) && m.n_banned == 5,
+              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, incomplete CJK lead fragments, and CJK fullwidth punct");
+        check(!m.is_trigger_banned(8) && m.is_trigger_banned(2),
+              "PASS 35.3: CJK fullwidth punctuation stays banned in output without triggering Auto disarm");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Off, m, {0, 1}),
               "PASS 35.3: off mode never enables guard");
         check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m, {0, 2}),
               "PASS 35.3: force mode always enables guard");
-        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7}),
-              "PASS 35.3: auto mode enables guard on Korean/English prompt");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7, 8}),
+              "PASS 35.3: auto mode enables guard on Korean/English prompt even with fullwidth punctuation");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 2}),
               "PASS 35.3: auto mode disables guard when prompt contains CJK/foreign tokens");
-        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f};
+        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f, 5.f};
         vx::spec::apply_lang_guard_logits(z.data(), z.size(), m.ban_bits);
         check(z[0] == 1.f && z[1] == 2.f && z[6] == 3.f && z[7] == 4.f,
               "PASS 35.3: apply_lang_guard_logits must preserve allowed token logits");
         check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
-                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
+                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f &&
+                  std::isinf(z[8]) && z[8] < 0.f,
               "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+        // Multi-profile lang-guard (`en`, `latin`, `ko-only`) & shorthand parsing
+        {
+          vx::spec::LangGuardMode pm = vx::spec::LangGuardMode::Off;
+          vx::spec::LangGuardProfile pp = vx::spec::LangGuardProfile::KoEn;
+          vx::spec::parse_lang_guard_spec("auto-en", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::En,
+                "PASS 35.3: parse_lang_guard_spec auto-en");
+          vx::spec::parse_lang_guard_spec("force-latin", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::Latin,
+                "PASS 35.3: parse_lang_guard_spec force-latin");
+          vx::spec::parse_lang_guard_spec("auto-en", "latin", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::Latin,
+                "PASS 35.3: explicit --lang-profile overrides shorthand");
+
+          std::vector<std::string> en_toks = toks;
+          en_toks.push_back(bpe_encode_bytes("\xC3\xA9"));  // 9: 'é' (U+00E9, European accented Latin)
+          en_toks.push_back(bpe_encode_bytes("\xC3\x97"));  // 10: '×' (U+00D7, math multiplication)
+          std::vector<int32_t> en_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_en = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::En);
+          check(!m_en.is_banned(0) && !m_en.is_banned(7) && !m_en.is_banned(10),
+                "PASS 35.3: En profile keeps ASCII, control tokens, and math ×");
+          check(m_en.is_banned(1) && m_en.is_banned(6) && m_en.is_banned(9) && m_en.is_banned(2),
+                "PASS 35.3: En profile bans Hangul, Hangul lead fragments, accented Latin, and CJK");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 7, 10}),
+                "PASS 35.3: En auto activates on English prompt");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 1}),
+                "PASS 35.3: En auto disarms on Korean prompt");
+
+          const auto m_lat = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::Latin);
+          check(!m_lat.is_banned(0) && !m_lat.is_banned(9) && !m_lat.is_banned(10),
+                "PASS 35.3: Latin profile keeps ASCII and European accented Latin");
+          check(m_lat.is_banned(1) && m_lat.is_banned(6) && m_lat.is_banned(2),
+                "PASS 35.3: Latin profile bans Hangul and CJK");
+
+          vx::spec::parse_lang_guard_spec("auto-ko-only", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: parse_lang_guard_spec auto-ko-only");
+          vx::spec::parse_lang_guard_spec("force", "ko", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: explicit --lang-profile ko resolves to KoOnly");
+          std::vector<std::string> ko_toks = en_toks;
+          ko_toks.push_back("<|im_start|>");                // 11: control
+          ko_toks.push_back(bpe_encode_bytes("user"));      // 12: chat role header
+          ko_toks.push_back(bpe_encode_bytes("assistant")); // 13: chat role header
+          ko_toks.push_back(bpe_encode_bytes("123"));       // 14: digits -> keep
+          std::vector<int32_t> ko_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_ko = vx::spec::build_lang_guard_mask_from_tokens(ko_toks, ko_types, 15, vx::spec::LangGuardProfile::KoOnly);
+          check(!m_ko.is_banned(1) && !m_ko.is_banned(6) && !m_ko.is_banned(7) && !m_ko.is_banned(11) && !m_ko.is_banned(14),
+                "PASS 35.3: KoOnly profile keeps Hangul, Hangul lead fragments, digits, and control tokens");
+          check(m_ko.is_banned(0) && m_ko.is_banned(2) && m_ko.is_banned(9) && m_ko.is_banned(12),
+                "PASS 35.3: KoOnly profile bans ASCII English letters, accented Latin, and CJK in output");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto activates on pure-Korean chat prompt despite <|im_start|>user/assistant role headers");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto steps aside when user prompt contains English/code words");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto requires at least one Hangul token in prompt");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m_ko, {11, 12, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly force always enforces pure Korean output");
+          // P1 #5 regression: KoOnly must still populate en_soft_bits independently so auto-ko-only + --ko-en-penalty works when hard guard disarms
+          check(m_ko.has_en_soft() && m_ko.is_en_soft(0),
+                "PASS 35.3: KoOnly must preserve en_soft_bits for English prose tokens independently of hard ban");
+          // P1 #6 regression: --ban-mask reload + aux population must preserve profile, role-header skipping, and non-trigger fullwidth punct
+          {
+            ScopedTempFile ko_ban_file("ko_only_ban_mask");
+            {
+              std::ofstream bf(ko_ban_file.path, std::ios::binary | std::ios::trunc);
+              bf.write(reinterpret_cast<const char*>(m_ko.ban_bits.data()),
+                       static_cast<std::streamsize>(m_ko.ban_bits.size() * sizeof(uint32_t)));
+            }
+            auto m_reloaded = vx::spec::load_lang_guard_mask_file(
+                ko_ban_file.path, static_cast<int32_t>(ko_toks.size()), vx::spec::LangGuardProfile::KoOnly);
+            // Without tokenizer aux, KoOnly fallback must not silently disable auto mode on clean Hangul prompts
+            check(m_reloaded.profile == vx::spec::LangGuardProfile::KoOnly,
+                  "PASS 35.3: load_lang_guard_mask_file must store selected profile");
+            check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {1, 14}),
+                  "PASS 35.3: --ban-mask without tokenizer aux must not silently disable auto-ko-only");
+            // With tokenizer aux populated, full KoOnly role-header skip + fullwidth-punct non-trigger rules are restored
+            vx::spec::populate_lang_guard_aux_from_tokens(
+                m_reloaded, ko_toks, ko_types, 15, vx::spec::LangGuardProfile::KoOnly);
+            check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {11, 12, 1, 8, 14, 7, 11, 13}),
+                  "PASS 35.3: --ban-mask + aux must restore KoOnly role-header skipping and non-trigger fullwidth punct");
+            check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_reloaded, {11, 12, 1, 0, 7, 11, 13}),
+                  "PASS 35.3: --ban-mask + aux must still disarm auto-ko-only on English user tokens");
+            check(m_reloaded.has_en_soft() && m_reloaded.is_en_soft(0),
+                  "PASS 35.3: --ban-mask + aux must populate en_soft_bits");
+          }
+        }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
           bool threw_all_toks = false;
@@ -6740,6 +6833,358 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 55 auto RAM-KV rebalance and separated FITQ/E2 CPU INT8 activation gate verified");
+    }
+
+    // PASS 56: VoltaXceed backport contracts — EN-DFlash2 vocab auto-discovery, --mode lossless compat, VX_PF_LASTDEAD=1 & VX_LANG_PROFILE registry parity
+    {
+      bool found_lastdead_on = false;
+      bool found_lang_profile = false;
+      for (const auto& ev : vx::kPublicEnvVars) {
+        if (ev.name == "VX_PF_LASTDEAD") found_lastdead_on = (ev.default_val == "1");
+        if (ev.name == "VX_LANG_PROFILE") found_lang_profile = (ev.default_val == "ko-en");
+      }
+      check(found_lastdead_on, "PASS 56.1: vx::kPublicEnvVars VX_PF_LASTDEAD default_val must be '1'");
+      check(found_lang_profile, "PASS 56.1: vx::kPublicEnvVars VX_LANG_PROFILE default_val must be 'ko-en'");
+
+      // 56.2: --mode lossless compat_allowed admits batch-invariant default_mode_only lossless entries (e.g. dense2), while plain Exact/Reproducible reject them
+      {
+        vx::kern::Entry ent;
+        ent.op = "gemv";
+        ent.impl = "dense2";
+        ent.format = vx::kern::kAnyFormat;
+        ent.kcheck_compat = true;
+        ent.batch_invariant = true;
+        ent.default_mode_only = true;
+        ent.r_min = 1;
+        ent.r_max = 64;
+
+        vx::kern::Selection sel_lossless;
+        sel_lossless.mode = vx::kern::Mode::Exact;
+        sel_lossless.lossless_preset = true;
+        check(ent.compat_allowed(sel_lossless, 1),
+              "PASS 56.2: --mode lossless must admit batch-invariant default_mode_only lossless compat entries");
+
+        vx::kern::Selection sel_exact;
+        sel_exact.mode = vx::kern::Mode::Exact;
+        sel_exact.lossless_preset = false;
+        check(!ent.compat_allowed(sel_exact, 1),
+              "PASS 56.2: plain --mode exact must reject unverified compat entries");
+
+        vx::kern::Selection sel_lossless_repro = sel_lossless;
+        sel_lossless_repro.require_batch_invariance = true;
+        check(!ent.compat_allowed(sel_lossless_repro, 1),
+              "PASS 56.2: --mode lossless + require_batch_invariance must still enforce default_mode_only");
+      }
+
+      // 56.3: EN-DFlash2 vocab discovery (co-located vocab64k_en.txt highest priority + prefer_en_override picking *_en_vocab64k_ids.txt before 128K)
+      {
+        const auto tmp_root = std::filesystem::temp_directory_path() / "vx_pass56_en_vocab";
+        std::error_code ec_rm;
+        std::filesystem::remove_all(tmp_root, ec_rm);
+        std::filesystem::create_directories(tmp_root / "drafter_en");
+        std::filesystem::create_directories(tmp_root / "drafter_plain");
+        std::filesystem::create_directories(tmp_root / "gguf_dir");
+        auto touch_v = [](const std::filesystem::path& fp, int n_rows) {
+          std::ofstream f(fp, std::ios::binary | std::ios::trunc);
+          for (int i = 0; i < n_rows; ++i) f << i << "\n";
+        };
+        touch_v(tmp_root / "drafter_en" / "vocab64k_en.txt", 3);
+        touch_v(tmp_root / "gguf_dir" / "qwen4_enko_vocab128k_ids.txt", 6);
+        touch_v(tmp_root / "gguf_dir" / "qwen4_en_vocab64k_ids.txt", 4);
+        const std::string got_coloc = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_en"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
+        check(got_coloc.find("vocab64k_en.txt") != std::string::npos,
+              "PASS 56.3: co-located drafter_en/vocab64k_en.txt must take highest priority over 128K");
+        const std::string got_en_ov = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/true);
+        check(got_en_ov.find("qwen4_en_vocab64k_ids.txt") != std::string::npos,
+              "PASS 56.3: prefer_en_override=true must prefer qwen4_en_vocab64k_ids.txt over 128K");
+        const std::string got_ko_def = vx::spec::dflash2::resolve_vocab_file_path(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+            /*hidden_size=*/2048, /*active_vocab=*/248320, /*prefer_128k=*/true, {}, /*prefer_en_override=*/false);
+        check(got_ko_def.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+              "PASS 56.3: explicit prefer_en_override=false must select qwen4_enko_vocab128k_ids.txt");
+        // P1 #3 regression: explicit CLI ko-en (prefer_en_override=false) must override VX_LANG_PROFILE=en in env,
+        // while std::nullopt falls back to VX_LANG_PROFILE=en.
+        {
+          ScopedEnv env_lp_en("VX_LANG_PROFILE", "en");
+          const std::string got_env_fallback = vx::spec::dflash2::resolve_vocab_file_path(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+              2048, 248320, true, {}, std::nullopt);
+          check(got_env_fallback.find("qwen4_en_vocab64k_ids.txt") != std::string::npos,
+                "PASS 56.3: std::nullopt must fall back to VX_LANG_PROFILE=en");
+          const std::string got_cli_override = vx::spec::dflash2::resolve_vocab_file_path(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+              2048, 248320, true, {}, false);
+          check(got_cli_override.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+                "PASS 56.3: explicit CLI prefer_en_override=false must take precedence over VX_LANG_PROFILE=en");
+          check(vx::spec::dflash2::resolve_vocab_head_rows(
+                    vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                    2048, 248320, true, {}, false) == 6,
+                "PASS 56.3: resolve_vocab_head_rows explicit false must override VX_LANG_PROFILE=en");
+          check(vx::spec::dflash2::resolve_vocab_head_rows(
+                    vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                    2048, 248320, true, {}, std::nullopt) == 4,
+                "PASS 56.3: resolve_vocab_head_rows std::nullopt must honor VX_LANG_PROFILE=en");
+        }
+        check(vx::spec::dflash2::resolve_vocab_head_rows(
+                  vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                  2048, 248320, true, {}, true) == 4,
+              "PASS 56.3: resolve_vocab_head_rows must honor prefer_en_override=true");
+        check(vx::spec::dflash2::resolve_vocab_head_rows(
+                  vx::platform::path_to_utf8(tmp_root / "drafter_plain"), tmp_root / "gguf_dir",
+                  2048, 248320, true, {}, false) == 6,
+              "PASS 56.3: resolve_vocab_head_rows explicit false must read 128K file row count");
+        vx::spec::dflash2::CheckpointShape d2_sh_t{};
+        d2_sh_t.hidden_size = 2048;
+        d2_sh_t.vocab = 248320;
+        vx::spec::dflash2::DraftPlanOverride ov_en{};
+        ov_en.prefer_en_vocab = true;
+        const auto vp_en = vx::spec::dflash2::make_env_engine_vram_params(
+            vx::platform::path_to_utf8(tmp_root / "drafter_plain"), d2_sh_t, tmp_root / "gguf_dir",
+            8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_en);
+        check(vp_en.head_vocab_rows == 4,
+              "PASS 56.3: make_env_engine_vram_params must propagate plan_ov.prefer_en_vocab to head_vocab_rows");
+        {
+          ScopedEnv env_lp_en2("VX_LANG_PROFILE", "en");
+          vx::spec::dflash2::DraftPlanOverride ov_ko{};
+          ov_ko.prefer_en_vocab = false;
+          const auto vp_ko = vx::spec::dflash2::make_env_engine_vram_params(
+              vx::platform::path_to_utf8(tmp_root / "drafter_plain"), d2_sh_t, tmp_root / "gguf_dir",
+              8, 248320, 1, 4096, 24ULL << 30, {}, 8, 8, 248320, 248320, 0ULL, {}, ov_ko);
+          check(vp_ko.head_vocab_rows == 6,
+                "PASS 56.3: make_env_engine_vram_params explicit prefer_en_vocab=false must override VX_LANG_PROFILE=en");
+          // Shared CLI resolver parity (`vx plan`, `vx plan --notice`, `vx serve`)
+          check(vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab honors VX_LANG_PROFILE=en when CLI omitted");
+          check(!vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, "ko-en"),
+                "PASS 56.4: resolve_cli_prefer_en_vocab explicit --lang-profile ko-en overrides env");
+        }
+        {
+          ScopedEnv env_lp_clr("VX_LANG_PROFILE", nullptr);
+          ScopedEnv env_lg_clr("VX_LANG_GUARD", nullptr);
+          check(!vx::plan::resolve_cli_prefer_en_vocab(std::nullopt, std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab defaults to non-EN when CLI and env are unset");
+          check(vx::plan::resolve_cli_prefer_en_vocab("auto-en", std::nullopt),
+                "PASS 56.4: resolve_cli_prefer_en_vocab --lang-guard auto-en resolves EN independently of env");
+        }
+        // P1 #4 / Round 3 regression: unified DMTP drafter resolution (`None`/`Embedded`/`External`, --arm, external MTP validation)
+        {
+          ScopedEnv env_dr_clr("VX_DRAFTER", nullptr);
+          ScopedEnv env_hm_clr("VX_DFLASH2_HYBRID_MTP", nullptr);
+          const auto r_emb = vx::spec::dflash2::resolve_dmtp_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false);
+          check(r_emb.kind == vx::spec::dflash2::MtpDrafterKind::Embedded && r_emb.usable(),
+                "PASS 56.5: embedded MTP resolves to Embedded");
+          const auto r_arm = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false, false, {}, /*allow_auto_drafter=*/false);
+          check(r_arm.kind == vx::spec::dflash2::MtpDrafterKind::None && !r_arm.usable(),
+                "PASS 56.5: --arm (allow_auto_drafter=false) disables auto embedded MTP and DMTP");
+          const auto r_none = vx::spec::dflash2::resolve_dmtp_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false);
+          check(r_none.kind == vx::spec::dflash2::MtpDrafterKind::None && !r_none.usable(),
+                "PASS 56.5: model lacking embedded/external MTP disables DMTP in planner and runtime");
+          const auto r_bad_emb = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false, true, "@embedded");
+          check(!r_bad_emb.usable(),
+                "PASS 56.5: explicit --drafter @embedded on model without embedded MTP must resolve to None");
+          const auto ext_vxd = tmp_root / "gguf_dir" / "ext_mtp.vxd";
+          {
+            std::ofstream ef(ext_vxd, std::ios::binary | std::ios::trunc);
+            ef << "VXD1dummy";
+          }
+          const auto r_ext = vx::spec::dflash2::resolve_dmtp_drafter(
+              tmp_root / "gguf_dir", /*has_embedded_mtp=*/false, false, true,
+              vx::platform::path_to_utf8(ext_vxd), true, /*require_min_size_and_magic=*/false);
+          check(r_ext.kind == vx::spec::dflash2::MtpDrafterKind::External && r_ext.usable(),
+                "PASS 56.5: explicit external --drafter resolves to External for unified external MTP VRAM accounting");
+          {
+            ScopedEnv env_hm_off("VX_DFLASH2_HYBRID_MTP", "0");
+            check(!vx::spec::dflash2::dmtp_has_usable_drafter(tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false),
+                  "PASS 56.5: VX_DFLASH2_HYBRID_MTP=0 without explicit drafter disables DMTP budgeting");
+            check(vx::spec::dflash2::dmtp_has_usable_drafter(
+                      tmp_root / "gguf_dir", /*has_embedded_mtp=*/true, false,
+                      /*has_explicit_drafter_flag=*/true, "@embedded"),
+                  "PASS 56.5: explicit --drafter @embedded still enables DMTP when VX_DFLASH2_HYBRID_MTP=0");
+          }
+          // Round 4 P1-1 & P1-2 regression: unified Native MTP VRAM & diet model (external full-vocab / explicit
+          // residency overrides + auxiliary VX_DFLASH2_DEVICE=1 target-GPU MTP accounting in planned_non_expert_bytes)
+          {
+            using namespace vx::spec::dflash2;
+            NativeMtpVramParams p_def{};
+            p_def.kind = MtpDrafterKind::External;
+            p_def.n_expert = 256;
+            p_def.n_expert_used = 8;
+            p_def.slots = 1;
+            const auto e_def = estimate_native_mtp_vram(p_def);
+            check(e_def.base_bytes == 1'210'000'000ULL && e_def.diet_can_share_head && e_def.diet_can_shrink_exp &&
+                      e_def.diet_resident_experts == 96 && e_def.diet_bytes < e_def.base_bytes,
+                  "PASS 56.5: default external MTP base=1.21GB with lossless head+LRU diet savings");
+
+            NativeMtpVramParams p_full_all = p_def;
+            p_full_all.has_explicit_draft_vocab = true;
+            p_full_all.explicit_draft_vocab = "full";
+            p_full_all.has_explicit_mtp_resident = true;
+            p_full_all.explicit_mtp_resident = 256;
+            const auto e_full_all = estimate_native_mtp_vram(p_full_all);
+            check(e_full_all.base_bytes == 1'700'000'000ULL && e_full_all.diet_savings == 0ULL &&
+                      e_full_all.diet_bytes == 1'700'000'000ULL,
+                  "PASS 56.5: external MTP --draft-vocab full --mtp-resident 256 must charge 1.70GB with zero diet savings");
+
+            NativeMtpVramParams p_mh = p_def;
+            p_mh.has_explicit_main_head = true;
+            p_mh.explicit_main_head = true;
+            const auto e_mh = estimate_native_mtp_vram(p_mh);
+            check(e_mh.base_bytes == kExternalMtpBodyEstBytes && !e_mh.diet_can_share_head && e_mh.diet_can_shrink_exp,
+                  "PASS 56.5: external MTP --main-head 1 charges 1.062GB body only (0B head)");
+
+            // Round 5 P1-1 regression: runtime resolved_compact_vocab=false must take priority over
+            // has_explicit_draft_vocab=true (e.g. VX_DRAFT_VOCAB set while --mode exact skips auto-vocab)
+            NativeMtpVramParams p_res_full = p_def;
+            p_res_full.has_explicit_draft_vocab = true;
+            p_res_full.explicit_draft_vocab = "vocab64k_ids.txt";
+            p_res_full.resolved_compact_vocab = false;
+            p_res_full.has_explicit_mtp_resident = true;
+            p_res_full.explicit_mtp_resident = 256;
+            const auto e_res_full = estimate_native_mtp_vram(p_res_full);
+            check(e_res_full.base_bytes == 1'700'000'000ULL && e_res_full.diet_bytes == 1'700'000'000ULL,
+                  "PASS 56.5: resolved_compact_vocab=false with has_explicit_draft_vocab=true must charge 1.70GB");
+
+            // End-to-end evaluate_model_vram_plan planned_non_expert_bytes checks (P1-1 + P1-2)
+            const auto dmtp_dir = tmp_root / "dmtp_ckpt";
+            std::filesystem::create_directories(dmtp_dir, ec_rm);
+            {
+              const std::string hdr = "{\"mtp_prefix_conditioner.linear_fc.weight\":{\"dtype\":\"BF16\",\"shape\":[2560,5120],\"data_offsets\":[0,0]}}";
+              const uint64_t hlen = hdr.size();
+              std::ofstream sf(dmtp_dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+              sf.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+              sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            }
+            const auto gguf_p = tmp_root / "gguf_dir" / "dmtp_planner_test.gguf";
+            const std::vector<TestKv> kvs = {
+                TestKv::str("general.architecture", "qwen4exp"),
+                TestKv::i32("qwen4exp.block_count", 4),
+                TestKv::i32("qwen4exp.embedding_length", 2560),
+                TestKv::i32("qwen4exp.context_length", 8192),
+                TestKv::i32("qwen4exp.attention.head_count", 16),
+                TestKv::i32("qwen4exp.attention.head_count_kv", 2),
+                TestKv::i32("qwen4exp.attention.key_length", 256),
+                TestKv::i32("qwen4exp.attention.value_length", 256),
+                TestKv::i32("qwen4exp.rope.dimension_count", 64),
+                TestKv::i32("qwen4exp.expert_count", 256),
+                TestKv::i32("qwen4exp.expert_used_count", 8),
+                TestKv::i32("qwen4exp.expert_feed_forward_length", 512),
+                TestKv::i32("qwen4exp.expert_shared_feed_forward_length", 512),
+                TestKv::i32("qwen4exp.ssm.conv_kernel", 4),
+                TestKv::i32("qwen4exp.ssm.state_size", 128),
+                TestKv::i32("qwen4exp.ssm.group_count", 16),
+                TestKv::i32("qwen4exp.ssm.time_step_rank", 48),
+                TestKv::i32("qwen4exp.ssm.inner_size", 6144),
+                TestKv::i32("qwen4exp.hyper_connection.count", 4),
+                TestKv::i32("qwen4exp.hyper_connection.low_rank", 32),
+                TestKv::i32("qwen4exp.attention.indexer.head_count", 32),
+                TestKv::i32("qwen4exp.attention.indexer.key_length", 128),
+                TestKv::i32("qwen4exp.attention.indexer.top_k", 2048),
+                TestKv::i32_arr("qwen4exp.attention.compress_ratios", {0, 0, 0, 4}),
+                TestKv::i32_arr("qwen4exp.ple.layers", {0, 1, 2}),
+                TestKv::i32("qwen4exp.ple.ngram_size", 3),
+                TestKv::i32("qwen4exp.ple.heads_per_ngram", 8),
+                TestKv::i32("qwen4exp.embedding_length_per_layer_input", 256),
+                TestKv::i32("qwen4exp.vocab_size", 248320),
+            };
+            write_test_gguf(gguf_p, kvs, {{"token_embd.weight", {32u, 4u}, 0u, 0u}}, 512u);
+            const auto mf_d = vx::gguf::ModelFiles::open(gguf_p);
+            const auto mb_d = vx::model::bind_qwen4exp(mf_d);
+            vx::kern::Selection sel_d{};
+            sel_d.mode = vx::kern::Mode::Default;
+
+            ScopedEnv env_avp_clr("VX_AUTO_VRAM_PLAN", nullptr);
+            ScopedEnv env_d2_dev_clr("VX_DFLASH2_DEVICE", nullptr);
+            ScopedEnv env_d2_dev2_clr("VX_DFLASH2_DEVICE2", nullptr);
+            ScopedEnv env_dv_clr("VX_DRAFT_VOCAB", nullptr);
+            ScopedEnv env_d2_q4_clr("VX_DFLASH2_Q4", nullptr);
+            ScopedEnv env_d2_he_clr("VX_DFLASH2_HOST_EMB", nullptr);
+            ScopedEnv env_d2_hcb_clr("VX_DFLASH2_HOST_CB", nullptr);
+
+            vx::plan::ModelVramPlanOptions o_base{};
+            o_base.avail_vram_bytes = 24'000'000'000ULL;
+            o_base.slots = 1;
+            o_base.ctx = 4096;
+            o_base.prefill_allowed = false;
+            o_base.stage_exp_for_hint = 28'000'000'000ULL;  // offload regime (0.25 < cov < 0.95) -> dmtp_diet eligible
+            o_base.planned_stage_devs = {0};
+
+            const auto r_no_d2 = vx::plan::evaluate_model_vram_plan(mf_d, mb_d, sel_d, o_base);
+
+            // P1-1: co-resident external MTP default vs --draft-vocab full --mtp-resident 256
+            auto o_co_def = o_base;
+            o_co_def.allow_dflash2 = true;
+            o_co_def.dflash2_model_dir = vx::platform::path_to_utf8(dmtp_dir);
+            o_co_def.mtp_drafter_kind = MtpDrafterKind::External;
+            o_co_def.external_mtp_bytes = kExternalMtpBodyEstBytes;
+            const auto r_co_def = vx::plan::evaluate_model_vram_plan(mf_d, mb_d, sel_d, o_co_def);
+
+            auto o_co_full = o_co_def;
+            o_co_full.has_explicit_draft_vocab = true;
+            o_co_full.explicit_draft_vocab = "full";
+            o_co_full.has_explicit_mtp_resident = true;
+            o_co_full.explicit_mtp_resident = 256;
+            const auto r_co_full = vx::plan::evaluate_model_vram_plan(mf_d, mb_d, sel_d, o_co_full);
+
+            check(r_co_def.plan.dmtp_diet && r_co_full.plan.planned_non_expert_bytes > r_co_def.plan.planned_non_expert_bytes &&
+                      (r_co_full.plan.planned_non_expert_bytes - r_co_def.plan.planned_non_expert_bytes) ==
+                          (1'700'000'000ULL - e_def.diet_bytes),
+                  "PASS 56.5: P1-1 co-resident external MTP --draft-vocab full --mtp-resident 256 must preserve full 1.70GB in planned_non_expert_bytes");
+
+            // P1-2: auxiliary DFlash2 GPU (VX_DFLASH2_DEVICE=1 while target runs on GPU 0)
+            {
+              ScopedEnv env_d2_aux("VX_DFLASH2_DEVICE", "1");
+              const auto r_aux_def = vx::plan::evaluate_model_vram_plan(mf_d, mb_d, sel_d, o_co_def);
+              const auto r_aux_full = vx::plan::evaluate_model_vram_plan(mf_d, mb_d, sel_d, o_co_full);
+              check(!r_aux_def.dflash2_plan.active && !r_aux_full.dflash2_plan.active,
+                    "PASS 56.5: P1-2 auxiliary VX_DFLASH2_DEVICE=1 must keep target-GPU DFlash2 plan inactive");
+              check(r_aux_def.plan.dmtp_diet &&
+                        (r_aux_def.plan.planned_non_expert_bytes - r_no_d2.plan.planned_non_expert_bytes) == e_def.diet_bytes,
+                    "PASS 56.5: P1-2 auxiliary VX_DFLASH2_DEVICE=1 must still charge target-GPU Native MTP (diet) in planned_non_expert_bytes");
+              check((r_aux_full.plan.planned_non_expert_bytes - r_no_d2.plan.planned_non_expert_bytes) == 1'700'000'000ULL,
+                    "PASS 56.5: P1-2 auxiliary VX_DFLASH2_DEVICE=1 with --draft-vocab full --mtp-resident 256 must charge exact 1.70GB on target GPU");
+
+              // End-to-end evaluate_cli_vram_plan forwarding check (--draft-vocab full --mtp-resident 256 + VX_DFLASH2_DEVICE=1)
+              ScopedEnv env_d2_m("VX_DFLASH2_MODEL", vx::platform::path_to_utf8(dmtp_dir).c_str());
+              auto mb_emb = mb_d;
+              mb_emb.has_embedded_mtp = true;
+              mb_emb.bytes.mtp = 900'000'000ULL;
+              mb_emb.bytes.routed_expert = 28'000'000'000ULL;
+              const std::vector<vx::plan::Card> cards_24 = {{24'000'000'000ULL, "24 GB"}};
+              vx::plan::CliVramPlanInputs cli_def{};
+              cli_def.slots = 1;
+              cli_def.ctx = 4096;
+              cli_def.no_prefill = true;
+              cli_def.card_devs = {0};
+              const auto r_cli_def = vx::plan::evaluate_cli_vram_plan(mf_d, mb_emb, cards_24, sel_d, cli_def);
+              auto cli_full = cli_def;
+              cli_full.has_draft_vocab_opt = true;
+              cli_full.draft_vocab_opt = "full";
+              cli_full.mtp_resident_opt = "256";
+              const auto r_cli_full = vx::plan::evaluate_cli_vram_plan(mf_d, mb_emb, cards_24, sel_d, cli_full);
+              NativeMtpVramParams p_emb_def{};
+              p_emb_def.kind = MtpDrafterKind::Embedded;
+              p_emb_def.embedded_mtp_bytes = 900'000'000ULL;
+              p_emb_def.n_expert = 256;
+              p_emb_def.n_expert_used = 8;
+              p_emb_def.slots = 1;
+              const auto e_emb_def = estimate_native_mtp_vram(p_emb_def);
+              check(r_cli_def.plan.dmtp_diet &&
+                        (r_cli_full.plan.planned_non_expert_bytes - r_cli_def.plan.planned_non_expert_bytes) ==
+                            (900'000'000ULL - e_emb_def.diet_bytes),
+                    "PASS 56.5: evaluate_cli_vram_plan must forward --draft-vocab and --mtp-resident into target-GPU MTP budget");
+            }
+          }
+        }
+        std::filesystem::remove_all(tmp_root, ec_rm);
+      }
+
+      std::puts("PASS 56 EN-DFlash2 vocab discovery, --mode lossless compat, and VX_PF_LASTDEAD=1/VX_LANG_PROFILE registry parity verified");
     }
 
 #if defined(VX_HAVE_CUDA)

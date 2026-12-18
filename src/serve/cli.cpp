@@ -65,6 +65,7 @@ extern char** environ;
 #include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/lang_guard.h"
 #include "spec/prose.h"
 #include "vision/image.h"
 #include "vision/vision_model.h"
@@ -224,13 +225,13 @@ const std::set<std::string> kValueOpts = {
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
-    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "kv", "mode", "disable",
+    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
@@ -1201,6 +1202,8 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   const double top_nsigma_d = a.getd("top-nsigma", 0.0);
   const double xtc_prob_d = a.getd("xtc-probability", 0.0);
   const double xtc_thr_d = a.getd("xtc-threshold", 0.1);
+  const double rep_pen_d = a.getd("repeat-penalty", 1.0);
+  const double dry_mult_d = a.getd("dry-multiplier", 0.0);
   if (temp_d < 0.0 || temp_d > 1e6) fail("--temperature {}: expected in [0, 1e6]", temp_d);
   if (top_p_d < 0.0 || top_p_d > 1.0) fail("--top-p {}: expected in [0, 1]", top_p_d);
   if (top_k_i < -1) fail("--top-k {}: expected >= -1", top_k_i);
@@ -1208,6 +1211,8 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   if (top_nsigma_d < 0.0 || top_nsigma_d > 100.0) fail("--top-nsigma {}: expected in [0, 100]", top_nsigma_d);
   if (xtc_prob_d < 0.0 || xtc_prob_d > 1.0) fail("--xtc-probability {}: expected in [0, 1]", xtc_prob_d);
   if (xtc_thr_d <= 0.0 || xtc_thr_d > 0.5) fail("--xtc-threshold {}: expected in (0, 0.5]", xtc_thr_d);
+  if (rep_pen_d <= 0.0 || rep_pen_d > 100.0) fail("--repeat-penalty {}: expected in (0, 100]", rep_pen_d);
+  if (dry_mult_d < 0.0 || dry_mult_d > 100.0) fail("--dry-multiplier {}: expected in [0, 100]", dry_mult_d);
   c.temperature = static_cast<float>(temp_d);
   c.top_p = static_cast<float>(top_p_d);
   c.top_k = top_k_i;
@@ -1215,6 +1220,8 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   c.top_nsigma = static_cast<float>(top_nsigma_d);
   c.xtc_probability = static_cast<float>(xtc_prob_d);
   c.xtc_threshold = static_cast<float>(xtc_thr_d);
+  c.repeat_penalty = static_cast<float>(rep_pen_d);
+  c.dry_multiplier = static_cast<float>(dry_mult_d);
   resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose, &c.relax_domain);
   const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
   const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
@@ -1397,7 +1404,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   rt->backends = std::move(backends);
   rt->sched = std::make_unique<Scheduler>(*rt->backends[0], sched_config(a, *rt->backends[0], &rt->m));
   for (size_t r = 1; r < rt->backends.size(); ++r) rt->sched->add_replica(*rt->backends[r]);
-  rt->api = std::make_unique<Api>(*rt->sched, *rt->m.tok, rt->m.tmpl.get(), rt->m.trie, api_config(a, &rt->m, rt->backends[0].get()));
+  const ApiConfig serve_ac = api_config(a, &rt->m, rt->backends[0].get());
+  rt->api = std::make_unique<Api>(*rt->sched, *rt->m.tok, rt->m.tmpl.get(), rt->m.trie, serve_ac);
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1483,6 +1491,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (want_gpu && !rt->backends[0]->info().drafter && !a.has("no-drafter") &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
+  }
+  {
+    const char* env_lg = std::getenv("VX_LANG_GUARD");
+    const bool lg_off = !a.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
+    const bool unshaped_full_vocab =
+        serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
+    if (want_gpu && (lg_off || unshaped_full_vocab)) {
+      std::printf(
+          "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
+          "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
+    }
   }
   if (a.has("port-file")) {
     std::ofstream pf(utf8_path(a.get("port-file")));
@@ -1796,6 +1815,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
+  const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
+  const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
@@ -1805,6 +1826,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_top_p && (*opt_top_p < 0.0 || *opt_top_p > 1.0)) fail("--top-p {}: expected in [0, 1]", *opt_top_p);
   if (opt_top_k && *opt_top_k < -1) fail("--top-k {}: expected >= -1", *opt_top_k);
   if (opt_min_p && (*opt_min_p < 0.0 || *opt_min_p > 1.0)) fail("--min-p {}: expected in [0, 1]", *opt_min_p);
+  if (opt_rep_pen && (*opt_rep_pen <= 0.0 || *opt_rep_pen > 100.0)) fail("--repeat-penalty {}: expected in (0, 100]", *opt_rep_pen);
+  if (opt_dry_mult && (*opt_dry_mult < 0.0 || *opt_dry_mult > 100.0)) fail("--dry-multiplier {}: expected in [0, 100]", *opt_dry_mult);
   if (opt_max_tokens && *opt_max_tokens < 1) fail("--max-tokens {}: expected >= 1", *opt_max_tokens);
   if (opt_relax && (*opt_relax < 0.0 || *opt_relax > 1.0)) fail("--relax {}: expected in [0, 1]", *opt_relax);
   if (opt_relax_prose && (*opt_relax_prose < -1.0 || *opt_relax_prose > 1.0)) fail("--relax-prose {}: expected in [-1, 1]", *opt_relax_prose);
@@ -1891,6 +1914,8 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (opt_top_p.has_value()) body["top_p"] = *opt_top_p;
     if (opt_top_k.has_value()) body["top_k"] = *opt_top_k;
     if (opt_min_p.has_value()) body["min_p"] = *opt_min_p;
+    if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
+    if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
     if (opt_seed.has_value()) body["seed"] = *opt_seed;
     if (opt_max_tokens.has_value()) body["max_tokens"] = *opt_max_tokens;
     if (chat_no_relax) {
@@ -2093,7 +2118,13 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const std::string track_off_s = a.get("track-off", "none");
   const std::string pf_ws_s = a.get("prefill-ws-mb", "");
   const std::string draft_s = a.get("draft", "");
+  const std::string drafter_s = a.get("drafter", "");
+  const std::string draft_vocab_s = a.get("draft-vocab", "");
+  const std::string mtp_res_s = a.get("mtp-resident", "");
+  const std::string mtp_rows_s = a.has("mtp-rows") ? a.get("mtp-rows", "") : a.get("rows", "");
   const std::string par_s = a.get("parallel", "");
+  const std::string lg_s = a.get("lang-guard", "");
+  const std::string lp_s = a.get("lang-profile", "");
   plan::CliVramPlanInputs cli_vp{};
   cli_vp.slots = req_slots_hint;
   cli_vp.ctx = req_ctx_hint;
@@ -2104,10 +2135,22 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
   cli_vp.no_drafter = a.has("no-drafter");
   if (a.has("draft")) cli_vp.draft_opt = draft_s;
+  cli_vp.has_drafter_opt = a.has("drafter");
+  cli_vp.drafter_opt = drafter_s;
+  cli_vp.allow_auto_drafter = !a.has("arm");
+  cli_vp.has_main_head_opt = a.has("main-head");
+  cli_vp.main_head_opt = a.get("main-head", "0") != "0";
+  cli_vp.has_draft_vocab_opt = a.has("draft-vocab");
+  cli_vp.draft_vocab_opt = draft_vocab_s;
+  if (a.has("mtp-resident")) cli_vp.mtp_resident_opt = mtp_res_s;
+  if (a.has("mtp-rows") || a.has("rows")) cli_vp.mtp_rows_opt = mtp_rows_s;
   cli_vp.parallel_opt = par_s;
   cli_vp.cc_major = min_cc_major;
   cli_vp.cc_minor = min_cc_minor;
   cli_vp.card_devs = plan_devs;
+  cli_vp.prefer_en_vocab = plan::resolve_cli_prefer_en_vocab(
+      a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
+      a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {
@@ -3396,9 +3439,10 @@ void usage() {
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
-      "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"
-      "           [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
-      "           [--remeasure] [--backend gpu|mock]\n"
+      "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--dry-multiplier M]\n"
+      "           [--lang-guard off|auto|force|auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only] [--lang-profile ko-en|en|latin|ko]\n"
+      "           [--mode default|exact|lossless|reproducible|fast] [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST]\n"
+      "           [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--image <img.png>] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--image <img.png>] [--system TEXT] [--no-think] [--show-reasoning]\n"
       "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url ...]\n"

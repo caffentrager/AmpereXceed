@@ -119,7 +119,7 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   } else {
     s.disable = {(s.mode == kern::Mode::Default || preset.lossless_alias) ? "none" : "*/dense2"};
   }
-  if (s.mode != kern::Mode::Default && !s.has_disable("*/dense2", false)) {
+  if (s.mode != kern::Mode::Default && !preset.lossless_alias && !s.has_disable("*/dense2", false)) {
     if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "*/dense2";
     else s.disable.push_back("*/dense2");
   }

@@ -1271,7 +1271,7 @@ struct Api::Impl {
     sc.penalty_last_n = (j.contains("penalty_last_n") && !j["penalty_last_n"].is_null())
                             ? num_int(j, "penalty_last_n", sc.penalty_last_n)
                             : num_int(j, "repeat_last_n", sc.penalty_last_n);
-    sc.dry_multiplier = num_float(j, "dry_multiplier", 0.f);
+    sc.dry_multiplier = num_float(j, "dry_multiplier", c.dry_multiplier);
     sc.dry_base = num_float(j, "dry_base", sc.dry_base);
     sc.dry_allowed_length = num_int(j, "dry_allowed_length", sc.dry_allowed_length);
     sc.dry_last_n = (j.contains("dry_penalty_last_n") && !j["dry_penalty_last_n"].is_null())

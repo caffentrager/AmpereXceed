@@ -544,8 +544,9 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
   const auto tap_dump_env = platform::env_utf8("VX_DFLASH2_TAP_DIR");
   const bool d2_tap_dump = tap_dump_env && !tap_dump_env->empty();
+  const bool d2_mode_ok = !exact_mode || sel.lossless_preset;
   const bool d2_tap_active =
-      opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible && !d2_tap_dump;
+      opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible && !d2_tap_dump;
   if (opts.prefill_allowed && !opts.tp_ep) {
     if (opts.prefill_workspace_bytes >= 0) {
       vbi.pf_2buf_bytes = static_cast<uint64_t>(opts.prefill_workspace_bytes);
@@ -613,7 +614,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.dflash2_vocab_explicit = (std::getenv("VX_DFLASH2_VOCAB") && *std::getenv("VX_DFLASH2_VOCAB"));
 
   // Co-resident DFlash2 / DMTP footprint & exact split savings (shared identically by vx plan, notice, and gpu_backend).
-  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && !exact_mode && !reproducible) {
+  if (opts.allow_dflash2 && d2_topo_ok && !d2_dir.empty() && d2_mode_ok && !reproducible) {
     std::vector<int> chk_devs = opts.planned_stage_devs;
     if (chk_devs.empty()) {
       for (size_t i = 0; i < n_stages; ++i) chk_devs.push_back(static_cast<int>(i));
@@ -636,10 +637,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
           mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
       const auto d2_sh = spec::dflash2::read_checkpoint_shape(d2_dir, mb.hp.n_embd, mb.hp.n_vocab);
       const int active_v = spec::dflash2::resolve_active_vocab(d2_sh.vocab, mb.hp.n_vocab, emb_rows, out_rows);
-      const int head_rows_128k =
-          spec::dflash2::resolve_vocab_head_rows(d2_dir, gguf_dir, d2_sh.hidden_size, active_v, true);
-      const int head_rows_64k =
-          spec::dflash2::resolve_vocab_head_rows(d2_dir, gguf_dir, d2_sh.hidden_size, active_v, false);
+      const int head_rows_128k = spec::dflash2::resolve_vocab_head_rows(
+          d2_dir, gguf_dir, d2_sh.hidden_size, active_v, true, {}, opts.prefer_en_vocab);
+      const int head_rows_64k = spec::dflash2::resolve_vocab_head_rows(
+          d2_dir, gguf_dir, d2_sh.hidden_size, active_v, false, {}, opts.prefer_en_vocab);
       auto vp_full = spec::dflash2::make_env_engine_vram_params(
           d2_dir, d2_sh, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
           64ULL << 30, {}, out_type, vbi.cc_major, emb_rows, out_rows);
@@ -668,23 +669,48 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.draft_cb_savings = b_he > b_hcb ? (b_he - b_hcb) : 0ULL;
       vbi.draft_q4_savings = b_hcb > b_q4 ? (b_hcb - b_q4) : 0ULL;
       vbi.draft_head64k_savings = b_h64_ref > b_h64_cmp ? (b_h64_ref - b_h64_cmp) : 0ULL;
-      if (vp_full.is_dmtp) {
-        vbi.is_dmtp = true;
-        if (mb.bytes.mtp > 0) {
-          const uint64_t mtp_base =
-              tp_ep_cliff ? (mb.bytes.mtp / std::max<size_t>(1, n_stages)) : mb.bytes.mtp;
-          const uint64_t mtp_head_est = 148'000'000ULL;  // default 64K Q8_0 compact head when !draft_with_main_head
-          vbi.mtp_fixed_bytes = mtp_base + mtp_head_est;
-          // Lossless DMTP Native MTP diet: share target lm_head (0 B) + LRU 3/8 expert residency (96/256 on Qwen4-35B)
-          const uint64_t mtp_exp_save = (!tp_ep_cliff && mb.hp.n_expert >= 128) ? ((mtp_base * 5ULL) / 8ULL) : 0ULL;
-          vbi.mtp_diet_savings = mtp_head_est + mtp_exp_save;
-        }
-      }
       if (vbi.dflash2_q4_explicit) {
         auto vp_eq4 = vp_hcb;
         vp_eq4.q4_mode = spec::dflash2::resolve_q4_mode(vbi.explicit_dflash2_q4, vbi.cc_major);
         const uint64_t b_eq4 = spec::dflash2::estimate_engine_vram_bytes(d2_sh, vp_eq4);
         vbi.explicit_draft_q4_savings = b_hcb > b_eq4 ? (b_hcb - b_eq4) : 0ULL;
+      }
+    }
+    // Native MTP ALWAYS runs on the target rank(s), even when DFlash2 runs on a separate auxiliary GPU (VX_DFLASH2_DEVICE).
+    if (spec::dflash2::checkpoint_has_dmtp_header(d2_dir)) {
+      vbi.is_dmtp = true;
+      spec::dflash2::MtpDrafterKind mtp_kind = opts.mtp_drafter_kind;
+      if (mtp_kind == spec::dflash2::MtpDrafterKind::None) {
+        if (opts.external_mtp_bytes > 0) mtp_kind = spec::dflash2::MtpDrafterKind::External;
+        else if (mb.bytes.mtp > 0) mtp_kind = spec::dflash2::MtpDrafterKind::Embedded;
+      }
+      if (mtp_kind != spec::dflash2::MtpDrafterKind::None) {
+        const char* env_dv = opts.allow_auto_vocab ? std::getenv("VX_DRAFT_VOCAB") : nullptr;
+        const bool has_exp_dv = opts.has_explicit_draft_vocab || (env_dv && *env_dv);
+        const std::string_view exp_dv =
+            opts.has_explicit_draft_vocab ? std::string_view(opts.explicit_draft_vocab)
+                                          : (env_dv ? std::string_view(env_dv) : std::string_view{});
+        spec::dflash2::NativeMtpVramParams mp{};
+        mp.kind = mtp_kind;
+        mp.embedded_mtp_bytes = mb.bytes.mtp;
+        mp.external_mtp_bytes = opts.external_mtp_bytes;
+        mp.n_expert = mb.hp.n_expert;
+        mp.n_expert_used = mb.hp.n_expert_used;
+        mp.n_stages = n_stages;
+        mp.tp_ep = opts.tp_ep;
+        mp.slots = eff_slots;
+        mp.explicit_mtp_rows = opts.explicit_mtp_rows;
+        mp.allow_auto_vocab = opts.allow_auto_vocab;
+        mp.allow_mtp_lru = !sel.has_disable("mtp_resident") && !sel.has_disable("lru");
+        mp.has_explicit_main_head = opts.has_explicit_main_head;
+        mp.explicit_main_head = opts.explicit_main_head;
+        mp.has_explicit_draft_vocab = has_exp_dv;
+        mp.explicit_draft_vocab = exp_dv;
+        mp.has_explicit_mtp_resident = opts.has_explicit_mtp_resident;
+        mp.explicit_mtp_resident = opts.explicit_mtp_resident;
+        const auto mtp_est = spec::dflash2::estimate_native_mtp_vram(mp);
+        vbi.mtp_fixed_bytes = mtp_est.base_bytes;
+        vbi.mtp_diet_savings = mtp_est.diet_savings;
       }
     }
   }
@@ -693,7 +719,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   res.kv_explicit = vbi.kv_explicit;
   res.pf_bufs_explicit = vbi.pf_bufs_explicit;
   res.plan = compute_vram_budget_plan(vbi);
-  if (vbi.draft_full_bytes > 0) {
+  res.dflash2_plan.prefer_en_vocab = opts.prefer_en_vocab;
+  if (vbi.draft_full_bytes > 0 && !exact_mode && !reproducible) {
     res.dflash2_plan.active = true;
     res.dflash2_plan.host_emb = res.plan.dflash2_host_emb;
     res.dflash2_plan.host_cb = res.plan.dflash2_host_cb;
@@ -715,7 +742,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              bool allow_dflash2,
                                              int cc_major,
                                              int cc_minor,
-                                             const std::vector<int>& card_devs) {
+                                             const std::vector<int>& card_devs,
+                                             std::optional<bool> prefer_en_vocab) {
   if (cards.empty()) return {};
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
@@ -742,7 +770,27 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.cc_minor = cc_minor;
   opts.explicit_kv_mode = rkv.mode;
   opts.kv_explicit = rkv.is_explicit;
-  opts.allow_dflash2 = allow_dflash2 && sel.mode == kern::Mode::Default && !sel.require_batch_invariance && !sel.verify;
+  opts.allow_dflash2 =
+      allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
+      !sel.require_batch_invariance && !sel.verify;
+  if (opts.allow_dflash2) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+        d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
+      const std::filesystem::path model_dir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(model_dir, mb.has_embedded_mtp, is_fn);
+      if (!dr.usable()) {
+        opts.allow_dflash2 = false;
+      } else {
+        opts.mtp_drafter_kind = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
+      }
+    }
+  }
+  opts.prefer_en_vocab = prefer_en_vocab;
   opts.planned_stage_devs = card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }

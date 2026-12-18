@@ -99,11 +99,11 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
-    "max-rows", "rows", "mtp-gb", "cards", "what-if", "ram", "bw-cpu", "storage", "plan-margin-gb",
+    "max-rows", "rows", "mtp-rows", "mtp-gb", "cards", "what-if", "ram", "bw-cpu", "storage", "plan-margin-gb",
     "plan-hit-threshold", "tokens", "tokens-file", "threads", "gen", "top", "hc-from", "skip-mask",
     "skip-w", "skip-rank", "defer-n", "defer-mask", "perturb-eps", "perturb-seed", "stage2-masks",
     "causal-out", "causal-every", "causal-layers", "tf-chunk", "logits-out", "dump-routing", "nll-out",
@@ -112,7 +112,8 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near"};
+    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -598,7 +599,13 @@ int cmd_plan(const Args& a) {
     const std::string track_off_s = a.get("track-off", "none");
     const std::string pf_ws_s = a.get("prefill-ws-mb", "");
     const std::string draft_s = a.get("draft", "");
+    const std::string drafter_s = a.get("drafter", "");
+    const std::string draft_vocab_s = a.get("draft-vocab", "");
+    const std::string mtp_res_s = a.get("mtp-resident", "");
+    const std::string mtp_rows_s = a.has("mtp-rows") ? a.get("mtp-rows", "") : a.get("rows", "");
     const std::string par_s = a.get("parallel", "");
+    const std::string lg_s = a.get("lang-guard", "");
+    const std::string lp_s = a.get("lang-profile", "");
     plan::CliVramPlanInputs cli_vp{};
     cli_vp.slots = in.requests;
     cli_vp.ctx = in.ctx;
@@ -609,10 +616,22 @@ int cmd_plan(const Args& a) {
     if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
     cli_vp.no_drafter = a.has("no-drafter");
     if (a.has("draft")) cli_vp.draft_opt = draft_s;
+    cli_vp.has_drafter_opt = a.has("drafter");
+    cli_vp.drafter_opt = drafter_s;
+    cli_vp.allow_auto_drafter = !a.has("arm");
+    cli_vp.has_main_head_opt = a.has("main-head");
+    cli_vp.main_head_opt = a.get("main-head", "0") != "0";
+    cli_vp.has_draft_vocab_opt = a.has("draft-vocab");
+    cli_vp.draft_vocab_opt = draft_vocab_s;
+    if (a.has("mtp-resident")) cli_vp.mtp_resident_opt = mtp_res_s;
+    if (a.has("mtp-rows") || a.has("rows")) cli_vp.mtp_rows_opt = mtp_rows_s;
     cli_vp.parallel_opt = par_s;
     cli_vp.cc_major = min_cc_major;
     cli_vp.cc_minor = min_cc_minor;
     cli_vp.card_devs = probed_card_devs;
+    cli_vp.prefer_en_vocab = plan::resolve_cli_prefer_en_vocab(
+        a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
+        a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
     const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
     if (mvp.total_dense_rq_savings > 0) {
       in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;

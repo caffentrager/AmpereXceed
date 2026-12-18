@@ -18,7 +18,10 @@
 #include "kern/registry.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dmtp_policy.h"
+#include "spec/lang_guard.h"
 
 namespace vx::plan {
 
@@ -273,11 +276,38 @@ struct CliVramPlanInputs {
   std::optional<std::string_view> prefill_ws_mb_opt{};
   bool no_drafter = false;
   std::optional<std::string_view> draft_opt{};
+  bool has_drafter_opt = false;
+  std::string_view drafter_opt{};
+  bool allow_auto_drafter = true;
+  bool has_main_head_opt = false;
+  bool main_head_opt = false;
+  bool has_draft_vocab_opt = false;
+  std::string_view draft_vocab_opt{};
+  std::optional<std::string_view> mtp_resident_opt{};
+  std::optional<std::string_view> mtp_rows_opt{};
   std::string_view parallel_opt{};
   int cc_major = 8;
   int cc_minor = 0;
   std::vector<int> card_devs{};
+  std::optional<bool> prefer_en_vocab{};
 };
+
+// Shared CLI + env language-profile resolution for `vx plan`, `vx plan --notice`, and `vx serve`
+// so EN-64K vs 128K DFlash2 vocab selection matches identically across all entry points.
+inline bool resolve_cli_prefer_en_vocab(std::optional<std::string_view> lang_guard_opt,
+                                        std::optional<std::string_view> lang_profile_opt) {
+  std::string lg_s;
+  if (lang_guard_opt.has_value()) lg_s.assign(*lang_guard_opt);
+  else if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_s = elg;
+  else lg_s = "off";
+  std::string lp_s;
+  if (lang_profile_opt.has_value()) lp_s.assign(*lang_profile_opt);
+  else if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_s = elp;
+  spec::LangGuardMode lg_m = spec::LangGuardMode::Off;
+  spec::LangGuardProfile lg_p = spec::LangGuardProfile::KoEn;
+  spec::parse_lang_guard_spec(lg_s, lp_s, lg_m, lg_p);
+  return (lg_p == spec::LangGuardProfile::En || lg_p == spec::LangGuardProfile::Latin);
+}
 
 // Unified CLI entry point shared by both `vx plan` and `vx plan --notice`.
 // Validates --prefill-ws-mb and --draft identically to gpu_backend, forwards --parallel tp_ep,
@@ -319,7 +349,49 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.cc_minor = cli_in.cc_minor;
   opts.explicit_kv_mode = rkv.mode;
   opts.kv_explicit = rkv.is_explicit;
-  opts.allow_dflash2 = draft_allowed && sel.mode == kern::Mode::Default && !sel.require_batch_invariance && !sel.verify;
+  opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
+                       !sel.require_batch_invariance && !sel.verify;
+  if (opts.allow_dflash2) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+        d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
+      const std::filesystem::path model_dir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(
+          model_dir, mb.has_embedded_mtp, is_fn,
+          cli_in.has_drafter_opt, cli_in.drafter_opt, cli_in.allow_auto_drafter);
+      if (!dr.usable()) {
+        opts.allow_dflash2 = false;
+      } else {
+        opts.mtp_drafter_kind = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
+      }
+    }
+  }
+  opts.allow_auto_vocab = cli_in.allow_auto_drafter;
+  opts.has_explicit_main_head = cli_in.has_main_head_opt;
+  opts.explicit_main_head = cli_in.main_head_opt;
+  opts.has_explicit_draft_vocab = cli_in.has_draft_vocab_opt;
+  if (cli_in.has_draft_vocab_opt) opts.explicit_draft_vocab.assign(cli_in.draft_vocab_opt);
+  if (cli_in.mtp_resident_opt.has_value()) {
+    const int64_t r64 = parse_strict_i64_cli(*cli_in.mtp_resident_opt, "--mtp-resident");
+    if (r64 < static_cast<int64_t>(std::numeric_limits<int>::min()) ||
+        r64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      fail("--mtp-resident {}: out of range", std::string(*cli_in.mtp_resident_opt));
+    }
+    opts.has_explicit_mtp_resident = true;
+    opts.explicit_mtp_resident = static_cast<int>(r64);
+  }
+  if (cli_in.mtp_rows_opt.has_value()) {
+    const int64_t mr64 = parse_strict_i64_cli(*cli_in.mtp_rows_opt, "--mtp-rows");
+    if (mr64 < 1 || mr64 > 65536) {
+      fail("--mtp-rows {}: expected in [1, 65536]", std::string(*cli_in.mtp_rows_opt));
+    }
+    opts.explicit_mtp_rows = static_cast<int>(mr64);
+  }
+  opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }

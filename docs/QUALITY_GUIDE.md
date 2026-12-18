@@ -42,6 +42,23 @@ VX_DFLASH2_MODEL=./qwen4-dflash2-b16 \
   - **Automatically scoped to Korean conversation turns only**: Steps aside (`0.0`) on English/non-Korean prompts, coding/SQL/JSON/markup prompts, explicit English/translation requests, grammar-guided requests, tool-calling requests, and `"Respond in English"` system directives.
   - **Preserves technical acronyms, brands, and SI units**: Subtracts `-1.5` (default) only from generic lowercase/Title-case Latin prose words (`counter`, `dryer`, `shelf`, etc.) identically across target, MTP, and DFlash2/DMTP heads, while leaving ALL-CAPS acronyms (`AI`, `GPU`, `API`, `VRAM`, `TV`, `KTX`), camelCase brands (`iPhone`, `OpenAI`, `mL`, `kWh`), and SI units (`cm`, `kg`, `ml`, `ms`, `GB`) completely untouched.
 
+### A-3. Global English (`en` / `latin`) & Pure-Korean (`ko-only`) Language Profiles
+```bash
+# English-only serving + EN-specialized DFlash2-B16 (auto-selects vocab64k_en.txt / qwen4_en_vocab64k_ids.txt):
+VX_DFLASH2_MODEL=./qwen4-en-dflash2-b16 \
+./vx serve ./Qwen4-35B-A3B-FITQ-4.2bpw.gguf \
+  --lang-guard auto-en --kv f16 --ctx 32768 --slots 2
+
+# Pure-Korean chat (bans English/Latin letters on pure-Korean prompts; auto-steps aside on English/code prompts):
+./vx serve ./VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  --lang-guard auto-ko-only --kv f16 --ctx 32768 --slots 2
+```
+- **Supported profiles (`--lang-profile ko-en|en|latin|ko` or shorthand `--lang-guard auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only`)**:
+  - `ko-en` (default): keeps Hangul + English/Latin + code/math/Greek/emoji; bans CJK/Kana/Cyrillic/Arabic/Thai/Indic/Hebrew/Vietnamese. Pasted CJK fullwidth punctuation (`【】，《》。`) remains banned in output without disarming `auto`.
+  - `en`: strict English + ASCII + code/math/Greek/emoji (also bans Hangul & accented European Latin); automatically prefers pure-English 64K draft vocabularies (`vocab64k_en.txt`, `assets/qwen4_en_vocab64k_ids.txt`, `assets/qwen38fn_en_vocab64k_ids.txt`).
+  - `latin`: Western/European Latin + English + code/math/emoji (bans Hangul/CJK/Kana/Cyrillic/etc.); also prefers pure-English 64K draft vocabularies.
+  - `ko`: pure-Korean chat (bans Latin alphabet letters in addition to foreign scripts; ignores chat-template role headers `system/user/assistant/tool/developer` after `<|im_start|>` and requires at least one Hangul token in `auto` mode).
+
 ### B. Zero-Drift Long Context & Tool Calling (24K–256K)
 ```bash
 # Keep target model, KV, and dense/head weights 100% lossless while retaining Rung 1-2 drafter VRAM savings:
@@ -70,4 +87,5 @@ Even with `v0.4.0`'s safe server defaults, **many GUI clients explicitly send `"
 1. **Chat / Writing / General**: `temperature = 0.7`, `top_p = 0.80–0.95`, `top_k = 20`, `min_p = 0.05` (for high-temperature creative writing `T=0.9–1.2`, enable **`top_nsigma = 1.0–1.5`** to suppress tail noise without hurting diversity; add **`xtc_probability = 0.5, xtc_threshold = 0.1`** to reduce clichés).
 2. **Coding / Tool Calling / Agents**: `temperature = 0.0–0.3`, `top_p = 0.90`, `top_k = 20`, `min_p = 0.05`.
 3. **Never send `top_p = 1.0` + `top_k = 0` + `min_p = 0.0` with `temperature >= 0.8`** on a 248K-vocab multilingual MoE model — tail noise will inevitably inject stray CJK/Cyrillic/garbage tokens.
-4. **Keep the GGUF's native chat template** unless you have verified a custom template does not alter `<think>` or tool-call tags.
+4. **Keep `repetition_penalty = 1.0` (avoid `>= 1.15` on Korean)**: high `repetition_penalty` penalizes Korean particles (`은/는/이/가`) and induces coined words or Hanzi detours; use `--dry-multiplier 0.6` (`dry_multiplier: 0.6`) and `--repeat-stop 64` instead to stop phrase loops cleanly.
+5. **Keep the GGUF's native chat template** unless you have verified a custom template does not alter `<think>` or tool-call tags.

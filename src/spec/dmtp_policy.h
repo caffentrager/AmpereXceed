@@ -75,6 +75,7 @@ struct DraftPlanOverride {
   bool host_cb = false;
   int q4_mode = 0;
   bool prefer_128k = true;
+  std::optional<bool> prefer_en_vocab{};
 };
 
 // Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
@@ -545,7 +546,8 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
 // Returns UTF-8 path of the selected compact vocab file, or "" when full vocabulary is used.
 inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                            int hidden_size, int active_vocab, bool prefer_128k,
-                                           const std::filesystem::path& exe_dir_in = {}) {
+                                           const std::filesystem::path& exe_dir_in = {},
+                                           std::optional<bool> prefer_en_override = std::nullopt) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
@@ -581,14 +583,41 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   }
   dirs.push_back(std::filesystem::path("assets"));
   const bool is_fn = (hidden_size == 2560);
+  const bool want_en_vocab = prefer_en_override.has_value() ? *prefer_en_override : [&]() {
+    if (const char* lp = std::getenv("VX_LANG_PROFILE"); lp && *lp) {
+      std::string s_lp(lp);
+      for (char& ch : s_lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s_lp == "en" || s_lp == "en-only" || s_lp == "english" || s_lp == "latin" || s_lp == "global") return true;
+    }
+    if (const char* lg = std::getenv("VX_LANG_GUARD"); lg && *lg) {
+      std::string s_lg(lg);
+      for (char& ch : s_lg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s_lg == "auto-en" || s_lg == "force-en" || s_lg == "auto-latin" || s_lg == "force-latin") return true;
+    }
+    return false;
+  }();
   std::vector<std::filesystem::path> cands;
-  if (prefer_128k) {
+  // Explicit vocab64k_en.txt co-located in an EN-distilled drafter directory takes highest priority.
+  if (!mdir.empty()) {
+    cands.push_back(mdir / "vocab64k_en.txt");
+  }
+  if (want_en_vocab) {
     for (const auto& d : dirs) {
+      if (d.empty()) continue;
+      cands.push_back(d / "vocab64k_en.txt");
+      if (is_fn) cands.push_back(d / "qwen38fn_en_vocab64k_ids.txt");
+      cands.push_back(d / "qwen4_en_vocab64k_ids.txt");
+    }
+  }
+  if (prefer_128k && !want_en_vocab) {
+    for (const auto& d : dirs) {
+      if (d.empty()) continue;
       if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
       cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
     }
   }
   for (const auto& d : dirs) {
+    if (d.empty()) continue;
     if (is_fn) {
       cands.push_back(d / "vocab64k_ko_en.txt");
       cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
@@ -607,9 +636,11 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
 // Resolves output head vocabulary row count using the exact same file selection as dflash2_cuda.cu.
 inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                    int hidden_size, int active_vocab, bool prefer_128k,
-                                   const std::filesystem::path& exe_dir = {}) {
+                                   const std::filesystem::path& exe_dir = {},
+                                   std::optional<bool> prefer_en_override = std::nullopt) {
   const int full_v = std::max(1, active_vocab);
-  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  const std::string vp =
+      resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir, prefer_en_override);
   if (vp.empty()) return full_v;
   const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
   return (n > 0) ? n : full_v;
@@ -635,6 +666,236 @@ inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
   std::string hdr(static_cast<size_t>(hdr_len), '\0');
   if (!f.read(hdr.data(), static_cast<std::streamsize>(hdr_len))) return false;
   return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
+}
+
+// Shared native-MTP drafter file validation, kind resolution, and DMTP attachment eligibility across serve,
+// bench, and plan so initial VRAM/KV budgeting and runtime loading always agree.
+enum class MtpDrafterKind { None, Embedded, External };
+
+struct MtpDrafterResolution {
+  MtpDrafterKind kind = MtpDrafterKind::None;
+  std::string path{};
+  bool usable() const { return kind != MtpDrafterKind::None; }
+};
+
+// External native MTP body & head estimates shared across planner (vram_budget) and runtime (gpu_backend):
+//   - body: 1.062 GB (with ~96 MB non-expert dense weights + ~966 MB routed experts)
+//   - compact 64K head: 148 MB (body + compact head = 1.210 GB)
+//   - full 248K external draft_head: 638 MB (body + full head = 1.700 GB)
+inline constexpr uint64_t kExternalMtpBodyEstBytes = 1'062'000'000ULL;
+inline constexpr uint64_t kMtpCompactHeadEstBytes = 148'000'000ULL;
+inline constexpr uint64_t kExternalMtpFullHeadEstBytes = 638'000'000ULL;
+inline constexpr uint64_t kMtpDenseFixedEstBytes = 96'000'000ULL;
+
+inline bool is_full_draft_vocab_spec(std::string_view sv) {
+  return iequals_ascii(sv, "full") || iequals_ascii(sv, "none") ||
+         iequals_ascii(sv, "off") || sv == "0";
+}
+
+inline int align_mtp_row_bucket(int r) {
+  return r <= 8 ? std::max(1, r) : ((r + 7) & ~7);
+}
+
+inline int dmtp_diet_default_mtp_rows(int slots) {
+  return align_mtp_row_bucket(std::max(4, std::min(std::max(1, slots), 16)));
+}
+
+inline int compute_dmtp_diet_mtp_resident(int n_expert, int n_expert_used, int mtp_rows) {
+  if (n_expert < 128 || n_expert_used <= 0) return 0;
+  const int most_diet = std::max(1, mtp_rows) * n_expert_used;
+  const int diet_res = std::min(n_expert, std::max(most_diet + 32, (n_expert * 3) / 8));
+  return (diet_res > 0 && diet_res < n_expert) ? diet_res : 0;
+}
+
+struct NativeMtpVramParams {
+  MtpDrafterKind kind = MtpDrafterKind::None;
+  uint64_t embedded_mtp_bytes = 0;  // mb.bytes.mtp when kind == Embedded
+  uint64_t external_mtp_bytes = 0;  // body bytes override when kind == External (0 -> kExternalMtpBodyEstBytes)
+  int n_expert = 0;
+  int n_expert_used = 8;
+  size_t n_stages = 1;
+  bool tp_ep = false;
+  int slots = 1;
+  int explicit_mtp_rows = -1;       // >0 when --mtp-rows / --rows explicitly set
+  bool allow_auto_vocab = true;     // false under --arm where auto draft-vocab discovery is disabled
+  bool allow_mtp_lru = true;        // false when --disable mtp_resident / lru / all
+  bool has_explicit_main_head = false;
+  bool explicit_main_head = false;
+  bool has_explicit_draft_vocab = false;
+  std::string_view explicit_draft_vocab{};
+  // Optional runtime override once auto-vocab lookup ran (nullopt = planner assumes compact vocab available).
+  std::optional<bool> resolved_compact_vocab{};
+  bool has_explicit_mtp_resident = false;
+  int explicit_mtp_resident = -1;
+};
+
+struct NativeMtpVramEstimate {
+  uint64_t base_bytes = 0;
+  uint64_t diet_savings = 0;
+  uint64_t diet_bytes = 0;
+  bool diet_can_share_head = false;
+  bool diet_can_shrink_exp = false;
+  int diet_resident_experts = 0;
+};
+
+// Single source of truth for Native MTP VRAM footprint and lossless DMTP diet savings across
+// vram_budget.cpp, gpu_backend.cpp (main + single-GPU fallback), vx plan, and vx plan --notice.
+inline NativeMtpVramEstimate estimate_native_mtp_vram(const NativeMtpVramParams& p) {
+  NativeMtpVramEstimate out{};
+  if (p.kind == MtpDrafterKind::None) return out;
+  const uint64_t raw_body =
+      (p.kind == MtpDrafterKind::External)
+          ? (p.external_mtp_bytes > 0 ? p.external_mtp_bytes : kExternalMtpBodyEstBytes)
+          : p.embedded_mtp_bytes;
+  if (raw_body == 0) return out;
+
+  const size_t n_stg = std::max<size_t>(1, p.n_stages);
+  const bool single_stage = (n_stg <= 1);
+  const bool tp_ep_multi = (!single_stage && p.tp_ep);
+  const uint64_t sharded_body = tp_ep_multi ? (raw_body / static_cast<uint64_t>(n_stg)) : raw_body;
+
+  auto body_for_resident_count = [&](uint64_t full_body, int resident_k) -> uint64_t {
+    if (resident_k <= 0 || p.n_expert <= 0 || resident_k >= p.n_expert) return full_body;
+    const uint64_t dense_part = std::min<uint64_t>(full_body / 8ULL, kMtpDenseFixedEstBytes);
+    const uint64_t exp_part = full_body - dense_part;
+    return dense_part + (exp_part * static_cast<uint64_t>(resident_k)) / static_cast<uint64_t>(p.n_expert);
+  };
+
+  // Explicit --mtp-resident K (0 < K < n_expert) shrinks baseline body before diet; 0 or >= n_expert keeps all resident.
+  uint64_t base_body = sharded_body;
+  if (!tp_ep_multi && p.has_explicit_mtp_resident && p.explicit_mtp_resident > 0 &&
+      p.n_expert > 0 && p.explicit_mtp_resident < p.n_expert) {
+    base_body = body_for_resident_count(sharded_body, p.explicit_mtp_resident);
+  }
+
+  // Draft head bytes: main-head=1 shares target lm_head (0 B); otherwise honor runtime-resolved
+  // vocab availability first (e.g. --mode exact skipping VX_DRAFT_VOCAB or missing file fallback),
+  // then explicit CLI/env draft-vocab specs, then auto-vocab eligibility.
+  uint64_t base_head = 0ULL;
+  if (!(p.has_explicit_main_head && p.explicit_main_head)) {
+    bool want_full_vocab = false;
+    if (p.resolved_compact_vocab.has_value()) {
+      want_full_vocab = !(*p.resolved_compact_vocab);
+    } else if (p.has_explicit_draft_vocab) {
+      want_full_vocab = p.explicit_draft_vocab.empty() || is_full_draft_vocab_spec(p.explicit_draft_vocab);
+    } else if (!p.allow_auto_vocab) {
+      want_full_vocab = true;
+    }
+    if (p.kind == MtpDrafterKind::External) {
+      base_head = want_full_vocab ? kExternalMtpFullHeadEstBytes : kMtpCompactHeadEstBytes;
+    } else {
+      base_head = want_full_vocab ? 0ULL : kMtpCompactHeadEstBytes;
+    }
+    if (tp_ep_multi) base_head /= static_cast<uint64_t>(n_stg);
+  }
+
+  out.base_bytes = base_body + base_head;
+
+  // Lossless DMTP diet applies only on single-stage deployments and never overrides explicit user flags.
+  uint64_t head_save = 0ULL;
+  if (single_stage && !p.has_explicit_main_head && !p.has_explicit_draft_vocab && base_head > 0) {
+    out.diet_can_share_head = true;
+    head_save = base_head;
+  }
+
+  uint64_t exp_save = 0ULL;
+  if (single_stage && !p.tp_ep && p.allow_mtp_lru && !p.has_explicit_mtp_resident && p.n_expert >= 128) {
+    const int eff_mtp_rows =
+        (p.explicit_mtp_rows > 0) ? align_mtp_row_bucket(p.explicit_mtp_rows) : dmtp_diet_default_mtp_rows(p.slots);
+    const int diet_k = compute_dmtp_diet_mtp_resident(p.n_expert, p.n_expert_used, eff_mtp_rows);
+    if (diet_k > 0 && diet_k < p.n_expert) {
+      const uint64_t diet_body = body_for_resident_count(base_body, diet_k);
+      if (base_body > diet_body) {
+        out.diet_can_shrink_exp = true;
+        out.diet_resident_experts = diet_k;
+        exp_save = base_body - diet_body;
+      }
+    }
+  }
+
+  out.diet_savings = head_save + exp_save;
+  out.diet_bytes = (out.base_bytes > out.diet_savings) ? (out.base_bytes - out.diet_savings) : 0ULL;
+  return out;
+}
+
+inline bool is_valid_mtp_drafter_file(const std::filesystem::path& p, bool require_min_size_and_magic = true) {
+  std::error_code ec;
+  if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return false;
+  if (!require_min_size_and_magic) return true;
+  const uint64_t fsz = std::filesystem::file_size(p, ec);
+  if (ec || fsz < (64ULL << 20)) return false;
+  std::ifstream in(p, std::ios::binary);
+  char magic[4] = {0, 0, 0, 0};
+  if (!in.read(magic, 4)) return false;
+  return (magic[0] == 'V' && magic[1] == 'X') ||
+         (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
+}
+
+inline std::string resolve_auto_mtp_drafter_path(const std::filesystem::path& model_dir,
+                                                 bool has_embedded_mtp,
+                                                 bool is_flash_next,
+                                                 bool require_min_size_and_magic = true) {
+  if (has_embedded_mtp) return "@embedded";
+  if (model_dir.empty()) return "";
+  std::vector<std::filesystem::path> cands = {model_dir / "mtp.vxd"};
+  if (is_flash_next) {
+    cands.push_back(model_dir / "qwen38fn_mtp.vxd");
+    cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
+  }
+  for (const auto& p : cands) {
+    if (is_valid_mtp_drafter_file(p, require_min_size_and_magic)) {
+      return vx::platform::path_to_utf8(p);
+    }
+  }
+  return "";
+}
+
+inline MtpDrafterResolution resolve_dmtp_drafter(const std::filesystem::path& model_dir,
+                                                 bool has_embedded_mtp,
+                                                 bool is_flash_next,
+                                                 bool has_explicit_drafter_flag = false,
+                                                 std::string_view explicit_drafter_val = {},
+                                                 bool allow_auto_drafter = true,
+                                                 bool require_min_size_and_magic = true) {
+  auto resolve_spec = [&](std::string_view spec) -> MtpDrafterResolution {
+    if (spec.empty()) return {};
+    if (spec == "@embedded" || spec == "embedded") {
+      return has_embedded_mtp ? MtpDrafterResolution{MtpDrafterKind::Embedded, "@embedded"} : MtpDrafterResolution{};
+    }
+    const auto fp = vx::platform::utf8_path(spec);
+    if (is_valid_mtp_drafter_file(fp, require_min_size_and_magic)) {
+      return MtpDrafterResolution{MtpDrafterKind::External, vx::platform::path_to_utf8(fp)};
+    }
+    return {};
+  };
+  if (has_explicit_drafter_flag) return resolve_spec(explicit_drafter_val);
+  if (!allow_auto_drafter) return {};
+  if (const auto ed = vx::platform::env_utf8("VX_DRAFTER"); ed && !ed->empty()) {
+    return resolve_spec(*ed);
+  }
+  // Explicit VX_DFLASH2_HYBRID_MTP=0 disables automatic hybrid MTP attachment (standalone mode),
+  // leaving sc.drafter empty so a DMTP checkpoint cannot attach without an explicit drafter.
+  if (const char* hm = std::getenv("VX_DFLASH2_HYBRID_MTP"); hm && *hm && std::atoi(hm) <= 0) {
+    return {};
+  }
+  const std::string auto_p =
+      resolve_auto_mtp_drafter_path(model_dir, has_embedded_mtp, is_flash_next, require_min_size_and_magic);
+  if (auto_p.empty()) return {};
+  return (auto_p == "@embedded") ? MtpDrafterResolution{MtpDrafterKind::Embedded, auto_p}
+                                 : MtpDrafterResolution{MtpDrafterKind::External, auto_p};
+}
+
+inline bool dmtp_has_usable_drafter(const std::filesystem::path& model_dir,
+                                    bool has_embedded_mtp,
+                                    bool is_flash_next,
+                                    bool has_explicit_drafter_flag = false,
+                                    std::string_view explicit_drafter_val = {},
+                                    bool allow_auto_drafter = true,
+                                    bool require_min_size_and_magic = true) {
+  return resolve_dmtp_drafter(model_dir, has_embedded_mtp, is_flash_next,
+                              has_explicit_drafter_flag, explicit_drafter_val,
+                              allow_auto_drafter, require_min_size_and_magic)
+      .usable();
 }
 
 // Parses and validates a compact output-vocab file (.txt or .bin) against [0, active_vocab).
@@ -759,7 +1020,8 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
   p.out_rows = out_rows;
   const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
   const bool prefer_128k = plan_ov.active ? plan_ov.prefer_128k : auto_prefer_128k_vocab(draft_vram_bytes, hint);
-  p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
+  p.head_vocab_rows = resolve_vocab_head_rows(
+      model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir, plan_ov.prefer_en_vocab);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
   return p;
 }

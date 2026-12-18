@@ -260,7 +260,8 @@ bool Entry::compat_allowed(const Selection& s, int rows) const {
       grade(rows) != Precision::Unverified)
     return false;
   const bool invariant = s.mode != Mode::Default || s.require_batch_invariance;
-  if (default_mode_only && invariant) return false;
+  const bool allow_lossless_compat = s.lossless_preset && !s.require_batch_invariance && feature.empty() && batch_invariant;
+  if (default_mode_only && invariant && !allow_lossless_compat) return false;
   if (!batch_invariant && invariant) return false;
   if (!feature.empty()) {
     if (s.has_disable(feature) || (feature == "tail-depth-r6" && s.has_disable("tail-depth", false)))

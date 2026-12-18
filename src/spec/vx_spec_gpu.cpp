@@ -251,6 +251,7 @@ struct Setup {
   gpu::Config cfg;
   SpecConfig sc;
   LangGuardMode lg_mode = LangGuardMode::Off;
+  LangGuardProfile lg_profile = LangGuardProfile::KoEn;
   LangGuardMask lg_mask;
 };
 
@@ -260,17 +261,31 @@ void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, S
     if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
     else lg_str = "off";
   }
-  s.lg_mode = parse_lang_guard_mode(lg_str);
+  std::string lp_str = has(o, "lang-profile") ? get(o, "lang-profile") : "";
+  if (lp_str.empty()) {
+    if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
+  }
+  parse_lang_guard_spec(lg_str, lp_str, s.lg_mode, s.lg_profile);
+  s.sc.dflash2_plan.prefer_en_vocab =
+      (s.lg_profile == LangGuardProfile::En || s.lg_profile == LangGuardProfile::Latin);
   if (s.lg_mode == LangGuardMode::Off) return;
   std::string bm_path = has(o, "ban-mask") ? get(o, "ban-mask") : "";
   if (bm_path.empty()) {
-    if (const char* ebm = std::getenv("VX_BAN_MASK"); ebm && *ebm) bm_path = ebm;
+    if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
   }
-  s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(bm_path, vocab_size)
-                               : build_lang_guard_mask_from_gguf(mf, vocab_size);
+  if (!bm_path.empty()) {
+    s.lg_mask = load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size, s.lg_profile);
+    if (!populate_lang_guard_aux_from_gguf(s.lg_mask, mf, vocab_size, s.lg_profile)) {
+      std::fprintf(stderr,
+                   "vx-spec: note: GGUF lacks tokenizer.ggml.tokens; --ban-mask auto mode uses raw ban bits without role/punct/hangul heuristics\n");
+    }
+  } else {
+    s.lg_mask = build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
+  }
   s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
-  std::printf("lang-guard: %s (%d/%d banned tokens, source=%s)\n",
-              lang_guard_mode_name(s.lg_mode), s.lg_mask.n_banned, s.lg_mask.vocab,
+  std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
+              lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
+              s.lg_mask.n_banned, s.lg_mask.vocab,
               bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
 }
 
@@ -454,7 +469,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   // reference-check selection by default when S1 check runs (Unverified and Pending entries may run);
   // in Default-mode pure benchmark runs (--no-s1), default to --verify 0 so verified default kernels, fast_dflt,
   // and S3 auto_policy=1 match vx serve / vx bench unless --verify 1 is explicitly passed.
-  c.sel.verify = get(o, "verify", (has(o, "no-s1") && c.sel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+  c.sel.verify = get(o, "verify",
+                     (has(o, "no-s1") && (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset)) ? "0" : "1") != "0";
   if (has(o, "opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");  // lossy features asked for by name (e.g. kv_int8)
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
@@ -466,7 +482,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   // same (op, format) are left out (one bit class per mode)
   // hc3 2-limb is enabled by default in Default mode and needs the dense2 gate_up entries, so
   // Default mode leaves nothing out by default ("none"); reproducible / exact keep the S1 families
-  c.sel.disable = kern::split_selection_csv(get(o, "disable", c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+  c.sel.disable = kern::split_selection_csv(
+      get(o, "disable", (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) ? "none" : "*/dense2"),
+      "--disable");
   // S3's stage off by default when S1 check runs; in pure --no-s1 Default-mode runs, enable all tracks ("none") by default
   const std::string dflt_track_off = (has(o, "no-s1") && c.sel.mode == kern::Mode::Default && !c.sel.verify) ? "none" : "s3";
   if (get(o, "track-off", dflt_track_off) != "none") c.tracks_off = split(get(o, "track-off", dflt_track_off), ',');
@@ -590,8 +608,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
+  const bool d2_mode_ok = (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance;
   sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
-                     !exact_or_repro && !c.sel.verify;
+                     d2_mode_ok && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
     if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
@@ -2017,7 +2036,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     fail("bench --no-prefill requires --prefill-route certain (registered S4 hooks remain active)");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
   init_lang_guard(mf, mb.hp.n_vocab, o, s);
-  if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.verify) {
+  if ((s.cfg.sel.mode == kern::Mode::Default || s.cfg.sel.lossless_preset) && !s.cfg.sel.verify) {
     namespace fs = std::filesystem;
     const fs::path mp(pos[0]);
     const fs::path model_dir = mp.parent_path();
@@ -2063,15 +2082,37 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
     if (!dflash2::enabled() || has(o, "no-drafter") || get(o, "policies", "") == "none" ||
-        s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
+        (s.cfg.sel.mode != kern::Mode::Default && !s.cfg.sel.lossless_preset) ||
+        s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
       s.sc.allow_dflash2 = false;
     }
+    auto resolve_auto_drafter_spec = [&]() -> std::string {
+      if (mb.has_embedded_mtp) return "@embedded";
+      std::vector<std::string> d_cands;
+      if (!model_dir.empty()) {
+        d_cands.push_back((model_dir / "mtp.vxd").string());
+        if (is_flash_next) {
+          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
+          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        }
+      }
+      return pick_existing(d_cands);
+    };
     const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
-    const bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
     const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    if (d2_is_dmtp_spec) {
+      const bool allow_auto_dr = !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none";
+      if (!dflash2::dmtp_has_usable_drafter(
+              model_dir, mb.has_embedded_mtp, is_flash_next,
+              has(o, "drafter"), s.sc.drafter, allow_auto_dr, /*require_min_size_and_magic=*/false)) {
+        s.sc.allow_dflash2 = false;
+        d2_on_spec = false;
+      }
+    }
     const bool d2_hybrid_spec = [&] {
       const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
-      if (e && *e) return std::atoi(e) != 0;
+      if (e && *e) return std::atoi(e) > 0;
       return d2_is_dmtp_spec;
     }();
     bool d2_can_attach_spec = !has(o, "stages");
@@ -2095,18 +2136,6 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
     }
     const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
-    auto resolve_auto_drafter_spec = [&]() -> std::string {
-      if (mb.has_embedded_mtp) return "@embedded";
-      std::vector<std::string> d_cands;
-      if (!model_dir.empty()) {
-        d_cands.push_back((model_dir / "mtp.vxd").string());
-        if (is_flash_next) {
-          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
-          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
-        }
-      }
-      return pick_existing(d_cands);
-    };
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
@@ -2159,7 +2188,14 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                                  ? model_dir
                                  : fs::path(drafter_ref).parent_path();
       std::vector<std::string> v_cands;
-      if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
+      if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(*ev);
+      const bool prefer_en_vocab =
+          (s.lg_profile == LangGuardProfile::En || s.lg_profile == LangGuardProfile::Latin);
+      if (prefer_en_vocab) {
+        if (is_flash_next) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen38fn_en_vocab64k_ids.txt"});
+        else if (is_qwen4_35b) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen4_en_vocab64k_ids.txt"});
+      }
+      if (!d_dir.empty()) v_cands.push_back((d_dir / "vocab64k_en.txt").string());
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
         if (!d_dir.empty()) v_cands.push_back((d_dir / "qwen4_ko_vocab64k_ids.txt").string());
@@ -2871,9 +2907,12 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       asel.mode = amp.mode;
       asel.fast_preset = amp.fast_preset;
       asel.lossless_preset = amp.lossless_alias;
-      asel.verify = get(a, "verify", (has(a, "no-s1") && asel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+      asel.verify = get(a, "verify",
+                        (has(a, "no-s1") && (asel.mode == kern::Mode::Default || asel.lossless_preset)) ? "0" : "1") != "0";
       if (has(a, "opt-in")) asel.opt_in = kern::split_selection_csv(get(a, "opt-in"), "--opt-in");
-      asel.disable = kern::split_selection_csv(get(a, "disable", asel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+      asel.disable = kern::split_selection_csv(
+          get(a, "disable", (asel.mode == kern::Mode::Default || asel.lossless_preset) ? "none" : "*/dense2"),
+          "--disable");
       if (is_no_relax(a) && std::find(asel.disable.begin(), asel.disable.end(), "relax") == asel.disable.end()) {
         if (asel.disable.size() == 1 && asel.disable[0] == "none") asel.disable[0] = "relax";
         else asel.disable.push_back("relax");

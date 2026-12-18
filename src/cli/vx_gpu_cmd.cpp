@@ -703,7 +703,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     }
     const std::string dis = get(o, "disable", "");
     if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
-    if (c.sel.mode != kern::Mode::Default && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
+    if (c.sel.mode != kern::Mode::Default && !c.sel.lossless_preset && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
       c.sel.disable.emplace_back("*/dense2");
     }
     if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');

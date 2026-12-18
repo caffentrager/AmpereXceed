@@ -1019,11 +1019,12 @@ void test_mode_presets_and_selection_opts() {
     check(rr == 0.0f && rp == -1.0f, "fast mode with --no-relax disables relax cleanly");
   }
 
-  // 3. --mode lossless: Mode::Exact + lossless_preset=true (admits kcheck_compat lossless formats on Ampere!)
+  // 3. --mode lossless: Mode::Exact + lossless_preset=true (admits kcheck_compat lossless formats & dense2 on Ampere!)
   {
     const std::map<std::string, std::string> opts = {{"mode", "lossless"}};
     const Selection s = build_serve_selection(opts);
-    check(s.mode == Mode::Exact && s.lossless_preset && !s.fast_preset, "lossless mode sets Exact + lossless_preset");
+    check(s.mode == Mode::Exact && s.lossless_preset && !s.fast_preset && !s.has_disable("*/dense2", false),
+          "lossless mode sets Exact + lossless_preset and preserves lossless dense2");
     float rr = -1.f, rp = -1.f;
     resolve_serve_relax_defaults(opts, s, rr, rp);
     check(rr == 0.0f, "lossless mode keeps relax=0");
@@ -1616,6 +1617,13 @@ void test_v050_m6_lora_and_model_hotswap() {
                          "application/json");
   check(r_chat && r_chat->status == 200 && json::parse(r_chat->body)["model"] == "model-beta-v2",
         "M6 POST /v1/chat/completions serves cleanly from hot-swapped model-beta-v2");
+
+  // P1 #4 regression: explicit dry_multiplier=0 and repetition_penalty=1.1 in JSON override server ApiConfig defaults cleanly.
+  auto r_samp = cli.Post("/v1/chat/completions",
+                         R"({"model":"model-beta-v2","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0,"repetition_penalty":1.1,"dry_multiplier":0.0})",
+                         "application/json");
+  check(r_samp && r_samp->status == 200,
+        "POST /v1/chat/completions accepts explicit repetition_penalty and dry_multiplier=0.0");
 
   if (sB) sB->stop();
   svr.stop();

@@ -169,6 +169,17 @@ struct ModelVramPlanOptions {
   KvMode explicit_kv_mode = KvMode::F16;
   bool kv_explicit = false;
   bool allow_dflash2 = false;
+  std::optional<bool> prefer_en_vocab{};
+  spec::dflash2::MtpDrafterKind mtp_drafter_kind = spec::dflash2::MtpDrafterKind::None;
+  uint64_t external_mtp_bytes = 0;  // estimated body bytes when DMTP attaches via external .vxd/.gguf MTP drafter
+  bool allow_auto_vocab = true;     // false under --arm where auto draft-vocab discovery is disabled
+  bool has_explicit_main_head = false;
+  bool explicit_main_head = false;
+  bool has_explicit_draft_vocab = false;
+  std::string explicit_draft_vocab{};
+  bool has_explicit_mtp_resident = false;
+  int explicit_mtp_resident = -1;
+  int explicit_mtp_rows = -1;
   std::string dflash2_model_dir{};
   std::vector<int> planned_stage_devs{};
   uint64_t stage_dense_for_hint = 0;
@@ -207,7 +218,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              bool allow_dflash2 = true,
                                              int cc_major = 8,
                                              int cc_minor = 0,
-                                             const std::vector<int>& card_devs = {});
+                                             const std::vector<int>& card_devs = {},
+                                             std::optional<bool> prefer_en_vocab = std::nullopt);
 
 // Query real physical GPU free VRAM (bytes) via dynamic NVML by CUDA PCI bus ID (e.g. "0000:01:00.0").
 // Used on Windows WDDM to bound `cudaMemGetInfo` against desktop/browser physical VRAM occupancy.

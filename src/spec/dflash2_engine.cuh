@@ -7103,7 +7103,8 @@ class DFlash2Engine {
       std::string eff_vocab_txt = compact_vocab_txt;
       if (eff_vocab_txt.empty() && auto_vocab_enable) {
         eff_vocab_txt = resolve_vocab_file_path(
-            dflash2_dir, auto_vocab_gguf_dir, kH, kActiveVocab, auto_vocab_prefer_128k);
+            dflash2_dir, auto_vocab_gguf_dir, kH, kActiveVocab, auto_vocab_prefer_128k,
+            {}, plan_ov.prefer_en_vocab);
       }
       resolved_vocab_file = eff_vocab_txt;
       std::vector<int32_t> keep_ids;
