@@ -117,6 +117,13 @@ VX_KV_HD inline constexpr KvSliceBytes kv_slice_bytes(KvMode m, uint64_t elem_of
   };
 }
 
+// Total per-token bytes in a serialized/dumped slot layout (K + V + K scales + V scales + optional QJL sidecar).
+VX_KV_HD inline constexpr uint64_t kv_token_dump_bytes(KvMode m, uint64_t row_elems, bool has_qjl) {
+  const KvSliceBytes sl = kv_slice_bytes(m, 0ULL, row_elems);
+  return sl.k_bytes + sl.v_bytes + sl.k_scale_bytes + sl.v_scale_bytes +
+         (has_qjl ? kv_qjl_span_bytes(m, row_elems) : 0ULL);
+}
+
 VX_KV_HD inline constexpr int kv_k_bytes(KvMode m) {
   return (m == KvMode::F32 || m == KvMode::K32V16) ? 4
          : ((m == KvMode::Int8 || m == KvMode::K8V4) ? 1 : (m == KvMode::Q4 ? 0 : 2));

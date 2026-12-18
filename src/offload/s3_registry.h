@@ -13,7 +13,8 @@ namespace vx::offload {
 
 void register_kernels(kern::Registry& reg, cpu::Isa isa);
 void apply_verdicts(kern::Registry& reg, cpu::Isa isa);
-// "" if the selection allows every S3 entry the run will use (layer formats, R buckets up to max_rows), else the list.
+// "" if the selection allows every S3 entry the run will use (layer formats, R buckets up to min(max_rows, 8)
+// per Engine::Impl::sel_rows() / offload::kItemRows; max_rows bounded by S3 kMaxRows=64), else the list.
 std::string check_selection(const kern::Registry& reg, const kern::CardKey& card, const kern::Selection& sel, int max_rows,
                             const std::vector<uint32_t>& gu_formats, const std::vector<uint32_t>& down_formats, bool cpu_lane, bool r4);
 

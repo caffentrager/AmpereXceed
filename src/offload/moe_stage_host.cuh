@@ -2044,16 +2044,24 @@ namespace vx::offload {
   void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& extra_regions, bool allow_open_now) {
     if (cfg.uma_zerocopy || !cfg.ws_lend || !mk) return;
     if (extra_regions == ws_slot_regions) {
-      if (allow_open_now && !ws_open && !extra_regions.empty()) ws_open_combined({});
-      return;
-    }
-    if (held > 0) {
-      if (ws_open && !ws_slot_regions.empty()) fail("s3: slot_lend: slot region update under a placement hold");
+      if (allow_open_now && !ws_open && held == 0 && !extra_regions.empty()) ws_open_combined({});
       return;
     }
     uint64_t new_b = 0;
     for (const auto& r : extra_regions) new_b += static_cast<uint64_t>(r.second);
     const uint64_t prev_b = ws_slot_bytes_now;
+    if (held > 0) {
+      if (ws_open && !ws_slot_regions.empty()) fail("s3: slot_lend: slot region update under a placement hold");
+      // S4 prefill reclaimed ws_open=false and holds the market while yielded/interleaved: record the updated
+      // slot regions immediately so ws_open_combined() re-carves safely after hold(false) instead of overwriting
+      // newly reclaimed live request GDN/Conv/KV buffers with stale regions.
+      ws_slot_regions = extra_regions;
+      ws_slot_bytes_now = new_b;
+      if (new_b > ws_slot_bytes_peak) ws_slot_bytes_peak = new_b;
+      if (new_b > prev_b) ++ws_slot_lends;
+      else if (new_b < prev_b) ++ws_slot_reclaims;
+      return;
+    }
     const bool was_open = ws_open;
     const bool was_pf_active = ws_pf_active;
     if (ws_open || ws_carved) ws_uncarve();

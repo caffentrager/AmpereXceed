@@ -3306,7 +3306,8 @@ void after_capture(Engine::Impl& e) {
   if (!s || !s->stage || !s->materialized) return;
   const std::string n = s->stage->grow_after_capture();
   e.expert_vram_bytes = s->stage->vram_bytes();
-  if (s->stage->ws_lend_enabled() && !s->stage->all_vram_static() && e.cfg.max_requests > 1) {
+  if (s->stage->ws_lend_enabled() && !s->stage->all_vram_static() && e.cfg.max_requests > 1 &&
+      !e.tp_dense_active && e.cfg.ep_world <= 1) {
     offload::MoeStage* stage_ptr = s->stage.get();
     e.slot_lend_cb = [&e, stage_ptr](const std::vector<std::pair<void*, size_t>>& regs, bool allow_open) {
       stage_ptr->ws_set_slot_regions(regs, allow_open);
@@ -3597,7 +3598,7 @@ bool step(Step st, StepCtx& c) {
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
   const bool s3_rp_ok = (rp_gum == 0) && sg.can_route_plan();
   const bool def_noninv = (e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance);
-  const bool shg_inlinable = w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+  const bool shg_inlinable = w.shg.lora_slot < 0 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
                              kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   const bool fuse_shg = (rp_gum > 0) && shg_inlinable;
   const bool s3_inline_shg = s3_rp_ok && def_noninv && shg_inlinable;

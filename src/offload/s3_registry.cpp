@@ -374,10 +374,14 @@ void apply_verdicts(Registry& reg, cpu::Isa isa) {
 
 std::string check_selection(const Registry& reg, const CardKey& card, const Selection& sel, int max_rows, const std::vector<uint32_t>& gu,
                             const std::vector<uint32_t>& down, bool cpu_lane, bool r4) {
+  if (max_rows > 64) return std::format("max_rows={} exceeds S3 kMaxRows=64", max_rows);
+  // Mirror Engine::Impl::sel_rows() / reg.validate(..., min(rows_cap, kGemvRows)):
+  // R > 8 windows up to S3 kMaxRows=64 dispatch via the R=8 registry bucket, and CPU items are capped at kItemRows=8.
+  const int check_rows = std::min(max_rows, 8);
   std::string bad;
   std::set<uint32_t> gus(gu.begin(), gu.end()), dns(down.begin(), down.end());
   auto need = [&](const char* op, uint32_t fmt) {
-    for (int r = 1; r <= max_rows; r *= 2)
+    for (int r = 1; r <= check_rows; r *= 2)
       if (!reg.find(op, fmt, r, card, sel)) {
         bad += std::format("{}{} {} R={}", bad.empty() ? "" : ", ", op, fmt == kAnyFormat ? std::string("-") : std::string(ggml_type_name(fmt)), r);
         return;

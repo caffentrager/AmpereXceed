@@ -1498,19 +1498,23 @@ struct Prefiller::Impl {
     return a;
   }
   void gemm(const W& w, const PrepBuf& pb, int n, float* y, int ldy, int epi = EPI_NONE) {
+    const bool has_lora = (w.lora_slot >= 0 && pb.raw_x != nullptr);
     PfGemmArgs a = args(w, pb);
     a.n_tok = n;
     a.y = y;
     a.ldy = ldy;
-    a.epi = epi;
+    a.epi = has_lora ? EPI_NONE : epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
     if (w.hc_q8s) {
       pf_launch_hc_q8s(a, w.nrows > w.ncols, grid, cs);
     } else {
       pf_launch(w.type, a, grid, cs);
     }
-    if (w.lora_slot >= 0 && pb.raw_x && epi == EPI_NONE) {
+    if (has_lora) {
       I.apply_lora_on_stream(w.lora_slot, pb.raw_x, static_cast<int>(pb.raw_ldx), y, ldy, n, cs);
+      if (epi != EPI_NONE) {
+        I.apply_deferred_epi_on_stream(nullptr, y, w.nrows, ldy, n, epi, cs);
+      }
     }
   }
   // 7 stamps per (layer, sub-chunk): start | PLE | HC attn | attention + inject | HC ffn + router + plan | experts |
@@ -1535,6 +1539,7 @@ struct Prefiller::Impl {
   };
 
   bool can_hc_f16_io(const HcW& h, int n) const {
+    if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
     if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 31) != 0) return false;
@@ -2285,9 +2290,11 @@ struct Prefiller::Impl {
         const int a = std::max(R.piece_first[k], r0), b = std::min(R.piece_first[k] + ps[k].n, r0 + sb.n);
         if (a >= b) continue;
         const auto& rq = (*R.reqs)[ps[k].ri];
-        const int rtoks = static_cast<int>(rq.tokens.size());
-        const int t_start = ps[k].t0 + (a - R.piece_first[k]);
-        const int t_end = ps[k].t0 + (b - R.piece_first[k]);
+        const int chunk_toks = static_cast<int>(rq.tokens.size());
+        const int rtoks = (rq.total_prompt_tokens > 0) ? rq.total_prompt_tokens : chunk_toks;
+        const int t_off = (rq.total_prompt_tokens > 0 && rq.prompt_token_offset >= 0) ? rq.prompt_token_offset : 0;
+        const int t_start = t_off + ps[k].t0 + (a - R.piece_first[k]);
+        const int t_end = t_off + ps[k].t0 + (b - R.piece_first[k]);
         const int far_keep = far_allowed
                                  ? (cfg_far_near >= 0 ? cfg_far_near
                                                       : (env_far_keep >= 0 ? env_far_keep : (rtoks > 4608 ? 4096 : 0)))
@@ -2681,6 +2688,7 @@ struct Prefiller::Impl {
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
         const bool ab_f32_pair = !pf_repro_or_exact() && !eff_hilo() &&
+                                 w.alpha.lora_slot < 0 && w.beta.lora_slot < 0 &&
                                  w.alpha.type == T_F32 && w.beta.type == T_F32 &&
                                  !w.alpha.hc_q8s && !w.beta.hc_q8s &&
                                  w.alpha.nrows == D.v_heads && w.beta.nrows == D.v_heads;
@@ -2799,7 +2807,7 @@ struct Prefiller::Impl {
         release_pa_ext_ws();
         const bool w_out_cublas = w_cublas_dense_ok(w.out);
         const bool skip_ob2_f32 =
-            ob2_fused_xhi && !eff_hilo() && !dbg &&
+            ob2_fused_xhi && !eff_hilo() && !dbg && w.out.lora_slot < 0 &&
             !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e,
@@ -3172,7 +3180,7 @@ struct Prefiller::Impl {
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
         const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg &&
+            hs_fused_xhi && !eff_hilo() && !dbg && w.down_sh.lora_slot < 0 &&
             !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
@@ -3296,7 +3304,7 @@ struct Prefiller::Impl {
         const bool w_dsh_native = w_native_dense_ok(w.down_sh);
         const bool w_dsh_cublas = w_cublas_dense_ok(w.down_sh);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg &&
+            hs_fused_xhi && !eff_hilo() && !dbg && w.down_sh.lora_slot < 0 &&
             !device_shared() &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense_ex(I.cfg.device, false, n_f, fs, w_dsh_e,
@@ -3973,7 +3981,7 @@ struct Prefiller::Impl {
     return R.pi < R.passes.size();
   }
   int run_layers_left() const { return run_ ? static_cast<int>((run_->passes.size() - run_->pi) * run_->NL - run_->l) : 0; }
-  PfTimes run_finish() {
+  PfTimes run_finish(bool defer_ws_lend = false) {
     require_open();
     if (!run_) fail("prefill: no run in progress");
     if (run_->failed) fail("prefill: failed run must be cancelled/closed");
@@ -4125,7 +4133,7 @@ struct Prefiller::Impl {
     if (placement_owner) placement_owner->hold(false);  // same engine owner as acquisition
     placement_held = false;
     if (placement_owner && !route_host.empty()) placement_owner->warm_from_prefill(route_host);
-    ws_lend_now();  // idle until the next run_begin
+    if (!defer_ws_lend) ws_lend_now();  // idle until the next run_begin
     static const bool prewake_cpu = [] {
       const char* s = std::getenv("VX_PF_PREWAKE_CPU");
       return s && *s && std::atoi(s) > 0;

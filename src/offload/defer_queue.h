@@ -21,7 +21,8 @@ struct alignas(64) DqSlot {
   uint64_t fin;      // (tag << 32) | chunks finished (each chunk's last access)
   uint32_t cancel;   // = tag: the carry no longer reads it (skip what is left)
   uint32_t done;     // = tag: res holds the cell's expert output
-  uint32_t fill[4];  // explicit fill to the 64-byte line (MSVC C4324 otherwise; offsets and size unchanged)
+  uint32_t flags;    // bitmask of kItemFlag* (0 = full primary precision)
+  uint32_t fill[3];  // explicit fill to the 64-byte line (MSVC C4324 otherwise; offsets and size unchanged)
 };
 static_assert(sizeof(DqSlot) == 64, "DqSlot: one 64-byte line");
 

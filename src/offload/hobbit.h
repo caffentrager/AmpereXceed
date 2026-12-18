@@ -109,9 +109,15 @@ inline int64_t q4_0_blob_bytes(int H, int ff) {
   return 2 * static_cast<int64_t>(ff) * q4_0_row_bytes(H) + static_cast<int64_t>(H) * q4_0_row_bytes(ff);
 }
 
+// Rotated-basis trellis/lattice (FITQ 58..63) and lane-interleaved internal formats (48..57) are skipped.
+inline bool is_internal_or_rotated_type(uint32_t t) noexcept {
+  return t >= static_cast<uint32_t>(GgmlType::IQ3_XXS_L4) && t <= static_cast<uint32_t>(GgmlType::FITQ_T5);
+}
+
 // Returns true if converting an expert blob of `(src_t_gu, src_t_down)` to a Q4_0 shadow saves >= 15% bandwidth.
 inline bool worth_q4_shadow(uint32_t src_t_gu, uint32_t src_t_down, int H, int ff) {
   if ((H % 32) != 0 || (ff % 32) != 0) return false;
+  if (is_internal_or_rotated_type(src_t_gu) || is_internal_or_rotated_type(src_t_down)) return false;
   if (!quant::dequant_supported(src_t_gu) || !quant::dequant_supported(src_t_down)) return false;
   const auto gu_rb_opt = ggml_tensor_bytes(src_t_gu, static_cast<uint64_t>(H));
   const auto dn_rb_opt = ggml_tensor_bytes(src_t_down, static_cast<uint64_t>(ff));

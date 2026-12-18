@@ -1030,6 +1030,12 @@ int MultiEngine::open_request() {
 void MultiEngine::close_request(int req) {
   for (auto& e : st_) e->close_request(req);
 }
+void MultiEngine::set_slot_lang_guard(int req, bool on) {
+  for (auto& e : st_) e->set_slot_lang_guard(req, on);
+}
+void MultiEngine::set_slot_lang_guard_code(int req, int32_t code) {
+  for (auto& e : st_) e->set_slot_lang_guard_code(req, code);
+}
 int MultiEngine::position(int req) const { return st_.back()->position(req); }
 void MultiEngine::group_run(size_t g, const std::function<void(size_t)>& fn) const {
   const auto& grp = groups_.at(g);

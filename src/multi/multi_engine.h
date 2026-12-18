@@ -128,6 +128,8 @@ class MultiEngine {
 
   int open_request();
   void close_request(int req);
+  void set_slot_lang_guard(int req, bool on);
+  void set_slot_lang_guard_code(int req, int32_t code);
   int position(int req) const;
   bool paged_kv_enabled() const;
   int kv_free_pages() const;

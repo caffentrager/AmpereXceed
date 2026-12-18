@@ -1518,6 +1518,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       it->pub = P;
       D.items[a * kMaxItems + j] = ItemDev{e, ncl[e]};
       exec::WorkRow* wr = D.hv.rows(a, j);
+      bool all_low4 = (ncl[e] > 0);
       for (int q = 0; q < ncl[e]; ++q) {
         const int c = mycl[q];
         exec::WorkRow r;
@@ -1526,12 +1527,16 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
         r.reserved = 0;
         r.weight = wts[c];
         wr[q] = r;
+        if (all_low4 && hobbit::pick_tier(wts + static_cast<size_t>(r.row) * NU, NU, r.rank) == hobbit::PrecisionTier::Full) {
+          all_low4 = false;
+        }
         cell_ptr[c] = 0ull;
         D.cell_item[c] = static_cast<int16_t>(j);
         D.cell_krow[c] = static_cast<int16_t>(q);
         s_rows_cpu[r.row] = 1;
         if (D.flags->count_sums) D.exp_cnt[l * D.MR * NU + c] = 1u;
       }
+      it->flags = all_low4 ? kItemFlagHobbitLow4 : 0u;
       for (int ch = 0; ch < NC; ++ch) {
         exec::WorkDesc* d = D.hv.desc(a, j, ch);
         d->kind = exec::WorkKind::ExpertCompute;
@@ -1731,8 +1736,12 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       const uint32_t tg = D.dq_ctag[qb + c];
       DqSlot* q = D.dq + s;
       volatile DqSlot* vq = q;
+      const int row = c / NU;
+      const int rank = c % NU;
+      const auto hob_tier = hobbit::pick_tier(wts + static_cast<size_t>(row) * NU, NU, rank);
       vq->layer = l, vq->expert = chosen[c], vq->nch = NC;
       vq->cancel = 0u, vq->done = 0u;
+      vq->flags = (hob_tier != hobbit::PrecisionTier::Full) ? static_cast<uint32_t>(kItemFlagHobbitLow4) : 0u;
       vq->agg = static_cast<uint64_t>(tg) << 32;
       vq->fin = static_cast<uint64_t>(tg) << 32;
       __threadfence_system();
@@ -2529,6 +2538,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       exec::WorkRow* wr = D.hv.rows(a, j);
       // (F7 v3 tried `#pragma unroll 1` here and on the descriptor loop: the mapped-memory stores then left more slowly
       // and the system fence of the next phase waited for them - misses + cells+x 21.0 -> 24.5 us per CPU layer, 82)
+      bool all_low4 = (n_e > 0);
       for (int q = 0; q < n_e; ++q) {
         const int c = mycl[q];
         exec::WorkRow r;
@@ -2537,12 +2547,16 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
         r.reserved = 0;
         r.weight = s_wt[c];
         wr[q] = r;
+        if (all_low4 && hobbit::pick_tier(s_wt + static_cast<size_t>(r.row) * NU, NU, r.rank) == hobbit::PrecisionTier::Full) {
+          all_low4 = false;
+        }
         cell_ptr[c] = 0ull;
         D.cell_item[c] = static_cast<int16_t>(j);
         D.cell_krow[c] = static_cast<int16_t>(q);
         s_rows_cpu[r.row] = 1;
         if (s_cs) D.exp_cnt[l * D.MR * NU + c] = 1u;
       }
+      it->flags = all_low4 ? kItemFlagHobbitLow4 : 0u;
       for (int ch = 0; ch < NC; ++ch) {
         exec::WorkDesc* d = D.hv.desc(a, j, ch);
         d->kind = exec::WorkKind::ExpertCompute;
@@ -2570,7 +2584,8 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       s_ptr[e] = 0ull;
     }
   }
-  {
+  if (s_m > 0) {
+    // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
     (void)mi;
     const bool link_miss = miss && !(cpu_ok && ce < k);
     for (int pass = 0; pass < 2; ++pass) {

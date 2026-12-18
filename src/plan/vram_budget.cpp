@@ -72,10 +72,9 @@ VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in) {
   p.dflash2_host_cb = in.dflash2_host_cb_explicit ? in.explicit_dflash2_host_cb : false;
   p.dflash2_q4 = in.dflash2_q4_explicit ? ((in.cc_major > 0 && in.cc_major < 7) ? 0 : in.explicit_dflash2_q4) : 0;
   p.dflash2_prefer_128k = true;
-  // Explicit VX_DENSE_RQ / VX_HEAD_RQ match engine_impl.cuh:540 (allowed whenever !exact_mode && allow_*_rq,
-  // where evaluate_model_vram_plan gates allow_*_rq on !require_batch_invariance && !has_disable).
-  if (in.dense_rq_explicit && in.allow_dense_rq && !in.exact_mode) p.dense_rq = in.explicit_dense_rq;
-  if (in.head_rq_explicit && in.allow_head_rq && !in.exact_mode) p.head_rq = in.explicit_head_rq;
+  // Explicit VX_DENSE_RQ / VX_HEAD_RQ match engine_impl.cuh (allowed only in Default non-invariant mode).
+  if (in.dense_rq_explicit && in.allow_dense_rq && !in.exact_mode && !in.reproducible) p.dense_rq = in.explicit_dense_rq;
+  if (in.head_rq_explicit && in.allow_head_rq && !in.exact_mode && !in.reproducible) p.head_rq = in.explicit_head_rq;
 
   auto cur_kv_bytes = [&]() -> uint64_t {
     if (p.kv_mode == KvMode::Q4 && in.kv_q4_bytes > 0) return in.kv_q4_bytes;
@@ -443,9 +442,9 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
-  // Explicit RQ matches engine_impl.cuh:540: allowed whenever !Exact && !require_batch_invariance && !disabled.
+  // Explicit RQ matches engine_impl.cuh: allowed only in Default non-invariant mode when not disabled.
   // Automatic dynamic rungs (1-5) are disabled in Exact, Reproducible, require_batch_invariance, and --verify.
-  const bool explicit_rq_mode = (!exact_mode && !sel.require_batch_invariance);
+  const bool explicit_rq_mode = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
   const bool allow_dense_rq = explicit_rq_mode && !sel.has_disable("dense_rq");
   const bool allow_head_rq = explicit_rq_mode && !sel.has_disable("head_rq");
   const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance || sel.verify);

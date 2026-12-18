@@ -102,6 +102,8 @@ class Api {
     HttpReply reply;                       // the whole reply (non-streaming, or an error)
     std::shared_ptr<EventQueue> stream;    // set for streaming: pull SSE payloads ("[DONE]" last)
     uint64_t request = 0;                  // scheduler request id
+    int64_t prompt_tokens = 0;             // tokenized prompt length
+    std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
   };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});

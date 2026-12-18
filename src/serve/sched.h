@@ -51,6 +51,10 @@ struct Usage {
 class Sink {
  public:
   virtual ~Sink() = default;
+  virtual void on_admit(int prompt_tokens, int reused_tokens) {
+    (void)prompt_tokens;
+    (void)reused_tokens;
+  }
   virtual void on_logprobs(const TokenLogprob* lp, size_t n) { (void)lp; (void)n; }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
@@ -78,6 +82,7 @@ struct GenRequest {
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
   bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
   float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
+  bool ko_en_penalty_force = false;    // true when request forces soft EN penalty regardless of prompt script
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   int want_top_logprobs = -1;          // < 0: disabled; 0..20: collect chosen + top-K logprobs
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
@@ -115,6 +120,7 @@ struct SchedConfig {
   double stagger_gain = 1.03;          // two windows must beat one by this factor (hysteresis against noise)
   int stagger_reprobe_windows = 512;   // probe again after this many windows in a bucket
   spec::TreePolicy policy = no_draft();  // default draft shape (max_nodes = 0: no speculation)
+  bool draft_explicit = false;           // true when --draft was explicitly set (e.g. --draft 0 disables grammar/suffix auto-draft)
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
   int max_radix_nodes = 128;             // max retained L1 VRAM checkpoints in the Radix tree (LRU leaf demotion/eviction)
@@ -147,6 +153,8 @@ struct SchedStats {
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
 };
 
+enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted };
+
 class Scheduler {
  public:
   Scheduler(Backend& b, const SchedConfig& c);
@@ -167,16 +175,27 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
+  std::vector<LoraAdapterState> lora_adapters_state() const;
   std::string lora_json() const;
+  LoraScaleStatus set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
+                                        std::string* bad_key_out = nullptr);
+  LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
+  uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
 
  private:
   struct Req;
   struct Cached;
   struct RadixNode;
+  struct LoraScaleReq;
   uint64_t submit_local(GenRequest r);
+  LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
+  LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
+  void latch_fault(const std::string& msg);
+  bool has_active_requests() const;
+  bool any_replica_faulted() const;
   void loop();
   void admit();
   bool tick();
@@ -198,6 +217,8 @@ class Scheduler {
   RadixNode* radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const;
   bool radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath path) const;
   void drop_radix_prefix(PrefixId id);
+  uint64_t effective_l2_ram_cap() const;
+  void trim_radix_l2(uint64_t reserve_bytes = 0);
   int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
@@ -237,6 +258,18 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState };
+  struct LoraScaleReq {
+    LoraOp op = LoraOp::ApplyBatch;
+    std::vector<std::pair<int, float>> resolved_updates;
+    bool defer_publish = false;
+    bool done = false;
+    LoraScaleStatus status = LoraScaleStatus::NotFound;
+  };
+  mutable std::mutex lora_batch_mu_;
+  std::atomic<bool> lora_pause_admit_{false};
+  std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
+  std::condition_variable lora_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
   bool sleep_pending_ = false;
   bool backend_faulted_ = false;
@@ -280,7 +313,10 @@ class Scheduler {
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
+  std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
+  std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
   std::atomic<int> inflight_{0};
+  std::atomic<int> active_count_{0};
   std::atomic<int> queued_count_{0};
   std::atomic<uint64_t> rr_seq_{0};
   std::chrono::steady_clock::time_point last_ram_check_{};

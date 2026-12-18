@@ -156,6 +156,46 @@ struct ScopedSharedDevices {
   }
 };
 
+inline void lend_prefill_stages_parallel(const std::vector<gpu::Engine::Impl*>& stages,
+                                         const std::vector<gpu::Prefiller::Impl*>& ex,
+                                         int prev_dev) {
+  std::vector<size_t> to_lend;
+  to_lend.reserve(ex.size());
+  for (size_t k = 0; k < ex.size(); ++k) {
+    auto* ek = ex[k];
+    if (ek && !ek->ws_lent && ek->placement_owner && ek->placement_owner->ws_lend_enabled()) {
+      to_lend.push_back(k);
+    }
+  }
+  if (to_lend.empty()) return;
+  if (to_lend.size() == 1) {
+    const size_t k = to_lend[0];
+    VX_CK(cudaSetDevice(stages[k]->cfg.device));
+    ex[k]->ws_lend_now();
+    (void)cudaSetDevice(prev_dev);
+    return;
+  }
+  std::vector<std::exception_ptr> lerr(to_lend.size());
+  std::vector<std::thread> lth;
+  lth.reserve(to_lend.size());
+  for (size_t idx = 0; idx < to_lend.size(); ++idx) {
+    lth.emplace_back([&, idx] {
+      const size_t k = to_lend[idx];
+      try {
+        VX_CK(cudaSetDevice(stages[k]->cfg.device));
+        ex[k]->ws_lend_now();
+      } catch (...) {
+        lerr[idx] = std::current_exception();
+      }
+    });
+  }
+  for (auto& t : lth) t.join();
+  (void)cudaSetDevice(prev_dev);
+  for (auto& ep : lerr) {
+    if (ep) std::rethrow_exception(ep);
+  }
+}
+
 // Pipelined prefill (VX_PF_PP=1): one executor per stage engine (its layers [lb, le)), each driven by its own host
 // thread - one issuing thread per card - and the passes flowing stage to stage (PfPipe, pf_engine.cuh).
 // requests[k]: stage k's requests (same slots and tokens; the last stage's carry the HCH consumer and get the logits).
@@ -290,7 +330,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
         VX_CK(cudaSetDevice(pipe.st[static_cast<size_t>(k)].device));
         e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub_run, nullptr, true);
         e->run_advance(std::numeric_limits<int>::max(), false);
-        e->run_finish();
+        e->run_finish(/*defer_ws_lend=*/true);
         if (const unsigned f = e->flags())
           fail_device(pipe.st[static_cast<size_t>(k)].device, "prefill pipeline: stage {} device flags {} (1=fixed-point overflow, 2=missing expert, 16=unhandled gdn overflow)", k, f);
       } catch (...) {
@@ -348,6 +388,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
   if (!clean) fail("prefill pipeline: a stage did not drain");
+  lend_prefill_stages_parallel(stages, ex, prev_dev);
   std::fprintf(stderr, "pp prefill: %zu tokens over %d stages (%s), chunk %d, %d passes: wall %.3f s = %.1f tok/s\n",
                tokens, n, pipe.host_link ? "host" : "p2p", chunk, pipe.passes, wall,
                wall > 0 ? static_cast<double>(tokens) / wall : 0.0);

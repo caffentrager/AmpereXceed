@@ -64,7 +64,7 @@ inline bool e2_q8_gu(uint32_t t, bool allow_nl3 = false, bool allow_b32 = false)
 inline bool e2_q8_dn(uint32_t t) { return t == 20u || t == 8u || t == 42u; }
 inline bool fitq_cpu_i8_env_on() {
   const char* s = std::getenv("VX_FITQ_CPU_I8");
-  return !s || !*s || std::atoi(s) != 0;
+  return s && *s && std::atoi(s) != 0;
 }
 inline bool fitq_q8_layer(uint32_t base_gu, uint32_t t_down, int d_model, bool fitq_env_on = fitq_cpu_i8_env_on()) {
   if (!fitq_env_on) return false;
@@ -221,7 +221,8 @@ class CpuLane {
   // NL3 (51-53) gate / up supported (gu_scalar); lane-interleaved L4 grid 48-50 unsupported; down: canonical row types only.
   enum class Role : uint8_t { GateUp, Down };
   static bool accepts(uint32_t type, Role role = Role::GateUp);
-  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const;
+  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
+                    bool allow_hobbit_q4 = false) const;
   int max_nn() const { return max_nn_; }
   int n_chunks(int layer) const { return L_[static_cast<size_t>(layer)].nc; }
 

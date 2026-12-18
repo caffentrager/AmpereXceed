@@ -70,6 +70,7 @@ struct BackendInfo {
   float auto_draft_conf = 0.5f;    // S3/S5 regime-selected confidence cutoff when --draft-conf is not explicitly given
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
+  bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
   bool has_vision = false;         // true when an mmproj / embedded vision encoder is loaded
   int vision_device = -1;          // preferred CUDA device index for vision encoding (-1 = CPU)
@@ -143,6 +144,7 @@ struct PrefillItem {
   bool has_grammar = false;        // true when request uses structured output (grammar / JSON schema)
   bool has_tools = false;          // true when request enables tool calling
   float ko_en_penalty_override = -1.f;  // < 0: server auto/default; >= 0: per-request override
+  bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
 };
@@ -163,6 +165,8 @@ struct DecodeItem {
   int want_top_logprobs = -1;           // < 0: disabled; >= 0: collect chosen + top-K logprobs
   // out
   std::vector<int32_t> out;             // accepted draft tokens, then the bonus token (the next root)
+  int drafted = 0;                      // number of drafted speculative nodes proposed for this window
+  int relaxed = 0;                      // number of accepted draft tokens rescued by relaxed acceptance
   std::vector<TokenLogprob> logprobs;   // 1:1 with `out` when want_top_logprobs >= 0
   uint32_t flags = 0;                   // exec::kVerify*
   int error_status = 0;                 // per-item post-verify error status (0 = ok)
@@ -173,6 +177,14 @@ struct BackendStats {
   uint64_t windows = 0, decode_rows = 0, prefill_tokens = 0, snapshots = 0, restores = 0;
   double decode_ms = 0, prefill_ms = 0, snapshot_ms = 0, restore_ms = 0;
   uint64_t misses = 0, miss_bytes = 0;
+};
+
+struct LoraAdapterState {
+  std::string name;
+  std::string path;
+  float scale = 1.0f;
+  float alpha = 0.0f;
+  int n_pairs = 0;
 };
 
 using SnapshotId = int64_t;
@@ -203,13 +215,15 @@ class Backend {
   virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
                                             bool has_grammar, std::vector<float>& logits,
                                             bool has_tools = false,
-                                            float ko_en_penalty_override = -1.f) {
+                                            float ko_en_penalty_override = -1.f,
+                                            bool ko_en_penalty_force = false) {
     (void)slot;
     (void)prompt;
     (void)has_grammar;
     (void)logits;
     (void)has_tools;
     (void)ko_en_penalty_override;
+    (void)ko_en_penalty_force;
     return false;
   }
   // One decode window over the items (one per slot).
@@ -244,6 +258,7 @@ class Backend {
   virtual void drop_prefix(PrefixId id) { (void)id; }
   virtual int prefix_position(PrefixId id) const { (void)id; return -1; }
   virtual uint64_t prefix_host_bytes(PrefixId id = -1) const { (void)id; return 0; }
+  virtual uint64_t prefix_demoted_bytes(PrefixId id) const { return prefix_host_bytes(id); }
   virtual bool demote_prefix_to_ram(PrefixId id) { (void)id; return false; }
   virtual bool prefix_in_ram(PrefixId id) const { (void)id; return false; }
   virtual uint64_t prefix_compat_hash() const { return 0; }
@@ -269,6 +284,7 @@ class Backend {
   virtual bool sleeping() const { return false; }
 
   // v0.5.0 M6-B: Runtime LoRA adapters (live GPU scale adjustment / listing)
+  virtual std::vector<LoraAdapterState> lora_adapters_state() const { return {}; }
   virtual std::string lora_json() const { return "{\"adapters\":[]}"; }
   virtual bool set_lora_scale(const std::string& name_or_idx, float scale) {
     (void)name_or_idx;
@@ -301,6 +317,9 @@ struct MockConfig {
   std::string mode;        // optional mode override ("reproducible", "exact") for scheduler/API tests
   bool drafter = false;    // simulate SpecEngine pending-root consumption per decode window (for fault-isolation tests)
   int inject_decode_err_min_batch = 0;  // > 0: throw a request error once on the first decode window with >= N items
+  std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
+  std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
+  bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);
 

@@ -74,12 +74,14 @@ struct alignas(64) AreaHdr {
 static_assert(sizeof(AreaHdr) == 64, "AreaHdr is one cache line");
 
 // One CPU item (an expert for its rows), written by the GPU.
+inline constexpr uint16_t kItemFlagHobbitLow4 = 1u;  // all routed cells of this item qualify for HOBBIT Q4_0 shadow
+
 struct alignas(32) ItemRec {
   int32_t layer;
   int32_t expert;
   uint32_t ticket;     // use count of this item slot by the CPU lane
   uint16_t n_rows;     // rows (cells) of the item, <= max_rows
-  uint16_t reserved0;
+  uint16_t flags;      // bitmask of kItemFlag* (0 = full primary precision)
   uint32_t pub;        // publication it belongs to
   uint32_t reserved1[3];
 };
