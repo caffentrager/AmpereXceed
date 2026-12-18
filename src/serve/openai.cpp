@@ -216,9 +216,11 @@ class Router {
   std::function<void(int, const std::string&)> on_tool_arg;
   std::function<void(const ToolCall&)> on_tool;
 
-  Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs)
+  Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
+         bool mistral_dialect = false)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
+        mistral_dialect_(mistral_dialect),
         stops_(std::move(stops)),
         defs_(std::move(tool_defs)) {}
 
@@ -271,7 +273,7 @@ class Router {
 
  private:
   enum class State : uint8_t { ThinkProbe, Reasoning, ContentStart, Content, Tool };
-  enum class ToolPhase : uint8_t { Header, ParamWait, ParamStringStream, ParamNonString, AfterFunc, Json };
+  enum class ToolPhase : uint8_t { Header, ParamWait, ParamStringStream, ParamNonString, AfterFunc, Json, MistralName, MistralArgs };
 
   static std::string json_escape_inner(std::string_view sv) {
     if (sv.empty()) return {};
@@ -335,6 +337,9 @@ class Router {
     cur_param_name_.clear();
     cur_param_type_.clear();
     cur_strip_leading_nl_ = false;
+    mistral_brace_depth_ = 0;
+    mistral_in_str_ = false;
+    mistral_esc_ = false;
   }
 
   void emit_non_string_value(std::string v) {
@@ -384,6 +389,17 @@ class Router {
   }
 
   void flush_tool() {
+    if (tool_phase_ == ToolPhase::MistralName) {
+      emit(Part::Content, "[TOOL_CALLS]" + rb_);
+      reset_tool_state();
+      return;
+    }
+    if (tool_phase_ == ToolPhase::MistralArgs) {
+      if (!rb_.empty()) emit_tool_arg_delta(rb_);
+      if (tool_started_) finish_tool_call();
+      reset_tool_state();
+      return;
+    }
     if (tool_phase_ == ToolPhase::Header) {
       emit(Part::Content, "<tool_call>" + rb_);
       reset_tool_state();
@@ -430,17 +446,19 @@ class Router {
             rb_.erase(0, k);
           }
           if (rb_.empty()) return;
-          static const std::string open_think = "<think>";
-          if (rb_.size() < open_think.size()) {
-            if (open_think.compare(0, rb_.size(), rb_) == 0) return;  // wait for full <think>
+          static const std::string open_qwen = "<think>";
+          static const std::string open_mistral = "[THINK]";
+          const std::string& open_tok = mistral_dialect_ ? open_mistral : open_qwen;
+          if (rb_.size() < open_tok.size()) {
+            if (open_tok.compare(0, rb_.size(), rb_) == 0) return;  // wait for full open-think tag
             rb_.insert(0, think_ws_);
             think_ws_.clear();
             state_ = State::Content;
             continue;
           }
-          if (rb_.compare(0, open_think.size(), open_think) == 0) {
+          if (rb_.compare(0, open_tok.size(), open_tok) == 0) {
             think_ws_.clear();
-            rb_.erase(0, open_think.size());
+            rb_.erase(0, open_tok.size());
             state_ = State::Reasoning;
             continue;
           }
@@ -450,7 +468,9 @@ class Router {
           continue;
         }
         case State::Reasoning: {
-          static const std::string end = "</think>";
+          static const std::string end_q = "</think>";
+          static const std::string end_m = "[/THINK]";
+          const std::string& end = mistral_dialect_ ? end_m : end_q;
           const size_t p = rb_.find(end);
           if (p != std::string::npos) {
             emit(Part::Reasoning, rb_.substr(0, p));
@@ -477,7 +497,9 @@ class Router {
             rb_.clear();
             return;
           }
-          static const std::string open = "<tool_call>";
+          static const std::string open_q = "<tool_call>";
+          static const std::string open_m = "[TOOL_CALLS]";
+          const std::string& open = mistral_dialect_ ? open_m : open_q;
           const size_t p = rb_.find(open);
           if (p != std::string::npos) {
             std::string before = rb_.substr(0, p);
@@ -485,6 +507,7 @@ class Router {
             emit(Part::Content, before);
             rb_.erase(0, p + open.size());
             reset_tool_state();
+            if (mistral_dialect_) tool_phase_ = ToolPhase::MistralName;
             state_ = State::Tool;
             continue;
           }
@@ -686,6 +709,65 @@ class Router {
               state_ = State::ContentStart;
               continue;
             }
+            case ToolPhase::MistralName: {
+              static const std::string args_tag = "[ARGS]";
+              const size_t pa = rb_.find(args_tag);
+              if (pa == std::string::npos) return;
+              std::string name = rb_.substr(0, pa);
+              while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '\n' || name.front() == '\r')) name.erase(0, 1);
+              while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\n' || name.back() == '\r')) name.pop_back();
+              rb_.erase(0, pa + args_tag.size());
+              if (name.empty()) {
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              start_tool_call(name);
+              mistral_brace_depth_ = 0;
+              mistral_in_str_ = false;
+              mistral_esc_ = false;
+              tool_phase_ = ToolPhase::MistralArgs;
+              continue;
+            }
+            case ToolPhase::MistralArgs: {
+              if (rb_.empty()) return;
+              size_t pos = 0;
+              bool done_obj = false;
+              for (; pos < rb_.size(); ++pos) {
+                const char ch = rb_[pos];
+                if (mistral_in_str_) {
+                  if (mistral_esc_) {
+                    mistral_esc_ = false;
+                  } else if (ch == '\\') {
+                    mistral_esc_ = true;
+                  } else if (ch == '"') {
+                    mistral_in_str_ = false;
+                  }
+                } else {
+                  if (ch == '"') {
+                    mistral_in_str_ = true;
+                  } else if (ch == '{') {
+                    ++mistral_brace_depth_;
+                  } else if (ch == '}') {
+                    if (mistral_brace_depth_ > 0) --mistral_brace_depth_;
+                    if (mistral_brace_depth_ == 0) {
+                      ++pos;
+                      done_obj = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              emit_tool_arg_delta(rb_.substr(0, pos));
+              rb_.erase(0, pos);
+              if (done_obj) {
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
+            }
           }
           return;
         }
@@ -695,11 +777,15 @@ class Router {
 
   State state_;
   bool tools_;
+  bool mistral_dialect_ = false;
   std::vector<std::string> stops_;
   json defs_;
   std::string pend_, rb_, think_ws_;
   ToolPhase tool_phase_ = ToolPhase::Header;
   bool tool_started_ = false;
+  int mistral_brace_depth_ = 0;
+  bool mistral_in_str_ = false;
+  bool mistral_esc_ = false;
   int cur_tc_idx_ = 0;
   ToolCall cur_tc_;
   const json* cur_props_ = nullptr;
@@ -1176,6 +1262,7 @@ struct Api::Impl {
   ApiConfig c;
   int32_t think_start = -1;
   int32_t think_end = -1;
+  bool mistral_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
 
   int32_t active_vocab() const {
@@ -1186,9 +1273,11 @@ struct Api::Impl {
 
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
       : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
-    think_start = tok.find("<think>");
+    mistral_dialect = (tok.find("[THINK]") >= 0 || tok.find("[TOOL_CALLS]") >= 0 || tok.find("[INST]") >= 0) &&
+                      (tok.find("<think>") < 0);
+    think_start = mistral_dialect ? tok.find("[THINK]") : tok.find("<think>");
     if (think_start >= active_vocab()) think_start = -1;
-    think_end = tok.find("</think>");
+    think_end = mistral_dialect ? tok.find("[/THINK]") : tok.find("</think>");
     if (think_end >= active_vocab()) think_end = -1;
     const int32_t nv = active_vocab();
     auto ws = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int32_t>(0, nv)), 0);
@@ -1723,10 +1812,12 @@ struct Api::Impl {
     // so earlier turns never cause a false positive.
     size_t tail_pos = rendered_raw.rfind("<|im_start|>");
     if (tail_pos == std::string::npos) tail_pos = rendered_raw.rfind("<|start_header_id|>");
+    if (tail_pos == std::string::npos) tail_pos = rendered_raw.rfind("[/INST]");
     const std::string_view tail = (tail_pos != std::string::npos)
         ? std::string_view(rendered_raw).substr(tail_pos)
         : std::string_view(rendered_raw);
-    const size_t o = tail.rfind("<think>"), cl = tail.rfind("</think>");
+    const size_t o = tail.rfind(mistral_dialect ? "[THINK]" : "<think>");
+    const size_t cl = tail.rfind(mistral_dialect ? "[/THINK]" : "</think>");
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
@@ -1950,7 +2041,7 @@ struct Api::Impl {
     g.detect_think_start = allow_think_open;
     const bool tools_active = !tools.is_null() && choice != "none";
     g.has_tools = tools_active;
-    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools);
+    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools, mistral_dialect);
     const bool want_lp = g.want_top_logprobs >= 0;
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           "chatcmpl-" + random_hex(8), c.model_id, want_lp, std::max(0, g.want_top_logprobs));
@@ -1983,6 +2074,9 @@ struct Api::Impl {
     if (p.is_string()) {
       prompt_text_for_echo = p.get<std::string>();
       g.prompt = tok.encode(prompt_text_for_echo, true);
+      if (tok.data().add_bos && tok.data().bos >= 0 && (g.prompt.empty() || g.prompt.front() != tok.data().bos)) {
+        g.prompt.insert(g.prompt.begin(), tok.data().bos);
+      }
       for (int32_t tid : g.prompt) {
         if (tid < 0 || tid >= max_v)
           throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", tid, max_v),

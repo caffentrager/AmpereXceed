@@ -206,6 +206,154 @@ bool grammar_accepts_text(const vx::serve::Tokenizer& tok,
   return allow[static_cast<size_t>(tok.data().eos)] != 0;
 }
 
+void test_tekken_and_mistral_protocol() {
+  using namespace vx::serve;
+  using Pieces = std::vector<std::string>;
+  const std::string mistral_template = "<s>[INST]{{ messages[0]['content'] }}[/INST]";
+  auto vocab = make_test_vocab(mistral_template);
+  // Keep only the byte alphabet. A Qwen <think> token would select the Qwen router.
+  vocab.tokens.resize(256);
+  vocab.types.resize(256);
+  vocab.pre = "tekken-num3";
+  vocab.add_bos = true;
+  const Pieces specials = {"<s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"};
+  std::string special_text;
+  std::vector<int32_t> special_ids;
+  for (const auto& tag : specials) {
+    special_text += tag;
+    special_ids.push_back(static_cast<int32_t>(vocab.tokens.size()));
+    vocab.tokens.push_back(tag);
+    vocab.types.push_back(kTokControl);
+  }
+  vocab.bos = special_ids.front();
+  vocab.eos = special_ids.back();
+  const int32_t whole = static_cast<int32_t>(vocab.tokens.size());
+  vocab.tokens.push_back("weather");  // No merge rules can produce this token.
+  vocab.types.push_back(kTokNormal);
+
+  Tokenizer tok(vocab);
+  check(tok.pre_split("1234567") == Pieces{"1", "234", "567"}, "num3 groups from the right");
+  check(tok.pre_split("2026") == Pieces{"2", "026"}, "num3 preserves leading zero");
+  check(tok.pre_split("12") == Pieces{"12"}, "num3 short number");
+  check(tok.pre_split("camelCase") == Pieces{"camel", "Case"}, "Tekken camel case");
+  check(tok.pre_split("HTTPServer") == Pieces{"HTTPServer"}, "Tekken acronym");
+  check(tok.pre_split("한ABC") == Pieces{"한", "ABC"}, "Hangul before capitals");
+  check(tok.pre_split("ABC한") == Pieces{"ABC한"}, "Hangul after capitals");
+  check(tok.pre_split("a\u0301B") == Pieces{"a\u0301", "B"}, "mark follows lowercase letter");
+  check(tok.pre_split("\u0301ABC") == Pieces{"\u0301ABC"}, "mark as optional lead");
+  check(tok.pre_split("!!\u0301ABC") == Pieces{"!!\u0301", "ABC"}, "punctuation absorbs mark");
+  check(tok.encode("weather", false) == std::vector<int32_t>{whole}, "num3 ignores merges");
+  check(tok.encode(special_text, true) == special_ids, "each Mistral tag is one token");
+  check(tok.decode(special_ids) == special_text, "Mistral tags round trip");
+  vocab.pre = "tekken";
+  Tokenizer single(std::move(vocab));
+  check(single.pre_split("2026") == Pieces{"2", "0", "2", "6"}, "Tekken single digits");
+  check(single.encode("weather", false) == std::vector<int32_t>{whole}, "Tekken ignores merges");
+
+  // Capture the actual prompt order for /v1/completions, including any inserted BOS.
+  struct RecordingBackend final : Backend {
+    ScriptedBackend scripted;
+    std::vector<int32_t> prompt;
+    explicit RecordingBackend(const Tokenizer& t) : scripted(t.n_vocab(), t.data().eos) {}
+    const BackendInfo& info() const override { return scripted.info(); }
+    int open() override { return scripted.open(); }
+    void close(int slot) override { scripted.close(slot); }
+    int position(int slot) const override { return scripted.position(slot); }
+    void prefill(std::vector<PrefillItem>& items) override {
+      for (const auto& item : items) prompt.insert(prompt.end(), item.tokens.begin(), item.tokens.end());
+      scripted.prefill(items);
+    }
+    void decode(std::vector<DecodeItem>& items) override { scripted.decode(items); }
+    BackendStats stats() const override { return scripted.stats(); }
+  };
+  SchedConfig sc;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  ApiConfig ac;
+  ac.model_id = "mistral";
+  ac.thinking_default = true;
+  ac.reuse = false;
+  ac.share_system_prompt = false;
+  ac.temperature = 0.f;
+  json req = {{"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})}};
+  auto tools = [](const char* name) {
+    const json function = {{"name", name}, {"parameters", {{"type", "object"}}}};
+    return json::array({json{{"type", "function"}, {"function", function}}});
+  };
+  {
+    ChatTemplate tmpl(mistral_template, "<s>", "</s>");
+    RecordingBackend backend(tok);
+    Scheduler sched(backend, sc);
+    Api api(sched, tok, &tmpl, make_trie(tok), ac);
+    backend.scripted.set_script(tok.encode("[THINK]step 1[/THINK]final answer", true));
+    auto res = api.chat(req.dump());
+    check(res.reply.status == 200, "Mistral chat succeeds");
+    const json msg = json::parse(res.reply.body).at("choices").at(0).at("message");
+    check(msg.at("reasoning_content") == "step 1", "Mistral reasoning");
+    check(msg.at("content") == "final answer", "Mistral final answer");
+
+    backend.scripted.set_script(tok.encode("[THINK]plan[/THINK]ok", true));
+    req["stream"] = true;
+    auto stream = api.chat(req.dump()).stream;
+    check(stream != nullptr, "Mistral SSE stream");
+    std::string reasoning, content;
+    for (;;) {
+      std::string event;
+      bool timeout = false;
+      check(stream->pop(event, 5000, timeout), "Mistral stream ended before DONE");
+      if (event == "[DONE]") break;
+      const json chunk = json::parse(event);
+      if (chunk.at("choices").empty()) continue;
+      const auto& delta = chunk.at("choices").at(0).at("delta");
+      if (delta.contains("reasoning_content")) {
+        check(content.empty(), "reasoning precedes answer");
+        reasoning += delta.at("reasoning_content").get<std::string>();
+      }
+      content += delta.value("content", "");
+    }
+    check(reasoning == "plan" && content == "ok", "Mistral SSE separates reasoning and content");
+
+    req["stream"] = false;
+    req["tools"] = tools("get_weather");
+    const std::string args = R"({"city":"Seoul","meta":{"a":"}b"}})";
+    backend.scripted.set_script(tok.encode("[TOOL_CALLS]get_weather[ARGS]" + args, true));
+    auto call = api.chat(req.dump());
+    check(call.reply.status == 200, "Mistral tool request succeeds");
+    const json choice = json::parse(call.reply.body).at("choices").at(0);
+    check(choice.at("finish_reason") == "tool_calls", "Mistral tool finish reason");
+    const auto& calls = choice.at("message").at("tool_calls");
+    check(calls.size() == 1, "one Mistral tool call");
+    const auto& fn = calls.at(0).at("function");
+    check(fn.at("name") == "get_weather", "Mistral function name");
+    check(fn.at("arguments") == args, "nested JSON with quoted brace preserved byte-for-byte");
+
+    backend.scripted.set_script({tok.data().eos});
+    for (const char* prompt : {"hi", "<s>hi"}) {
+      backend.prompt.clear();
+      auto completion = api.completions(json{{"prompt", prompt}}.dump());
+      check(completion.reply.status == 200, "Mistral completions succeeds");
+      check(backend.prompt == std::vector<int32_t>{tok.data().bos, 'h', 'i'}, "exactly one leading BOS");
+    }
+  }
+
+  const std::string qwen_template = "<|im_start|>user\n{{ messages[0]['content'] }}<|im_end|>\n<|im_start|>assistant\n";
+  Tokenizer qwen(make_test_vocab(qwen_template));
+  ChatTemplate tmpl(qwen_template, "", "<|im_end|>");
+  ScriptedBackend backend(qwen.n_vocab(), qwen.data().eos);
+  Scheduler sched(backend, sc);
+  ac.model_id = "qwen4-35b-a3b";
+  Api api(sched, qwen, &tmpl, make_trie(qwen), ac);
+  req["tools"] = tools("foo");
+  const std::string literal = R"(hello [TOOL_CALLS]foo[ARGS]{"a":1})";
+  backend.set_script(qwen.encode("<think>note [/THINK] still reasoning</think>" + literal, true));
+  auto res = api.chat(req.dump());
+  check(res.reply.status == 200, "Qwen chat with tools succeeds");
+  const json msg = json::parse(res.reply.body).at("choices").at(0).at("message");
+  check(msg.at("reasoning_content") == "note [/THINK] still reasoning", "Qwen ignores Mistral closing tag");
+  check(msg.at("content") == literal, "Qwen preserves literal Mistral tool syntax");
+  check(!msg.contains("tool_calls"), "no spurious Qwen tool call");
+}
+
 void test_think_without_prefill_and_budget() {
   // Template intentionally does NOT prefill <think>; model itself emits <think>...</think>
   static constexpr const char* kNoPrefillTmpl =
@@ -1624,6 +1772,7 @@ void test_v050_m6_lora_and_model_hotswap() {
 }  // namespace
 
 int main() {
+  test_tekken_and_mistral_protocol();
   test_think_without_prefill_and_budget();
   test_streaming_tool_calls_json_fallback_and_gbnf();
   test_http_endpoints_and_metadata();

@@ -29,8 +29,11 @@ namespace {
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- code point classes
-// The qwen35 pattern asks only \p{L} or \p{M} (always together), \p{N} and \s, so a code point is one of four classes.
-enum : uint8_t { kOther = 0, kLM = 1, kNum = 2, kSpace = 3 };
+// Code point classes: qwen35 treats Letter and Mark identically (kLetter | kMark), whereas tekken / tekken-num3
+// distinguishes \p{L} from \p{M} on optional-lead and punctuation boundaries.
+enum : uint8_t { kOther = 0, kLetter = 1, kMark = 2, kNum = 3, kSpace = 4 };
+constexpr bool is_lm(uint8_t k) { return k == kLetter || k == kMark; }
+constexpr uint8_t kLM = kLetter;  // alias for Unicode 16-17 letter/mark additions below
 
 constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010;  // llama.cpp unicode_cpt_flags
 
@@ -62,7 +65,7 @@ const uint8_t* class_table() {
     const auto* r = unicode_ranges_flags.begin();
     for (size_t i = 0; i + 1 < unicode_ranges_flags.size(); ++i) {
       const uint16_t f = r[i].second;
-      const uint8_t k = (f & (kFlagLetter | kFlagMark)) ? kLM : (f & kFlagNumber) ? kNum : kOther;
+      const uint8_t k = (f & kFlagLetter) ? kLetter : (f & kFlagMark) ? kMark : (f & kFlagNumber) ? kNum : kOther;
       const uint32_t end = std::min<uint32_t>(r[i + 1].first, MAX_CODEPOINTS);
       if (k != kOther && r[i].first < end) std::fill(t.begin() + r[i].first, t.begin() + end, k);
     }
@@ -245,9 +248,9 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
     }
     if (!e && c != '\r' && c != '\n' && k != kNum) {  // B: the optional lead is anything but \r \n L N (a mark too)
       size_t j = i;
-      if (k != kLM && i + 1 < n && cls[cp[i + 1]] == kLM) j = i + 1;
-      if (cls[cp[j]] == kLM) {
-        for (++j; j < n && cls[cp[j]] == kLM;) ++j;
+      if (!is_lm(k) && i + 1 < n && is_lm(cls[cp[i + 1]])) j = i + 1;
+      if (is_lm(cls[cp[j]])) {
+        for (++j; j < n && is_lm(cls[cp[j]]);) ++j;
         e = j;
       }
     }
@@ -277,11 +280,97 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
   }
 }
 
+// The tekken / tekken-num3 pre-tokenizer over code points cp[0, n) (llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN / TEKKEN_NUM3):
+//   A [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+
+//   B [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*
+//   C \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}  (num3)  or  \p{N}  (tekken)
+//   D  ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   E \s*[\r\n]+   F \s+(?!\S)   G \s+
+template <class F>
+void split_tekken(const uint32_t* cp, size_t n, const uint8_t* cls, bool num3, F&& piece) {
+  auto is_not_lower = [&](uint32_t c) { return is_lm(cls[c]) && !(c >= 'a' && c <= 'z'); };
+  auto is_not_upper = [&](uint32_t c) { return is_lm(cls[c]) && !(c >= 'A' && c <= 'Z'); };
+  auto is_punct_or_mark = [&](uint8_t cl) { return cl == kOther || cl == kMark; };
+  size_t i = 0;
+  while (i < n) {
+    const uint32_t c = cp[i];
+    const uint8_t k = cls[c];
+    size_t e = 0;
+    if (c != '\r' && c != '\n' && k != kNum) {
+      size_t j = i;
+      if (k != kLetter && i + 1 < n && is_lm(cls[cp[i + 1]])) j = i + 1;
+      if (is_lm(cls[cp[j]])) {
+        // Branch A: not_lower* not_upper+
+        size_t p = j;
+        while (p < n && is_not_lower(cp[p])) ++p;
+        if (p < n && is_not_upper(cp[p])) {
+          while (p < n && is_not_upper(cp[p])) ++p;
+          e = p;
+        } else {
+          // Backtrack not_lower* if a char is BOTH not_lower and not_upper (e.g. non-ASCII letter / CJK / Hangul)
+          size_t bt = p;
+          while (bt > j && !is_not_upper(cp[bt - 1])) --bt;
+          if (bt > j) e = bt;
+        }
+        // Branch B: not_lower+ not_upper*
+        if (!e && is_not_lower(cp[j])) {
+          size_t q = j;
+          while (q < n && is_not_lower(cp[q])) ++q;
+          while (q < n && is_not_upper(cp[q])) ++q;
+          e = q;
+        }
+      }
+    }
+    if (!e && k == kNum) {  // C: numbers (scan each digit run once in O(len) time)
+      if (num3) {
+        size_t j = i;
+        while (j < n && cls[cp[j]] == kNum) ++j;
+        const size_t rem = j - i;
+        size_t cur = i;
+        const size_t first = (rem % 3 == 0) ? 3 : (rem % 3);
+        piece(cur, cur + first);
+        cur += first;
+        while (cur < j) {
+          piece(cur, cur + 3);
+          cur += 3;
+        }
+        i = j;
+        continue;
+      }
+      e = i + 1;
+    }
+    if (!e) {  // D: optional U+0020 + [^\s\p{L}\p{N}]+ [\r\n/]*
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_punct_or_mark(cls[cp[i + 1]])) j = i + 1;
+      if (is_punct_or_mark(cls[cp[j]])) {
+        while (j < n && is_punct_or_mark(cls[cp[j]])) ++j;
+        while (j < n && (cp[j] == '\r' || cp[j] == '\n' || cp[j] == '/')) ++j;
+        e = j;
+      }
+    }
+    if (!e) {  // E / F / G: whitespace
+      size_t j = i, nl = 0;
+      for (; j < n && cls[cp[j]] == kSpace; ++j)
+        if (cp[j] == '\r' || cp[j] == '\n') nl = j + 1;
+      if (nl)
+        e = nl;
+      else if (j - i >= 2 && j < n)
+        e = j - 1;
+      else
+        e = j;
+    }
+    piece(i, e);
+    i = e;
+  }
+}
+
+enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3 };
+
 // Decodes text for the pre-tokenizer into s.cp / s.off (byte offset of each code point, plus the end). An invalid byte
 // becomes U+DC80 + (byte - 0x80), one byte at a time - Python's surrogateescape - so it is "other" (D) as the reference
 // would see it, and keeps its own byte for BPE.
 template <class F>
-void split_text(std::string_view text, const uint8_t* cls, Scratch& s, F&& piece) {
+void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch& s, F&& piece) {
   const auto* p = reinterpret_cast<const unsigned char*>(text.data());
   const size_t n = text.size();
   s.cp.clear();
@@ -300,7 +389,12 @@ void split_text(std::string_view text, const uint8_t* cls, Scratch& s, F&& piece
     i += len;
   }
   s.off.push_back(n);
-  split_qwen35(s.cp.data(), s.cp.size(), cls, [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); });
+  if (pre == PreKind::Qwen35) {
+    split_qwen35(s.cp.data(), s.cp.size(), cls, [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); });
+  } else {
+    split_tekken(s.cp.data(), s.cp.size(), cls, pre == PreKind::TekkenNum3,
+                 [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); });
+  }
 }
 
 std::string read_file(const fs::path& p) {
@@ -329,7 +423,8 @@ struct Tokenizer::Impl {
   std::vector<Special> specials;                       // longest first
   std::array<std::vector<uint32_t>, 256> by_first;     // specials by their first byte, longest first
   size_t n_user_defined = 0;
-  bool ignore_merges = false;                          // pre == "qwen4": whole normal token lookup before BPE
+  bool ignore_merges = false;                          // pre == "qwen4"/"tekken"/"tekken-num3": whole normal token lookup before BPE
+  PreKind pre_kind = PreKind::Qwen35;
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
@@ -453,7 +548,7 @@ struct Tokenizer::Impl {
   void encode_plain(std::string_view text, std::vector<int32_t>& out, Scratch& s) const {
     if (text.empty()) return;
     const auto* p = reinterpret_cast<const unsigned char*>(text.data());
-    split_text(text, cls, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
+    split_text(text, cls, pre_kind, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
   }
 };
 
@@ -462,9 +557,18 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
   m.v = std::move(v);
   VocabData& d = m.v;
   if (d.model != "gpt2") fail("tokenizer: model '{}' is not byte-level BPE (gpt2)", d.model);
-  if (d.pre != "qwen35" && d.pre != "qwen4")
-    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4 only)", d.pre);
-  m.ignore_merges = (d.pre == "qwen4");
+  if (d.pre == "qwen35" || d.pre == "qwen4") {
+    m.pre_kind = PreKind::Qwen35;
+    m.ignore_merges = (d.pre == "qwen4");
+  } else if (d.pre == "tekken") {
+    m.pre_kind = PreKind::Tekken;
+    m.ignore_merges = true;
+  } else if (d.pre == "tekken-num3") {
+    m.pre_kind = PreKind::TekkenNum3;
+    m.ignore_merges = true;
+  } else {
+    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3 only)", d.pre);
+  }
   const size_t n = d.tokens.size();
   if (n == 0 || n >= static_cast<size_t>(INT32_MAX)) fail("tokenizer: vocabulary size {}", n);
   if (d.types.size() > n) fail("tokenizer: {} token types for {} tokens", d.types.size(), n);
@@ -692,7 +796,7 @@ const VocabData& Tokenizer::data() const { return impl_->v; }
 std::vector<std::string> Tokenizer::pre_split(std::string_view text) const {
   std::vector<std::string> out;
   Scratch s;
-  split_text(text, impl_->cls, s, [&](size_t a, size_t b) { out.emplace_back(text.substr(a, b - a)); });
+  split_text(text, impl_->cls, impl_->pre_kind, s, [&](size_t a, size_t b) { out.emplace_back(text.substr(a, b - a)); });
   return out;
 }
 
