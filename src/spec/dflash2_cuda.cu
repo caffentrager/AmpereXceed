@@ -5040,7 +5040,8 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
         if (r.eos_token >= 0 && rtok[k] == r.eos_token) break;
       }
     } else if (s->cutoff_mode == 2) {
-      const double g = static_cast<double>(r.prose_now ? s->gamma : s->gamma_relax);
+      const double g = static_cast<double>(
+          r.relaxed_now ? s->gamma_relax : (r.prose_now ? s->gamma : s->gamma_relax));
       auto target_ms_est = [s, n_batch, r2_ms, r3_ms, r4_ms, r8_ms, r12_ms, r16_ms](int rows) -> double {
         if (n_batch == 1 && s->dmtp_bucket_cost) {
           if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
@@ -5560,7 +5561,13 @@ bool propose_chain(Session* s, const DraftReq& req,
         : ms;
     const double dms_cap = offload_mode_now ? 12.0 : 1.25;
     const double dms_est = (env_dms_est >= 0.0) ? env_dms_est : std::min(dms_cap, raw_dms);
-    const double g_eff = static_cast<double>(req.prose_now ? s->gamma : s->gamma_relax);
+    // Lossless (!relaxed_now): preserve proven prose_now ? gamma(1.65) : gamma_relax(1.20) calibration.
+    // Relaxed (relaxed_now): prose windows (R=0.10) have higher acceptance, so avoid strict gamma=1.65 truncation
+    // and use gamma_relax (1.20 on offload, 0.85 * gamma_relax = 1.02 on all-VRAM).
+    const double g_eff = static_cast<double>(
+        req.relaxed_now
+            ? (req.prose_now ? (offload_mode_now ? s->gamma_relax : 0.85f * s->gamma_relax) : s->gamma_relax)
+            : (req.prose_now ? s->gamma : s->gamma_relax));
     double best_score = 1.0 / (target_ms_est(1) + dms_est + 0.30);
     int best_k = 0;
     double e_tau = 1.0;
@@ -5615,7 +5622,9 @@ bool propose_chain(Session* s, const DraftReq& req,
       out_branches && max_save_branches > 0 && take > 0 && !req.has_grammar) {
     const int free_slots = std::min(std::max(0, bkt_rows - (1 + take)), max_save_branches);
     if (free_slots > 0) {
-      const float g_br = req.prose_now ? s->gamma : s->gamma_relax;
+      const float g_br = req.relaxed_now
+                             ? (req.prose_now ? (offload_mode_now ? s->gamma_relax : 0.85f * s->gamma_relax) : s->gamma_relax)
+                             : (req.prose_now ? s->gamma : s->gamma_relax);
       std::vector<DmtpFreeSlotBranch> cands;
       cands.reserve(static_cast<size_t>(take));
       double reach_p = 1.0;

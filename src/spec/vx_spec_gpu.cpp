@@ -913,9 +913,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       lroots.push_back(roots[i]);
       lp.push_back(pol);
       lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      if (pol.depth_rule) {
-        lp.back().relax_r = eff_relax_for(i);
-      }
+      lp.back().relax_r = eff_relax_for(i);
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);

@@ -6572,6 +6572,20 @@ int main(int argc, char** argv) {
         check(st_math.domain(false) == RelaxDomain::Reasoning,
               "PASS 54.2f: digit-dense output (>=25% digits) must classify as Reasoning (0.0)");
       }
+      // (g) All-backtick fence ``` followed immediately by '{' then '}' then closing ``` must NOT leak brace_depth
+      {
+        ProseState st_fb(tab54);
+        for (int k = 0; k < 20; ++k) st_fb.push(0);
+        st_fb.push(2);  // ``` (all=1, run=3)
+        st_fb.push(4);  // '{' immediately inside fence: must toggle in_fence=1 BEFORE brace_depth!
+        check(st_fb.domain(false) == RelaxDomain::Code && st_fb.brace_depth == 0,
+              "PASS 54.2g: '{' right after ``` must enter Code without leaking brace_depth");
+        st_fb.push(5);  // '}' inside fence
+        st_fb.push(2);  // closing ```
+        st_fb.push(0);  // prose resumes
+        check(st_fb.domain(false) == RelaxDomain::Prose && st_fb.brace_depth == 0,
+              "PASS 54.2g: closing ``` after fenced JSON example must cleanly return to Prose");
+      }
 
       // 54.3: resolve_serve_relax_defaults policy matrix (default=lossless, fast=domain, --relax auto=domain, explicit numeric=legacy 2-tier)
       {

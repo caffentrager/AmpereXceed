@@ -180,8 +180,17 @@ void ProseState::push(int32_t x) {
     }
   }
   if (in_think > 0) return;  // reasoning tokens stay out of the post-</think> answer classifier
+  const uint8_t* b = x >= 0 ? &tab->f[static_cast<size_t>(4 * x)] : nullptr;
+  const int lead = b ? b[0] : 0, trail = b ? b[1] : 0, all = b ? b[2] : 0, inner = b ? b[3] : 0;
+  // Resolve pending/leading triple-backtick fence transition BEFORE updating ring & brace_depth so a token
+  // like "\n{" right after an all-backtick "```" token is already inside the fence and cannot leak brace_depth.
+  run += lead;
+  if (!all && run >= 3) {
+    in_fence ^= 1;
+    run = 0;
+  }
   int16_t* r = &ring[static_cast<size_t>(5 * head)];
-  for (int k = 0; k < 5; ++k) {  // the entry with the fence state BEFORE this token (code-block contents stay out)
+  for (int k = 0; k < 5; ++k) {  // code-block contents stay out of the prose ring
     sum[k] -= r[k];
     r[k] = (x >= 0 && !in_fence) ? tab->v[static_cast<size_t>(5 * x + k)] : int16_t{0};
     sum[k] += r[k];
@@ -191,11 +200,7 @@ void ProseState::push(int32_t x) {
   }
   head = (head + 1) % tab->n;
   ++n_ans;
-  const uint8_t* b = x >= 0 ? &tab->f[static_cast<size_t>(4 * x)] : nullptr;
-  const int lead = b ? b[0] : 0, trail = b ? b[1] : 0, all = b ? b[2] : 0, inner = b ? b[3] : 0;
-  run += lead;
-  if (!all) {  // backticks only: the run goes on
-    if (run >= 3) in_fence ^= 1;
+  if (!all) {  // backticks only: the run goes on across consecutive backtick tokens
     if (inner & 1) in_fence ^= 1;
     run = trail;
   }

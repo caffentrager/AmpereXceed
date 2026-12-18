@@ -2373,7 +2373,8 @@ class GpuBackend final : public Backend {
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
       if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
-      greedy[k] = c.greedy() && (!c.relaxed() || pols[k].max_nodes <= 0) && !shaped;
+      const float eff_relax_r = (it.relax_r >= 0.f) ? it.relax_r : (c.relaxed() ? c.relax_r : 0.f);
+      greedy[k] = c.greedy() && (!(eff_relax_r > 0.f) || pols[k].max_nodes <= 0) && !shaped;
       const bool want_lp = it.want_top_logprobs >= 0;
       host[k] = (!greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c))) || (want_lp && !greedy[k]);
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
@@ -2605,7 +2606,8 @@ class GpuBackend final : public Backend {
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
       if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
-      lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
+      const float eff_relax_r = (it.relax_r >= 0.f) ? it.relax_r : (c.relaxed() ? c.relax_r : 0.f);
+      lc.greedy[k] = c.greedy() && (!(eff_relax_r > 0.f) || lc.pols[k].max_nodes <= 0) && !shaped;
       const bool want_lp = it.want_top_logprobs >= 0;
       lc.host[k] = (!lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c))) || (want_lp && !lc.greedy[k]);
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;

@@ -2594,6 +2594,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
       const bool pr = r.g.sampler.prose && r.prose.prose();
       it.relax_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
     }
+    it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
   }
   if (it.policy.depth_rule) {
     const auto& sc = r.g.sampler;
