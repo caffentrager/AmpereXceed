@@ -3210,7 +3210,8 @@ struct Mistral5Engine::Impl {
     uint64_t avail_ram = mi.available;
     if (mi.commit_avail > 0) avail_ram = std::min(avail_ram, mi.commit_avail);
     constexpr uint64_t kHeadroom = 10ULL << 30;
-    const uint64_t pinned_budget = (avail_ram > kHeadroom) ? std::min((avail_ram * 6ULL) / 10ULL, avail_ram - kHeadroom) : 0ULL;
+    const uint64_t pinned_budget =
+        (avail_ram > kHeadroom) ? std::min<uint64_t>((avail_ram * uint64_t{6}) / uint64_t{10}, avail_ram - kHeadroom) : 0ULL;
 
     const char* mmap_env = std::getenv("VX_M5_MMAP_OFFLOAD");
     bool use_mmap_offload = false;

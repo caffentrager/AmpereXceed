@@ -608,12 +608,13 @@ __global__ void __launch_bounds__(256) m5_fitq1_inv_rot_gen_kernel(
 }
 
 // Grouped MoE output inverse rotation + optional weighted scatter (for Up in-place or Down weighted combine).
+// Note: y_in and out intentionally omit __restrict__ because the Up path invokes this kernel in-place (h_out -> h_out).
 template <bool IsDown, bool AtomicOut>
 __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
-    const float* __restrict__ y_in, const Fitq1ExpertDesc* __restrict__ descs,
+    const float* y_in, const Fitq1ExpertDesc* __restrict__ descs,
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ cell_w,
-    int ng_max, int cells_max, int M, float* __restrict__ out,
+    int ng_max, int cells_max, int M, float* out,
     const int32_t* __restrict__ d_counts) {
   const int ng = d_counts ? d_counts[0] : ng_max;
   const int n_cells = d_counts ? d_counts[1] : cells_max;
