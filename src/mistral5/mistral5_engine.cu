@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1093,19 +1094,12 @@ struct Mistral5Engine::Impl {
         return false;
       };
 
+      std::set<std::string> verified_mtp_paths;
       auto verify_fitq_single_path = [&](const std::filesystem::path& p) {
         if (!mf->is_fitq() || !mf->fitq()) return;
-        std::error_code ec, sec;
-        const auto fitq_dir = std::filesystem::weakly_canonical(mf->fitq()->folder(), ec);
-        const auto base_dir = ec ? mf->fitq()->folder() : fitq_dir;
-        const auto p_canon = std::filesystem::weakly_canonical(p, sec);
-        const auto p_eff = sec ? p : p_canon;
-        const auto rel = p_eff.lexically_relative(base_dir);
-        if (!rel.empty() && !rel.is_absolute() && rel.begin()->string() != "..") {
-          std::string rel_u8 = platform::path_to_utf8(rel);
-          std::replace(rel_u8.begin(), rel_u8.end(), '\\', '/');
-          mf->fitq()->verify_used_source_file(rel_u8);
-        }
+        const std::string key = platform::path_to_utf8(p.lexically_normal());
+        if (!verified_mtp_paths.insert(key).second) return;
+        (void)mf->fitq()->verify_used_source_path(p);
       };
       auto verify_fitq_companion_path = [&](const std::filesystem::path& p) {
         verify_fitq_single_path(p);

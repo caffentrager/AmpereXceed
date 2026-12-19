@@ -204,6 +204,9 @@ class FitqFile {
 
   // Validate one companion file listed in meta.source_files when actually used by the reader (§11.1).
   void verify_used_source_file(std::string_view filename) const;
+  // Validate a filesystem path if its logical (symlink-preserving) or canonical location lies inside folder_
+  // and is registered in meta.source_files. Returns true if at least one manifest entry was verified.
+  bool verify_used_source_path(const std::filesystem::path& p) const;
   // Resolve effective active vocabulary size from config.json / meta.model(.config) and embedding/head shapes.
   int64_t effective_vocab() const;
   // Validate one record's value rules (§11.1: finite non-zero scales, zero unused sign bits, pad bits, BOOL).

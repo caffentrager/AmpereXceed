@@ -1224,6 +1224,47 @@ void FitqFile::verify_used_source_file(std::string_view filename) const {
   }
 }
 
+bool FitqFile::verify_used_source_path(const std::filesystem::path& p) const {
+  if (source_files_.empty() || p.empty()) return false;
+  std::error_code ec;
+  const fs::path fitq_dir_c = fs::weakly_canonical(folder_, ec);
+  const fs::path base_dir = ec ? folder_ : fitq_dir_c;
+
+  auto try_rel = [&](const fs::path& cand) -> std::string {
+    const fs::path rel = cand.lexically_relative(base_dir);
+    if (rel.empty() || rel.is_absolute() || rel.begin()->string() == "..") return {};
+    std::string u8 = platform::path_to_utf8(rel);
+    std::replace(u8.begin(), u8.end(), '\\', '/');
+    return u8;
+  };
+
+  // Preserve the logical filename (canonicalize only parent directory) so symlinks registered
+  // in meta.source_files under their link name (e.g. mtp.gguf -> weights.gguf) are verified.
+  const fs::path pn = p.lexically_normal();
+  std::string rel_logical;
+  if (!pn.filename().empty()) {
+    std::error_code pec;
+    const fs::path parent_raw = pn.has_parent_path() ? pn.parent_path() : fs::path(".");
+    const fs::path parent_c = fs::weakly_canonical(parent_raw, pec);
+    rel_logical = try_rel((pec ? parent_raw : parent_c) / pn.filename());
+  }
+
+  std::error_code cec;
+  const fs::path target_c = fs::weakly_canonical(pn, cec);
+  const std::string rel_target = cec ? std::string{} : try_rel(target_c);
+
+  bool verified_any = false;
+  if (!rel_logical.empty() && source_files_.count(rel_logical)) {
+    verify_used_source_file(rel_logical);
+    verified_any = true;
+  }
+  if (!rel_target.empty() && rel_target != rel_logical && source_files_.count(rel_target)) {
+    verify_used_source_file(rel_target);
+    verified_any = true;
+  }
+  return verified_any;
+}
+
 int64_t FitqFile::effective_vocab() const {
   int64_t eff_v = 0;
   auto clamp_min_pos = [&](int64_t n) {

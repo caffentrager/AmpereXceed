@@ -577,6 +577,36 @@ void test_tekken_tokenizer() {
       try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
       check(threw, "tampered vocab.json fallback refused by FITQ source_files integrity check");
     }
+
+    // Case E (P1-08): verify_used_source_path covers explicit, split-shard, and symlink companion MTP files
+    {
+      const std::string s1_ok = "MTP_SHARD_1_BYTES";
+      const std::string s2_ok = "MTP_SHARD_2_BYTES";
+      const std::string sym_ok = "MTP_SYMLINK_BYTES";
+      write_str(clamp_dir / "mtp-00001-of-00002.gguf", s1_ok);
+      write_str(clamp_dir / "mtp-00002-of-00002.gguf", s2_ok);
+      write_str(clamp_dir / "weights.gguf", sym_ok);
+      std::error_code sym_ec;
+      std::filesystem::create_symlink(clamp_dir / "weights.gguf", clamp_dir / "mtp.gguf", sym_ec);
+      const std::string sf_e = "{" + sf_entry("mtp-00001-of-00002.gguf", s1_ok) + "," +
+                               sf_entry("mtp-00002-of-00002.gguf", s2_ok) + "," +
+                               sf_entry("mtp.gguf", sym_ok) + "}";
+      write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_e);
+      const auto ff_e = vx::fitq::FitqFile::open(clamp_dir / "model.fitq");
+      check(ff_e.verify_used_source_path(clamp_dir / "mtp-00001-of-00002.gguf"), "verify_used_source_path shard 1 ok");
+      check(ff_e.verify_used_source_path(clamp_dir / "mtp-00002-of-00002.gguf"), "verify_used_source_path shard 2 ok");
+      write_str(clamp_dir / "mtp-00002-of-00002.gguf", "TAMPERED_SHARD_2");
+      bool threw_s2 = false;
+      try { (void)ff_e.verify_used_source_path(clamp_dir / "mtp-00002-of-00002.gguf"); } catch (const std::exception&) { threw_s2 = true; }
+      check(threw_s2, "tampered split MTP shard 2 refused by verify_used_source_path");
+      if (!sym_ec) {
+        check(ff_e.verify_used_source_path(clamp_dir / "mtp.gguf"), "verify_used_source_path symlink mtp.gguf ok");
+        write_str(clamp_dir / "weights.gguf", "TAMPERED_SYMLINK_TARGET");
+        bool threw_sym = false;
+        try { (void)ff_e.verify_used_source_path(clamp_dir / "mtp.gguf"); } catch (const std::exception&) { threw_sym = true; }
+        check(threw_sym, "tampered symlink mtp.gguf -> weights.gguf refused by verify_used_source_path");
+      }
+    }
     std::filesystem::remove_all(clamp_dir, ec);
   }
 
