@@ -1,8 +1,10 @@
 #include "plan/vram_budget.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -335,7 +337,9 @@ RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf, int n_main_l
       }
       if (has_digit && p < nm.size() && nm[p] == '.' && blk_idx >= n_main_layers) continue;
     }
-    if (nm.find("hc_") != std::string_view::npos || nm.find("ffn_gate_inp") != std::string_view::npos ||
+    if (nm.find("hc_") != std::string_view::npos || nm.find("wide_res") != std::string_view::npos ||
+        nm.find("exp_probs_b") != std::string_view::npos ||
+        nm.find("ffn_gate_inp") != std::string_view::npos ||
         nm.find("indexer") != std::string_view::npos || nm.find("token_embd") != std::string_view::npos ||
         nm.find("ple_") != std::string_view::npos || nm.find("_exps") != std::string_view::npos ||
         nm.find("ffn_gate_exp") != std::string_view::npos || nm.find("ffn_up_exp") != std::string_view::npos ||
@@ -408,6 +412,48 @@ ResolvedCliKv resolve_cli_kv_policy(const kern::Selection& sel,
   return out;
 }
 
+bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
+                                 const model::ModelBinding& mb,
+                                 bool draft_allowed,
+                                 bool has_drafter_opt,
+                                 std::string_view drafter_opt,
+                                 bool allow_auto_drafter) {
+  if (!mb.hp.is_mistral5() || !draft_allowed) return false;
+  auto trim_sv = [](std::string_view sv) -> std::string_view {
+    size_t b = 0, e = sv.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return sv.substr(b, e - b);
+  };
+  auto is_off = [&](std::string_view sv) -> bool {
+    const std::string_view t = trim_sv(sv);
+    return t.empty() || spec::dflash2::iequals_ascii(t, "none") || spec::dflash2::iequals_ascii(t, "off") ||
+           spec::dflash2::iequals_ascii(t, "false") || t == "0";
+  };
+
+  std::filesystem::path cand;
+  if (has_drafter_opt) {
+    const std::string_view t = trim_sv(drafter_opt);
+    if (is_off(t)) return false;
+    cand = platform::utf8_path(std::string(t));
+  } else if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) {
+    if (is_off(*env_dr)) return false;
+    cand = platform::utf8_path(std::string(trim_sv(*env_dr)));
+  } else if (allow_auto_drafter && !mb.hp.mtp_file.empty() && !mf.shards().empty()) {
+    cand = mf.shards().front().path.parent_path() / platform::utf8_path(mb.hp.mtp_file);
+  }
+  if (cand.empty()) return false;
+  std::error_code ec;
+  if (!std::filesystem::exists(cand, ec) || ec) return false;
+  try {
+    const gguf::ModelFiles opened = gguf::ModelFiles::open(cand);
+    const auto* ma = opened.kv("general.architecture");
+    return ma && ma->as_string() == "mistral5_mtp";
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              const model::ModelBinding& mb,
                                              const kern::Selection& sel,
@@ -441,11 +487,14 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   res.head_rq_explicit = (env_head_rq && *env_head_rq);
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
+  const bool is_m5 = mb.hp.is_mistral5();
+  res.mistral5_mtp_active = (is_m5 && opts.mistral5_mtp_active);
+  validate_arch_kv_mode(mb.hp.arch_kind, opts.explicit_kv_mode, "vram_budget");
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
   // Explicit RQ shares the exact predicate with engine_impl.cuh: allowed in Default non-invariant mode when not disabled.
   // Automatic dynamic rungs (1-5) are separately disabled in Exact, Reproducible, require_batch_invariance, and --verify.
-  const bool allow_dense_rq = kern::explicit_dense_rq_allowed(sel);
-  const bool allow_head_rq = kern::explicit_head_rq_allowed(sel);
+  const bool allow_dense_rq = !is_m5 && kern::explicit_dense_rq_allowed(sel);
+  const bool allow_head_rq = !is_m5 && kern::explicit_head_rq_allowed(sel);
   const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance);
   auto finalize_rq_savings_and_hint = [&](DenseRqAuto dq, DenseRqAuto hq) {
     if (dq != DenseRqAuto::None) {
@@ -495,21 +544,13 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.ctx = eff_ctx;
   const uint64_t tot_toks = static_cast<uint64_t>(eff_slots) * static_cast<uint64_t>(eff_ctx);
   const auto st_shape = state_shape(mb);
+  const int m5_extra_qsa = res.mistral5_mtp_active ? 1 : 0;
   const bool tp_ep_cliff = multi && opts.tp_ep && n_stages >= 2;
   auto kv_tok_for_mode = [&](KvMode km_q) -> uint64_t {
     StateConfig kc_q;
     kc_q.set_kv(km_q);
-    const StateBytes sb_q = state_bytes(st_shape, kc_q);
-    if (!tp_ep_cliff) return sb_q.kv_per_token;
-    const uint64_t K = static_cast<uint64_t>(n_stages);
-    const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, st_shape.kv_heads)));
-    const uint64_t q = static_cast<uint64_t>(st_shape.n_qsa);
-    const uint64_t ix_tok =
-        kc_q.indexer == IndexerStore::PooledF32
-            ? (q * static_cast<uint64_t>(st_shape.ix_dim) * 4 / static_cast<uint64_t>(std::max(1, st_shape.ix_ratio)))
-            : (q * static_cast<uint64_t>(st_shape.ix_dim) * 2);
-    const uint64_t kv_only_tok = sb_q.kv_per_token > ix_tok ? (sb_q.kv_per_token - ix_tok) : 0ULL;
-    return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
+    kc_q.extra_qsa_layers = m5_extra_qsa;
+    return per_gpu_kv_bytes_per_token(st_shape, kc_q, tp_ep_cliff, n_stages);
   };
   vbi.kv_fp16_bytes = tot_toks * kv_tok_for_mode(KvMode::F16);
   vbi.kv_k16v8_bytes = tot_toks * kv_tok_for_mode(KvMode::K16V8);
@@ -533,13 +574,18 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.runtime_fixed_bytes =
       tp_ep_cliff ? std::min<uint64_t>(opts.avail_vram_bytes / 4, 1'680'000'000ULL)
                   : (multi ? 900'000'000ULL : 650'000'000ULL);
-  std::string d2_dir = opts.dflash2_model_dir;
-  if (opts.allow_dflash2 && d2_dir.empty()) {
+  if (is_m5) {
+    const int dsa_buf_rows = opts.avail_vram_bytes <= (14ULL << 30) ? 256 : 512;
+    vbi.runtime_fixed_bytes += mistral5_dsa_ws_shape(eff_ctx, dsa_buf_rows, mb.hp.indexer_top_k).total_bytes();
+  }
+  const bool d2_arch_ok = !is_m5;
+  std::string d2_dir = d2_arch_ok ? opts.dflash2_model_dir : std::string();
+  if (d2_arch_ok && opts.allow_dflash2 && d2_dir.empty()) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL"); d2_env && !d2_env->empty()) {
       d2_dir = *d2_env;
     }
   }
-  const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
+  const bool d2_topo_ok = d2_arch_ok && spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
   const auto tap_dump_env = platform::env_utf8("VX_DFLASH2_TAP_DIR");
   const bool d2_tap_dump = tap_dump_env && !tap_dump_env->empty();
   const bool d2_mode_ok = !exact_mode || sel.lossless_preset;
@@ -580,8 +626,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.verify_mode = sel.verify;
   vbi.auto_lossless_only = auto_vp_lossless;
   vbi.has_tier_ssd = opts.has_tier_ssd;
-  vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
-  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
+  vbi.allow_kv_int8 = !is_m5 && !sel.has_disable("kv_int8") && !auto_vp_lossless;
+  vbi.allow_kv_q4 = !is_m5 && !sel.has_disable("kv_q4") && !auto_vp_lossless;
   vbi.allow_dense_rq = allow_dense_rq;
   vbi.allow_head_rq = allow_head_rq;
   bool d2_use_q8 = true;
@@ -743,14 +789,24 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              int cc_minor,
                                              const std::vector<int>& card_devs,
                                              std::optional<bool> prefer_en_vocab) {
-  if (cards.empty()) return {};
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() && resolve_mistral5_mtp_active(mf, mb, allow_dflash2, false, {}, true);
+  if (cards.empty()) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
     if (card.vram == 0) continue;
     min_vram = (min_vram == 0) ? card.vram : std::min(min_vram, card.vram);
     sum_vram += card.vram;
   }
-  if (min_vram == 0) return {};
+  if (min_vram == 0) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
@@ -772,6 +828,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.allow_dflash2 =
       allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
       !sel.require_batch_invariance && !sel.verify;
+  opts.mistral5_mtp_active = m5_mtp_active;
   if (opts.allow_dflash2) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
         d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {

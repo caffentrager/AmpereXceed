@@ -39,6 +39,7 @@
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
 #include "offload/ssd_regime.h"
 #include "plan/hw_profile.h"
@@ -3727,6 +3728,7 @@ class GpuBackend final : public Backend {
 };
 
 std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  if (mb.hp.is_mistral5()) return mistral5::make_gpu_backend(mf, mb, o, notes);
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 

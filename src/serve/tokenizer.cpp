@@ -29,8 +29,19 @@ namespace {
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- code point classes
-// The qwen35 pattern asks only \p{L} or \p{M} (always together), \p{N} and \s, so a code point is one of four classes.
-enum : uint8_t { kOther = 0, kLM = 1, kNum = 2, kSpace = 3 };
+// 7-class code point table serving both qwen35 (only \p{L}|\p{M}, \p{N}, \s) and Mistral Tekken v15
+// (which distinguishes Lu|Lt, Ll, Lm|Lo, M, N, \s, Other).
+enum : uint8_t {
+  kOther = 0,
+  kNum = 1,
+  kSpace = 2,
+  kMark = 3,
+  kLetterOther = 4,  // Lm | Lo
+  kLetterUpper = 5,  // Lu | Lt
+  kLetterLower = 6,  // Ll
+};
+
+enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3 };
 
 constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010;  // llama.cpp unicode_cpt_flags
 
@@ -38,40 +49,111 @@ struct CpRange {
   uint32_t first, last;
   uint8_t cls;
 };
+struct CpSpan {
+  uint32_t first, last;
+};
+
+// Lu|Lt letters in Unicode 15.0 without an entry in unicode_map_lowercase (e.g., math bold/italic capitals).
+constexpr CpSpan kExtraUpper[] = {
+    {0x003D2, 0x003D4}, {0x02102, 0x02102}, {0x02107, 0x02107}, {0x0210B, 0x0210D}, {0x02110, 0x02112},
+    {0x02115, 0x02115}, {0x02119, 0x0211D}, {0x02124, 0x02124}, {0x02128, 0x02128}, {0x0212C, 0x0212D},
+    {0x02130, 0x02131}, {0x02133, 0x02133}, {0x0213E, 0x0213F}, {0x02145, 0x02145}, {0x1D400, 0x1D419},
+    {0x1D434, 0x1D44D}, {0x1D468, 0x1D481}, {0x1D49C, 0x1D49C}, {0x1D49E, 0x1D49F}, {0x1D4A2, 0x1D4A2},
+    {0x1D4A5, 0x1D4A6}, {0x1D4A9, 0x1D4AC}, {0x1D4AE, 0x1D4B5}, {0x1D4D0, 0x1D4E9}, {0x1D504, 0x1D505},
+    {0x1D507, 0x1D50A}, {0x1D50D, 0x1D514}, {0x1D516, 0x1D51C}, {0x1D538, 0x1D539}, {0x1D53B, 0x1D53E},
+    {0x1D540, 0x1D544}, {0x1D546, 0x1D546}, {0x1D54A, 0x1D550}, {0x1D56C, 0x1D585}, {0x1D5A0, 0x1D5B9},
+    {0x1D5D4, 0x1D5ED}, {0x1D608, 0x1D621}, {0x1D63C, 0x1D655}, {0x1D670, 0x1D689}, {0x1D6A8, 0x1D6C0},
+    {0x1D6E2, 0x1D6FA}, {0x1D71C, 0x1D734}, {0x1D756, 0x1D76E}, {0x1D790, 0x1D7A8}, {0x1D7CA, 0x1D7CA},
+};
+
+// Ll letters in Unicode 15.0 without an entry in unicode_map_uppercase (e.g., ß, ligatures, IPA, math lowercase).
+constexpr CpSpan kExtraLower[] = {
+    {0x000DF, 0x000DF}, {0x00138, 0x00138}, {0x00149, 0x00149}, {0x0018D, 0x0018D}, {0x0019B, 0x0019B},
+    {0x001AA, 0x001AB}, {0x001BA, 0x001BA}, {0x001BE, 0x001BE}, {0x001F0, 0x001F0}, {0x00221, 0x00221},
+    {0x00234, 0x00239}, {0x00255, 0x00255}, {0x00258, 0x00258}, {0x0025A, 0x0025A}, {0x0025D, 0x0025F},
+    {0x00262, 0x00262}, {0x00264, 0x00264}, {0x00267, 0x00267}, {0x0026D, 0x0026E}, {0x00270, 0x00270},
+    {0x00273, 0x00274}, {0x00276, 0x0027C}, {0x0027E, 0x0027F}, {0x00281, 0x00281}, {0x00284, 0x00286},
+    {0x0028D, 0x00291}, {0x00293, 0x00293}, {0x00295, 0x0029C}, {0x0029F, 0x002AF}, {0x00390, 0x00390},
+    {0x003B0, 0x003B0}, {0x003FC, 0x003FC}, {0x00560, 0x00560}, {0x00587, 0x00588}, {0x01D00, 0x01D2B},
+    {0x01D6B, 0x01D77}, {0x01D7A, 0x01D7C}, {0x01D7E, 0x01D8D}, {0x01D8F, 0x01D9A}, {0x01E96, 0x01E9A},
+    {0x01E9C, 0x01E9D}, {0x01E9F, 0x01E9F}, {0x01F50, 0x01F50}, {0x01F52, 0x01F52}, {0x01F54, 0x01F54},
+    {0x01F56, 0x01F56}, {0x01FB2, 0x01FB2}, {0x01FB4, 0x01FB4}, {0x01FB6, 0x01FB7}, {0x01FC2, 0x01FC2},
+    {0x01FC4, 0x01FC4}, {0x01FC6, 0x01FC7}, {0x01FD2, 0x01FD3}, {0x01FD6, 0x01FD7}, {0x01FE2, 0x01FE4},
+    {0x01FE6, 0x01FE7}, {0x01FF2, 0x01FF2}, {0x01FF4, 0x01FF4}, {0x01FF6, 0x01FF7}, {0x0210A, 0x0210A},
+    {0x0210E, 0x0210F}, {0x02113, 0x02113}, {0x0212F, 0x0212F}, {0x02134, 0x02134}, {0x02139, 0x02139},
+    {0x0213C, 0x0213D}, {0x02146, 0x02149}, {0x02C71, 0x02C71}, {0x02C74, 0x02C74}, {0x02C77, 0x02C7B},
+    {0x02CE4, 0x02CE4}, {0x0A730, 0x0A731}, {0x0A771, 0x0A778}, {0x0A78E, 0x0A78E}, {0x0A795, 0x0A795},
+    {0x0A7AF, 0x0A7AF}, {0x0A7D3, 0x0A7D3}, {0x0A7D5, 0x0A7D5}, {0x0A7FA, 0x0A7FA}, {0x0AB30, 0x0AB52},
+    {0x0AB54, 0x0AB5A}, {0x0AB60, 0x0AB68}, {0x0FB00, 0x0FB06}, {0x0FB13, 0x0FB17}, {0x1D41A, 0x1D433},
+    {0x1D44E, 0x1D454}, {0x1D456, 0x1D467}, {0x1D482, 0x1D49B}, {0x1D4B6, 0x1D4B9}, {0x1D4BB, 0x1D4BB},
+    {0x1D4BD, 0x1D4C3}, {0x1D4C5, 0x1D4CF}, {0x1D4EA, 0x1D503}, {0x1D51E, 0x1D537}, {0x1D552, 0x1D56B},
+    {0x1D586, 0x1D59F}, {0x1D5BA, 0x1D5D3}, {0x1D5EE, 0x1D607}, {0x1D622, 0x1D63B}, {0x1D656, 0x1D66F},
+    {0x1D68A, 0x1D6A5}, {0x1D6C2, 0x1D6DA}, {0x1D6DC, 0x1D6E1}, {0x1D6FC, 0x1D714}, {0x1D716, 0x1D71B},
+    {0x1D736, 0x1D74E}, {0x1D750, 0x1D755}, {0x1D770, 0x1D788}, {0x1D78A, 0x1D78F}, {0x1D7AA, 0x1D7C2},
+    {0x1D7C4, 0x1D7C9}, {0x1D7CB, 0x1D7CB}, {0x1DF00, 0x1DF09}, {0x1DF0B, 0x1DF1E}, {0x1DF25, 0x1DF2A},
+};
+
 // Letters, marks, and numbers assigned in Unicode 16 and 17 (unassigned in unicode-data.cpp, Unicode 15), matching
 // Python `regex` category tables. Whitespace (\s) is identical in both.
 constexpr CpRange kUnicode16_17[] = {
-    {0x0088F, 0x0088F, kLM}, {0x00897, 0x00897, kLM}, {0x00C5C, 0x00C5C, kLM}, {0x00CDC, 0x00CDC, kLM}, {0x01ACF, 0x01ADD, kLM},
-    {0x01AE0, 0x01AEB, kLM}, {0x01C89, 0x01C8A, kLM}, {0x0A7CB, 0x0A7CF, kLM}, {0x0A7D2, 0x0A7D2, kLM}, {0x0A7D4, 0x0A7D4, kLM},
-    {0x0A7DA, 0x0A7DC, kLM}, {0x0A7F1, 0x0A7F1, kLM}, {0x105C0, 0x105F3, kLM}, {0x10940, 0x10959, kLM}, {0x10D40, 0x10D49, kNum},
-    {0x10D4A, 0x10D65, kLM}, {0x10D69, 0x10D6D, kLM}, {0x10D6F, 0x10D85, kLM}, {0x10EC2, 0x10EC7, kLM}, {0x10EFA, 0x10EFC, kLM},
-    {0x11380, 0x11389, kLM}, {0x1138B, 0x1138B, kLM}, {0x1138E, 0x1138E, kLM}, {0x11390, 0x113B5, kLM}, {0x113B7, 0x113C0, kLM},
-    {0x113C2, 0x113C2, kLM}, {0x113C5, 0x113C5, kLM}, {0x113C7, 0x113CA, kLM}, {0x113CC, 0x113D3, kLM}, {0x113E1, 0x113E2, kLM},
-    {0x116D0, 0x116E3, kNum}, {0x11B60, 0x11B67, kLM}, {0x11BC0, 0x11BE0, kLM}, {0x11BF0, 0x11BF9, kNum}, {0x11DB0, 0x11DDB, kLM},
-    {0x11DE0, 0x11DE9, kNum}, {0x11F5A, 0x11F5A, kLM}, {0x13460, 0x143FA, kLM}, {0x16100, 0x1612F, kLM}, {0x16130, 0x16139, kNum},
-    {0x16D40, 0x16D6C, kLM}, {0x16D70, 0x16D79, kNum}, {0x16EA0, 0x16EB8, kLM}, {0x16EBB, 0x16ED3, kLM}, {0x16FF2, 0x16FF3, kLM},
-    {0x16FF4, 0x16FF6, kNum}, {0x187F8, 0x187FF, kLM}, {0x18CFF, 0x18CFF, kLM}, {0x18D09, 0x18D1E, kLM}, {0x18D80, 0x18DF2, kLM},
-    {0x1CCF0, 0x1CCF9, kNum}, {0x1E5D0, 0x1E5F0, kLM}, {0x1E5F1, 0x1E5FA, kNum}, {0x1E6C0, 0x1E6DE, kLM}, {0x1E6E0, 0x1E6F5, kLM},
-    {0x1E6FE, 0x1E6FF, kLM}, {0x2B73A, 0x2B73F, kLM}, {0x2CEA2, 0x2CEAD, kLM}, {0x323B0, 0x33479, kLM},
+    {0x0088F, 0x0088F, kLetterOther}, {0x00897, 0x00897, kMark},        {0x00C5C, 0x00C5C, kLetterOther},
+    {0x00CDC, 0x00CDC, kLetterOther}, {0x01ACF, 0x01ADD, kMark},        {0x01AE0, 0x01AEB, kMark},
+    {0x01C89, 0x01C89, kLetterUpper}, {0x01C8A, 0x01C8A, kLetterLower}, {0x0A7CB, 0x0A7CD, kLetterUpper},
+    {0x0A7CE, 0x0A7CF, kLetterLower}, {0x0A7D2, 0x0A7D2, kLetterUpper}, {0x0A7D4, 0x0A7D4, kLetterUpper},
+    {0x0A7DA, 0x0A7DA, kLetterUpper}, {0x0A7DB, 0x0A7DB, kLetterLower}, {0x0A7DC, 0x0A7DC, kLetterUpper},
+    {0x0A7F1, 0x0A7F1, kLetterOther}, {0x105C0, 0x105F3, kLetterOther}, {0x10940, 0x10959, kLetterOther},
+    {0x10D40, 0x10D49, kNum},         {0x10D4A, 0x10D65, kLetterOther}, {0x10D69, 0x10D6D, kMark},
+    {0x10D6F, 0x10D85, kLetterOther}, {0x10EC2, 0x10EC7, kLetterOther}, {0x10EFA, 0x10EFC, kMark},
+    {0x11380, 0x11389, kLetterOther}, {0x1138B, 0x1138B, kLetterOther}, {0x1138E, 0x1138E, kLetterOther},
+    {0x11390, 0x113B5, kLetterOther}, {0x113B7, 0x113C0, kLetterOther}, {0x113C2, 0x113C2, kMark},
+    {0x113C5, 0x113C5, kMark},        {0x113C7, 0x113CA, kMark},        {0x113CC, 0x113D3, kMark},
+    {0x113E1, 0x113E2, kMark},        {0x116D0, 0x116E3, kNum},         {0x11B60, 0x11B67, kMark},
+    {0x11BC0, 0x11BE0, kLetterOther}, {0x11BF0, 0x11BF9, kNum},         {0x11DB0, 0x11DDB, kLetterOther},
+    {0x11DE0, 0x11DE9, kNum},         {0x11F5A, 0x11F5A, kMark},        {0x13460, 0x143FA, kLetterOther},
+    {0x16100, 0x1612F, kLetterOther}, {0x16130, 0x16139, kNum},         {0x16D40, 0x16D6C, kLetterOther},
+    {0x16D70, 0x16D79, kNum},         {0x16EA0, 0x16EB8, kLetterUpper}, {0x16EBB, 0x16ED3, kLetterLower},
+    {0x16FF2, 0x16FF3, kLetterOther}, {0x16FF4, 0x16FF6, kNum},         {0x187F8, 0x187FF, kLetterOther},
+    {0x18CFF, 0x18CFF, kLetterOther}, {0x18D09, 0x18D1E, kLetterOther}, {0x18D80, 0x18DF2, kLetterOther},
+    {0x1CCF0, 0x1CCF9, kNum},         {0x1E5D0, 0x1E5F0, kLetterOther}, {0x1E5F1, 0x1E5FA, kNum},
+    {0x1E6C0, 0x1E6DE, kLetterOther}, {0x1E6E0, 0x1E6F5, kLetterOther}, {0x1E6FE, 0x1E6FF, kLetterOther},
+    {0x2B73A, 0x2B73F, kLetterOther}, {0x2CEA2, 0x2CEAD, kLetterOther}, {0x323B0, 0x33479, kLetterOther},
 };
 
-// One byte per code point (1.1 MB), built once (llama.cpp unicode_cpt_flags_array, reduced to the four classes).
+// One byte per code point (1.1 MB), built once from llama.cpp unicode-data.cpp plus case-class deltas.
 const uint8_t* class_table() {
   static const std::vector<uint8_t> table = [] {
     std::vector<uint8_t> t(MAX_CODEPOINTS, kOther);
     const auto* r = unicode_ranges_flags.begin();
     for (size_t i = 0; i + 1 < unicode_ranges_flags.size(); ++i) {
       const uint16_t f = r[i].second;
-      const uint8_t k = (f & (kFlagLetter | kFlagMark)) ? kLM : (f & kFlagNumber) ? kNum : kOther;
+      const uint8_t k = (f & kFlagLetter)   ? kLetterOther
+                        : (f & kFlagMark)   ? kMark
+                        : (f & kFlagNumber) ? kNum
+                                            : kOther;
       const uint32_t end = std::min<uint32_t>(r[i + 1].first, MAX_CODEPOINTS);
       if (k != kOther && r[i].first < end) std::fill(t.begin() + r[i].first, t.begin() + end, k);
     }
+    for (const auto& p : unicode_map_uppercase) {
+      if (p.first < MAX_CODEPOINTS && t[p.first] == kLetterOther) t[p.first] = kLetterLower;
+    }
+    for (const auto& p : unicode_map_lowercase) {
+      // Applied second so titlecase (Lt, present in both maps) maps to kLetterUpper.
+      if (p.first < MAX_CODEPOINTS && (t[p.first] == kLetterOther || t[p.first] == kLetterLower)) t[p.first] = kLetterUpper;
+    }
+    for (const CpSpan& s : kExtraUpper) std::fill(t.begin() + s.first, t.begin() + s.last + 1, kLetterUpper);
+    for (const CpSpan& s : kExtraLower) std::fill(t.begin() + s.first, t.begin() + s.last + 1, kLetterLower);
     for (const CpRange& a : kUnicode16_17) std::fill(t.begin() + a.first, t.begin() + a.last + 1, a.cls);
     for (const uint32_t cp : unicode_set_whitespace) t[cp] = kSpace;
     return t;
   }();
   return table.data();
 }
+
+inline bool is_lm(uint8_t k) { return k >= kMark; }
+inline bool is_tekken_lead(uint32_t c, uint8_t k) { return c != '\r' && c != '\n' && k != kNum && k < kLetterOther; }
+inline bool is_tekken_upper(uint8_t k) { return k == kLetterUpper || k == kLetterOther || k == kMark; }
+inline bool is_tekken_lower(uint8_t k) { return k == kLetterLower || k == kLetterOther || k == kMark; }
+inline bool is_tekken_punct(uint8_t k) { return k == kOther || k == kMark; }
 
 // ---------------------------------------------------------------- UTF-8
 // The well-formed sequence at s[0, avail) (avail > 0): returns its length and sets cp. Ill-formed: returns 0, `sub` = the
@@ -214,6 +296,7 @@ struct CandAfter {
 struct Scratch {
   std::vector<uint32_t> cp;
   std::vector<size_t> off;
+  std::vector<size_t> bpe_off;
   std::vector<int32_t> sym, rank, merged, prev, next;
   std::vector<Cand> heap;
   std::string word_bpe;
@@ -245,9 +328,9 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
     }
     if (!e && c != '\r' && c != '\n' && k != kNum) {  // B: the optional lead is anything but \r \n L N (a mark too)
       size_t j = i;
-      if (k != kLM && i + 1 < n && cls[cp[i + 1]] == kLM) j = i + 1;
-      if (cls[cp[j]] == kLM) {
-        for (++j; j < n && cls[cp[j]] == kLM;) ++j;
+      if (!is_lm(k) && i + 1 < n && is_lm(cls[cp[i + 1]])) j = i + 1;
+      if (is_lm(cls[cp[j]])) {
+        for (++j; j < n && is_lm(cls[cp[j]]);) ++j;
         e = j;
       }
     }
@@ -277,11 +360,93 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
   }
 }
 
+// The Mistral Tekken v15 pre-tokenizer over code points cp[0, n):
+//   1 [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+//   2 [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+//   3 \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}  (when num3 == true; single \p{N} when num3 == false)
+//   4  ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   5 \s*[\r\n]+   6 \s+(?!\S)   7 \s+
+// Exact regex backtracking semantics: U* consumes greedily, then if the next code point is not L, backtracks to the
+// rightmost code point in the U-run that is also in L (handles Lm/Lo/M followed by Lu/Lt, e.g., "서A" -> ["서", "A"]).
+template <class F>
+void split_tekken(const uint32_t* cp, size_t n, const uint8_t* cls, bool num3, F&& piece) {
+  auto match_alt1_body = [&](size_t j0) -> size_t {
+    if (j0 >= n) return 0;
+    size_t j = j0;
+    while (j < n && is_tekken_upper(cls[cp[j]])) ++j;
+    if (j < n && is_tekken_lower(cls[cp[j]])) {
+      while (j < n && is_tekken_lower(cls[cp[j]])) ++j;
+      return j;
+    }
+    while (j > j0) {
+      --j;
+      if (is_tekken_lower(cls[cp[j]])) return j + 1;
+    }
+    return 0;
+  };
+  auto match_alt2_body = [&](size_t j0) -> size_t {
+    if (j0 >= n || !is_tekken_upper(cls[cp[j0]])) return 0;
+    size_t j = j0 + 1;
+    while (j < n && is_tekken_upper(cls[cp[j]])) ++j;
+    while (j < n && is_tekken_lower(cls[cp[j]])) ++j;
+    return j;
+  };
+
+  size_t i = 0;
+  while (i < n) {
+    const uint32_t c = cp[i];
+    const uint8_t k = cls[c];
+    const bool lead = is_tekken_lead(c, k);
+    size_t e = 0;
+    // Alt 1: Lead? U* L+
+    if (lead) e = match_alt1_body(i + 1);
+    if (!e) e = match_alt1_body(i);
+    // Alt 2: Lead? U+ L*
+    if (!e && lead) e = match_alt2_body(i + 1);
+    if (!e) e = match_alt2_body(i);
+    // Alt 3/4: numbers (right-aligned 1..3 digit chunks when num3, else single digit)
+    if (!e && k == kNum) {
+      if (num3) {
+        size_t j = i + 1;
+        while (j < n && cls[cp[j]] == kNum) ++j;
+        const size_t run = j - i;
+        e = i + ((run - 1) % 3) + 1;
+      } else {
+        e = i + 1;
+      }
+    }
+    // Alt 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_tekken_punct(cls[cp[i + 1]])) j = i + 1;
+      if (is_tekken_punct(cls[cp[j]])) {
+        while (j < n && is_tekken_punct(cls[cp[j]])) ++j;
+        while (j < n && (cp[j] == '\r' || cp[j] == '\n' || cp[j] == '/')) ++j;
+        e = j;
+      }
+    }
+    // Alt 6/7/8: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (!e) {
+      size_t j = i, nl = 0;
+      for (; j < n && cls[cp[j]] == kSpace; ++j)
+        if (cp[j] == '\r' || cp[j] == '\n') nl = j + 1;
+      if (nl)
+        e = nl;
+      else if (j - i >= 2 && j < n)
+        e = j - 1;
+      else
+        e = j;
+    }
+    piece(i, e);
+    i = e;
+  }
+}
+
 // Decodes text for the pre-tokenizer into s.cp / s.off (byte offset of each code point, plus the end). An invalid byte
 // becomes U+DC80 + (byte - 0x80), one byte at a time - Python's surrogateescape - so it is "other" (D) as the reference
 // would see it, and keeps its own byte for BPE.
 template <class F>
-void split_text(std::string_view text, const uint8_t* cls, Scratch& s, F&& piece) {
+void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch& s, F&& piece) {
   const auto* p = reinterpret_cast<const unsigned char*>(text.data());
   const size_t n = text.size();
   s.cp.clear();
@@ -300,7 +465,18 @@ void split_text(std::string_view text, const uint8_t* cls, Scratch& s, F&& piece
     i += len;
   }
   s.off.push_back(n);
-  split_qwen35(s.cp.data(), s.cp.size(), cls, [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); });
+  auto emit = [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); };
+  switch (pre) {
+    case PreKind::Qwen35:
+      split_qwen35(s.cp.data(), s.cp.size(), cls, emit);
+      break;
+    case PreKind::Tekken:
+      split_tekken(s.cp.data(), s.cp.size(), cls, false, emit);
+      break;
+    case PreKind::TekkenNum3:
+      split_tekken(s.cp.data(), s.cp.size(), cls, true, emit);
+      break;
+  }
 }
 
 std::string read_file(const fs::path& p) {
@@ -329,7 +505,9 @@ struct Tokenizer::Impl {
   std::vector<Special> specials;                       // longest first
   std::array<std::vector<uint32_t>, 256> by_first;     // specials by their first byte, longest first
   size_t n_user_defined = 0;
-  bool ignore_merges = false;                          // pre == "qwen4": whole normal token lookup before BPE
+  PreKind pre = PreKind::Qwen35;
+  bool ignore_merges = false;  // qwen4 / tekken / tekken-num3: whole normal token lookup before BPE
+  bool rank_bpe = false;       // tekken / tekken-num3 without tokenizer.ggml.merges: normal token ID is BPE rank
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
@@ -337,6 +515,11 @@ struct Tokenizer::Impl {
   int32_t find(std::string_view s) const {
     const auto it = ids.find(s);
     return it == ids.end() ? -1 : it->second;
+  }
+
+  int32_t find_normal(std::string_view s) const {
+    const int32_t id = find(s);
+    return (id >= 0 && v.types[static_cast<size_t>(id)] == kTokNormal) ? id : -1;
   }
 
   // BPE of one pre-tokenizer piece (raw bytes): merges by lowest rank, the leftmost of equal ranks first.
@@ -348,10 +531,28 @@ struct Tokenizer::Impl {
     if (ignore_merges) {
       s.word_bpe.clear();
       s.word_bpe.reserve(n * 2);
-      for (size_t i = 0; i < n; ++i) s.word_bpe += byte_bpe[p[i]];
-      const int32_t whole = find(s.word_bpe);
-      if (whole >= 0 && v.types[static_cast<size_t>(whole)] == kTokNormal) {
+      if (rank_bpe) {
+        s.bpe_off.clear();
+        s.bpe_off.reserve(n + 1);
+        for (size_t i = 0; i < n; ++i) {
+          s.bpe_off.push_back(s.word_bpe.size());
+          s.word_bpe += byte_bpe[p[i]];
+        }
+        s.bpe_off.push_back(s.word_bpe.size());
+      } else {
+        for (size_t i = 0; i < n; ++i) s.word_bpe += byte_bpe[p[i]];
+      }
+      const int32_t whole = find_normal(s.word_bpe);
+      if (whole >= 0) {
         out.push_back(whole);
+        return;
+      }
+      if (rank_bpe) {
+        if (n <= kScanMax) {
+          bpe_rank_scan(p, n, out, s);
+        } else {
+          bpe_rank_heap(p, n, out, s);
+        }
         return;
       }
     }
@@ -360,6 +561,100 @@ struct Tokenizer::Impl {
     } else {
       bpe_heap(p, n, out, s);
     }
+  }
+
+  // Tiktoken/Tekken rank-based BPE (when tokenizer.ggml.merges is absent): iteratively merge the adjacent pair whose
+  // concatenated byte-alphabet string exists as a NORMAL vocab token with the lowest token ID (ties: leftmost).
+  void bpe_rank_scan(const unsigned char* p, size_t n, std::vector<int32_t>& out, Scratch& s) const {
+    auto& sym = s.sym;
+    auto& rk = s.rank;
+    auto& seg_off = s.bpe_off;
+    sym.resize(n);
+    rk.resize(n);
+    for (size_t i = 0; i < n; ++i) sym[i] = byte_id[p[i]];
+    const std::string_view wb(s.word_bpe);
+    auto pair = [&](size_t i) {
+      const int32_t id = find_normal(wb.substr(seg_off[i], seg_off[i + 2] - seg_off[i]));
+      rk[i] = id >= 0 ? id : INT32_MAX;
+    };
+    size_t m = n;
+    for (size_t i = 0; i + 1 < m; ++i) pair(i);
+    while (m > 1) {
+      size_t best = 0;
+      int32_t br = rk[0];
+      for (size_t i = 1; i + 1 < m; ++i)
+        if (rk[i] < br) {
+          br = rk[i];
+          best = i;
+        }
+      if (br == INT32_MAX) break;
+      sym[best] = br;
+      std::copy(sym.begin() + static_cast<std::ptrdiff_t>(best + 2), sym.begin() + static_cast<std::ptrdiff_t>(m),
+                sym.begin() + static_cast<std::ptrdiff_t>(best + 1));
+      std::copy(seg_off.begin() + static_cast<std::ptrdiff_t>(best + 2), seg_off.begin() + static_cast<std::ptrdiff_t>(m + 1),
+                seg_off.begin() + static_cast<std::ptrdiff_t>(best + 1));
+      std::copy(rk.begin() + static_cast<std::ptrdiff_t>(best + 1), rk.begin() + static_cast<std::ptrdiff_t>(m - 1),
+                rk.begin() + static_cast<std::ptrdiff_t>(best));
+      --m;
+      if (best + 1 < m) pair(best);
+      if (best > 0) pair(best - 1);
+    }
+    out.insert(out.end(), sym.begin(), sym.begin() + static_cast<std::ptrdiff_t>(m));
+  }
+
+  // O(n log n) heap variant of bpe_rank_scan for pieces longer than kScanMax bytes.
+  void bpe_rank_heap(const unsigned char* p, size_t n, std::vector<int32_t>& out, Scratch& s) const {
+    auto& sym = s.sym;
+    auto& prv = s.prev;
+    auto& nxt = s.next;
+    auto& heap = s.heap;
+    const auto& bpe_off = s.bpe_off;
+    sym.resize(n);
+    prv.resize(n);
+    nxt.resize(n);
+    heap.clear();
+    const auto last = static_cast<int32_t>(n) - 1;
+    for (int32_t i = 0; i <= last; ++i) {
+      sym[static_cast<size_t>(i)] = byte_id[p[i]];
+      prv[static_cast<size_t>(i)] = i - 1;
+      nxt[static_cast<size_t>(i)] = i < last ? i + 1 : -1;
+    }
+    const std::string_view wb(s.word_bpe);
+    const size_t total_end = bpe_off[n];
+    auto push = [&](int32_t i, int32_t j) {
+      const int32_t k = nxt[static_cast<size_t>(j)];
+      const size_t start = bpe_off[static_cast<size_t>(i)];
+      const size_t end = k >= 0 ? bpe_off[static_cast<size_t>(k)] : total_end;
+      const int32_t id = find_normal(wb.substr(start, end - start));
+      if (id >= 0) heap.push_back(Cand{id, i, sym[static_cast<size_t>(i)], sym[static_cast<size_t>(j)], id});
+    };
+    for (int32_t i = 0; i < last; ++i) push(i, i + 1);
+    std::make_heap(heap.begin(), heap.end(), CandAfter{});
+    while (!heap.empty()) {
+      std::pop_heap(heap.begin(), heap.end(), CandAfter{});
+      const Cand c = heap.back();
+      heap.pop_back();
+      const int32_t i = c.pos;
+      const int32_t j = nxt[static_cast<size_t>(i)];
+      if (sym[static_cast<size_t>(i)] != c.left || j < 0 || sym[static_cast<size_t>(j)] != c.right) continue;  // stale
+      sym[static_cast<size_t>(i)] = c.merged;
+      sym[static_cast<size_t>(j)] = -1;
+      const int32_t k = nxt[static_cast<size_t>(j)];
+      nxt[static_cast<size_t>(i)] = k;
+      if (k >= 0) {
+        prv[static_cast<size_t>(k)] = i;
+        const size_t before = heap.size();
+        push(i, k);
+        if (heap.size() != before) std::push_heap(heap.begin(), heap.end(), CandAfter{});
+      }
+      const int32_t prev_i = prv[static_cast<size_t>(i)];
+      if (prev_i >= 0) {
+        const size_t before = heap.size();
+        push(prev_i, i);
+        if (heap.size() != before) std::push_heap(heap.begin(), heap.end(), CandAfter{});
+      }
+    }
+    for (int32_t i = 0; i >= 0; i = nxt[static_cast<size_t>(i)]) out.push_back(sym[static_cast<size_t>(i)]);
   }
 
   // Strata _bpe: rescan the pairs after each merge (their ranks kept in s.rank, two recomputed per merge).
@@ -453,7 +748,7 @@ struct Tokenizer::Impl {
   void encode_plain(std::string_view text, std::vector<int32_t>& out, Scratch& s) const {
     if (text.empty()) return;
     const auto* p = reinterpret_cast<const unsigned char*>(text.data());
-    split_text(text, cls, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
+    split_text(text, cls, pre, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
   }
 };
 
@@ -462,9 +757,17 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
   m.v = std::move(v);
   VocabData& d = m.v;
   if (d.model != "gpt2") fail("tokenizer: model '{}' is not byte-level BPE (gpt2)", d.model);
-  if (d.pre != "qwen35" && d.pre != "qwen4")
-    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4 only)", d.pre);
-  m.ignore_merges = (d.pre == "qwen4");
+  if (d.pre == "qwen35" || d.pre == "qwen4") {
+    m.pre = PreKind::Qwen35;
+  } else if (d.pre == "tekken") {
+    m.pre = PreKind::Tekken;
+  } else if (d.pre == "tekken-num3") {
+    m.pre = PreKind::TekkenNum3;
+  } else {
+    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3 only)", d.pre);
+  }
+  m.ignore_merges = d.ignore_merges || d.pre == "qwen4" || d.pre == "tekken" || d.pre == "tekken-num3";
+  m.rank_bpe = (m.pre == PreKind::Tekken || m.pre == PreKind::TekkenNum3) && d.merges.empty();
   const size_t n = d.tokens.size();
   if (n == 0 || n >= static_cast<size_t>(INT32_MAX)) fail("tokenizer: vocabulary size {}", n);
   if (d.types.size() > n) fail("tokenizer: {} token types for {} tokens", d.types.size(), n);
@@ -692,7 +995,7 @@ const VocabData& Tokenizer::data() const { return impl_->v; }
 std::vector<std::string> Tokenizer::pre_split(std::string_view text) const {
   std::vector<std::string> out;
   Scratch s;
-  split_text(text, impl_->cls, s, [&](size_t a, size_t b) { out.emplace_back(text.substr(a, b - a)); });
+  split_text(text, impl_->cls, impl_->pre, s, [&](size_t a, size_t b) { out.emplace_back(text.substr(a, b - a)); });
   return out;
 }
 
@@ -778,6 +1081,7 @@ VocabData load_vocab_dir(const fs::path& dir) {
     v.model = cfg.value("model", v.model);
     v.pre = cfg.value("pre", v.pre);
     v.add_bos = cfg.value("add_bos_token", v.add_bos);
+    v.ignore_merges = cfg.value("ignore_merges", v.ignore_merges);
     if (cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
       const json& sp = cfg["special_ids"];
       v.bos = sp.value("tokenizer.ggml.bos_token_id", v.bos);
@@ -807,7 +1111,10 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
   str("tokenizer.ggml.model", v.model);
   str("tokenizer.ggml.pre", v.pre);
   v.tokens = strings("tokenizer.ggml.tokens", true)->strings;
-  v.merges = strings("tokenizer.ggml.merges", true)->strings;
+  const bool merges_required = !(v.pre == "tekken" || v.pre == "tekken-num3");
+  if (const gguf::Value* merges_kv = strings("tokenizer.ggml.merges", merges_required)) {
+    v.merges = merges_kv->strings;
+  }
   if (const gguf::Value* t = mf.kv("tokenizer.ggml.token_type")) {
     if (t->type != ValueType::ARRAY || t->ints.size() != t->count) fail("tokenizer: GGUF tokenizer.ggml.token_type is not an integer array");
     v.types.reserve(t->ints.size());
@@ -817,6 +1124,7 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
   id("tokenizer.ggml.eos_token_id", v.eos);
   id("tokenizer.ggml.padding_token_id", v.pad);
   if (const gguf::Value* x = mf.kv("tokenizer.ggml.add_bos_token")) v.add_bos = x->as_int() != 0;
+  if (const gguf::Value* x = mf.kv("tokenizer.ggml.ignore_merges")) v.ignore_merges = x->as_int() != 0;
   str("tokenizer.chat_template", v.chat_template);
   return v;
 }

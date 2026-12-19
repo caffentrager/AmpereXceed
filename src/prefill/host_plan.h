@@ -110,8 +110,14 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const double H = h.n_embd, HCH = static_cast<double>(h.n_embd) * h.hc_count, ff = h.expert_ff, used = h.n_expert_used;
   const int C = std::min(p.chunk, max_context), S = std::min(p.sub, C);
   const double Sd = static_cast<double>(S);
-  const double qq = static_cast<double>(h.n_head) * h.key_length, conv = 2.0 * h.ssm_group * h.ssm_state + h.ssm_inner;
-  const double kmax = std::max({HCH, qq, static_cast<double>(h.ssm_inner), H});
+  const double qq = static_cast<double>(h.n_head) * h.key_length;
+  const int gdp_p = h.is_mistral5() ? std::max(1, h.gdp_householder) : 1;
+  const double conv = h.is_mistral5()
+                          ? (static_cast<double>(1 + gdp_p) * h.ssm_group * h.ssm_state + static_cast<double>(gdp_p) * h.ssm_inner)
+                          : (2.0 * h.ssm_group * h.ssm_state + h.ssm_inner);
+  const double moe_d = (h.is_mistral5() && h.moe_latent_dim > 0) ? static_cast<double>(h.moe_latent_dim) : H;
+  const double fs = std::max<double>(h.shared_ff > 0 ? h.shared_ff : ff, h.dense_ff);
+  const double kmax = std::max({HCH, qq, static_cast<double>(h.ssm_inner), H, static_cast<double>(h.dense_ff)});
   const double limb_b = p.hilo ? 4.0 : 2.0;  // PA/PB/PG allocate .l only when hilo=true
 
   // Unified Ampere+ workspace policy shared 1:1 with Prefiller::Impl::alloc_workspace().
@@ -126,10 +132,10 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
     }
     all_routed_fitq = true;
   }
-  const bool fitq_model_ok = seen_routed && all_routed_fitq &&
+  const bool fitq_model_ok = !h.is_mistral5() && seen_routed && all_routed_fitq &&
                              ((h.n_embd & 127) == 0) && ((h.expert_ff & 127) == 0) &&
                              h.n_expert > 0 && h.n_expert <= 512 && S <= 32767;
-  const bool gdn_shape_ok = h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
+  const bool gdn_shape_ok = !h.is_mistral5() && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
                             (h.ssm_dt_rank % h.ssm_group) == 0;
   const PfArchWsPolicy ws_pol = pf_arch_ws_policy(
       cc_major, cc_minor, p.hilo, shared_device, fitq_model_ok, gdn_shape_ok, compiled_archs_csv);
@@ -143,7 +149,7 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
           ? (nch * (static_cast<double>(h.ssm_dt_rank) * (2.0 * 8192.0 + 2048.0 + 272.0) +
                     static_cast<double>(h.ssm_group) * (2.0 * 8192.0)) + 4096.0)
           : 0.0;
-  const double gdn_b = Sd * 4.0 * (static_cast<double>(h.ssm_inner) + 2.0 * h.ssm_dt_rank + conv) +
+  const double gdn_b = Sd * 4.0 * (static_cast<double>(h.ssm_inner) + 2.0 * gdp_p * h.ssm_dt_rank + conv) +
                        std::max(Sd * 4.0 * conv, gdn_amp_ws_b + Sd * 4.0 * h.ssm_inner);
   const double qsa_b = Sd * 4.0 * (3.0 * qq + 2.0 * h.n_head_kv * h.key_length +
                                    2.0 * h.indexer_heads * h.indexer_key_length + h.indexer_key_length);
@@ -158,7 +164,9 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
     moe_b = persist_off + cpos * H * 2.0 + Sd * H * 4.0 + cells * 4.0 +
             (std::ceil(cpos / 64.0) + h.n_expert + 32.0) * 16.0 + 4096.0;
   } else {
-    const double moe_tmp = 4.0 * (2.0 * cpos * ff + Sd * 3.0 * ff);
+    const double moe_tmp = h.is_mistral5()
+                               ? 4.0 * ((h.ungated_experts ? 1.0 : 2.0) * cpos * ff + Sd * (2.0 * fs + 2.0 * moe_d))
+                               : 4.0 * (2.0 * cpos * ff + Sd * 3.0 * ff);
     moe_b = std::max(norm_end_b, moe_tmp) + Sd * 4.0 * H + 4096.0;
   }
   const double scratch_b = std::max({hc_ple_b, gdn_b, qsa_b, moe_b});
@@ -174,20 +182,35 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
     // Unified FITQ IMMA omits PB/PG/yfx entirely (MTP batch fc_h slices through PA when PG.h == nullptr).
     moe_prep_b = cpos * 4.0 + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
   } else {
-    moe_prep_b = cpos * (limb_b * ff + 4.0 * ff / 32.0 + 4.0 + limb_b * H + 4.0 * H / 32.0 + 4.0 + 4.0) +
+    moe_prep_b = cpos * (limb_b * ff + 4.0 * ff / 32.0 + 4.0 + limb_b * moe_d + 4.0 * moe_d / 32.0 + 4.0 + 4.0) +
                  Sd * 8.0 * H + (std::ceil(cells / 32.0) + h.n_expert) * 16.0;
   }
 
   double layer_max = layer_max_bytes;
-  if (layer_max < 0)
+  if (layer_max < 0) {
+    layer_max = 0.0;
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
-  const double sel = static_cast<double>(p.sel_rows) * (max_context / 4.0) * 4 + p.sel_rows * 2052.0 * 4;
+  }
+  int ix_ratio = h.is_mistral5() ? 1 : 4;
+  for (int r : h.compress_ratios) {
+    if (r > 0) {
+      ix_ratio = r;
+      break;
+    }
+  }
+  const double ix_ratio_d = static_cast<double>(std::max(1, ix_ratio));
+  const double top_k_d = static_cast<double>(std::max(2048, h.indexer_top_k));
+  const double sel = static_cast<double>(p.sel_rows) * (static_cast<double>(max_context) / ix_ratio_d) * 4 +
+                     p.sel_rows * (top_k_d + 4.0) * 4;
   const int eff_logit_rows = std::min(p.logit_rows, S);
   const double head = static_cast<double>(eff_logit_rows) * (h.n_vocab * 4.0 + HCH * 4);
   int n_qsa = 0;
-  for (int r : h.compress_ratios) n_qsa += r != 0;
-  const double idx = p.idx_tc ? static_cast<double>(max_requests) * n_qsa * (max_context / 4.0) * 260 +
-                                    p.sel_rows * (1024.0 + 16 + (max_context / 64.0 + 32) * 4 + 2048.0 * 16)
+  for (auto k : mb.kinds) n_qsa += (k == model::LayerKind::QSA);
+  if (n_qsa == 0) {
+    for (int r : h.compress_ratios) n_qsa += r != 0;
+  }
+  const double idx = p.idx_tc ? static_cast<double>(max_requests) * n_qsa * (static_cast<double>(max_context) / ix_ratio_d) * 260 +
+                                    p.sel_rows * (1024.0 + 16 + (max_context / 64.0 + 32) * 4 + top_k_d * 16)
                               : 0;
   double embd_row_b = 0.0, ple_row_b = 0.0;
   for (const auto& bt : mb.tensors) {
@@ -227,12 +250,13 @@ struct StreamLayer {
 
 // Tier sources need no borrowed resident pointers. Capacity covers every expert; a held run packs only misses.
 inline StreamLayer tier_stream_layer(std::span<const uint64_t> vram, uint64_t blob, bool omit_held_vram = false) {
-  const auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-  const uint64_t aligned_blob = (blob + 15ULL) & ~15ULL;
-  if (!blob || aligned_blob < blob || aligned_blob > limit || vram.size() > limit / aligned_blob)
-    throw std::invalid_argument("prefill: invalid tier expert count or blob size");
   StreamLayer plan;
   plan.offsets.assign(vram.size(), -1);
+  if (blob == 0) return plan;  // non-MoE layer (e.g. Mistral 5 DenseReLU2 or mixer-only block)
+  const auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  const uint64_t aligned_blob = (blob + 15ULL) & ~15ULL;
+  if (aligned_blob < blob || aligned_blob > limit || vram.size() > limit / aligned_blob)
+    throw std::invalid_argument("prefill: invalid tier expert count or blob size");
   for (size_t e = 0; e < vram.size(); ++e) {
     if (omit_held_vram && vram[e]) continue;
     plan.bytes = (plan.bytes + 15) & ~int64_t{15};
@@ -246,10 +270,11 @@ inline StreamLayer chunked_stream_layer(std::span<const uint64_t> vram,
                                         std::span<const uint8_t* const> host_blobs,
                                         uint64_t blob, bool omit_held_vram = false) {
   const auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-  if (vram.size() != host_blobs.size() || blob == 0 || blob > limit)
+  if (vram.size() != host_blobs.size() || blob > limit)
     throw std::invalid_argument("prefill: invalid chunked expert table shape or blob size");
   StreamLayer plan;
   plan.offsets.assign(host_blobs.size(), -1);
+  if (blob == 0) return plan;  // non-MoE layer
   for (size_t e = 0; e < host_blobs.size(); ++e) {
     if (!host_blobs[e]) {
       if (!vram[e]) throw std::invalid_argument("prefill: expert has neither VRAM nor a pinned RAM copy");
@@ -274,10 +299,11 @@ inline StreamLayer chunked_stream_layer(std::span<const uint64_t> vram,
 
 inline StreamLayer stream_layer(std::span<const uint64_t> vram, std::span<const uint64_t> host,
                                uint64_t base, uint64_t blob, bool omit_held_vram = false) {
-  if (vram.size() != host.size() || blob == 0)
+  if (vram.size() != host.size())
     throw std::invalid_argument("prefill: invalid expert table shape or blob size");
   StreamLayer plan;
   plan.offsets.assign(host.size(), -1);
+  if (blob == 0) return plan;  // non-MoE layer
   std::vector<std::pair<uint64_t, size_t>> addresses;
   const auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   for (size_t e = 0; e < host.size(); ++e) {

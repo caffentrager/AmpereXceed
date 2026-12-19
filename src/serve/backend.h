@@ -74,6 +74,7 @@ struct BackendInfo {
   int page_tokens = 64;            // KV page block size (tokens per physical page)
   bool has_vision = false;         // true when an mmproj / embedded vision encoder is loaded
   int vision_device = -1;          // preferred CUDA device index for vision encoding (-1 = CPU)
+  bool supports_ko_en_penalty = true;  // false on backends that do not implement soft EN prose penalty (e.g. mistral5)
 };
 
 // Per-token log-probability payload (OpenAI `logprobs` / `top_logprobs`).

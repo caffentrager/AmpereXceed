@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.5.2 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.6.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -549,6 +549,7 @@ add_library(vxhost STATIC
   src/quant/dequant.cpp
   src/gguf/gguf.cpp
   src/model/qwen4exp.cpp
+  src/model/mistral5.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
   src/plan/vram_budget.cpp
@@ -621,6 +622,7 @@ if(VX_CUDA)
   # Reuse the existing SHA-256 provider for fixed-loss model/plan identities.
   target_link_libraries(vxcuda PUBLIC vxserve)
 endif()
+include(src/mistral5/mistral5.cmake)
 if(MSVC)
   # Borrowed sources keep the existing W0 policy without conflicting W4/W0 flags.
   target_compile_options(vxserve_tp PRIVATE /WX-)

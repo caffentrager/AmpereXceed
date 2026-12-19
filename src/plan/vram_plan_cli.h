@@ -320,17 +320,29 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   const int64_t pf_ws_bytes =
       cli_in.prefill_ws_mb_opt.has_value() ? parse_cli_prefill_ws_mb_bytes(*cli_in.prefill_ws_mb_opt) : -1;
   const bool draft_allowed = parse_cli_draft_allowed(cli_in.no_drafter, cli_in.draft_opt);
-  if (cards.empty()) return {};
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() &&
+      resolve_mistral5_mtp_active(mf, mb, draft_allowed, cli_in.has_drafter_opt, cli_in.drafter_opt,
+                                  cli_in.allow_auto_drafter);
+  if (cards.empty()) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
     if (card.vram == 0) continue;
     min_vram = (min_vram == 0) ? card.vram : std::min(min_vram, card.vram);
     sum_vram += card.vram;
   }
-  if (min_vram == 0) return {};
+  if (min_vram == 0) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
-  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards);
+  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) || (mb.hp.is_mistral5() && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -351,6 +363,7 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.kv_explicit = rkv.is_explicit;
   opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
                        !sel.require_batch_invariance && !sel.verify;
+  opts.mistral5_mtp_active = m5_mtp_active;
   if (opts.allow_dflash2) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
         d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
@@ -394,6 +407,105 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
+}
+
+// Host-only, CUDA-independent Mistral 5 CLI/env option validator shared across `parse_mistral5_config`,
+// `vx serve` startup, and `/v1/models/swap` Phase 2 pre-validation (returning HTTP 400 before tearing down
+// an active runtime when inherited or requested options are unsupported on Mistral 5).
+inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>& opts,
+                                       const kern::Selection& sel) {
+  auto trim_sv = [](std::string_view raw) -> std::string_view {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  };
+  auto to_lower_trim = [&](std::string_view raw) -> std::string {
+    std::string s(trim_sv(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+
+  if (const auto* mm = find_opt("mmproj")) {
+    if (!is_disabled_tok(*mm)) {
+      fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", *mm);
+    }
+  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
+    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
+  }
+  if (const auto* lr = find_opt("lora")) {
+    if (!is_disabled_tok(*lr)) {
+      fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", *lr);
+    }
+  }
+  if (const auto* lg = find_opt("lang-guard")) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("mistral5: --lang-guard '{}' is not yet supported by the mistral5 backend", *lg);
+    }
+  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("mistral5: VX_LANG_GUARD='{}' is not yet supported by the mistral5 backend", *env_lg);
+    }
+  }
+  if (const auto* lp = find_opt("lang-profile")) {
+    if (!is_disabled_tok(*lp)) {
+      fail("mistral5: --lang-profile '{}' is not yet supported by the mistral5 backend", *lp);
+    }
+  } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
+    fail("mistral5: VX_LANG_PROFILE='{}' is not yet supported by the mistral5 backend", *env_lp);
+  }
+  if (const auto* bm = find_opt("ban-mask")) {
+    if (!is_disabled_tok(*bm)) {
+      fail("mistral5: --ban-mask '{}' is not yet supported by the mistral5 backend", *bm);
+    }
+  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+    fail("mistral5: VX_BAN_MASK='{}' is not yet supported by the mistral5 backend", *env_bm);
+  }
+  if (const auto* kp = find_opt("ko-en-penalty")) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("mistral5: --ko-en-penalty '{}' is not yet supported by the mistral5 backend", *kp);
+    }
+  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("mistral5: VX_KO_EN_PENALTY='{}' is not yet supported by the mistral5 backend", *env_kp);
+    }
+  }
+
+  // Validate --draft / --draft-depth and --kv precision policy consistently with Mistral5Engine.
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    const std::string kv_low = to_lower_trim(*kv);
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::Mistral5, *cli_kv, "mistral5");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
 }
 
 }  // namespace vx::plan

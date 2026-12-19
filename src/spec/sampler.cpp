@@ -110,6 +110,52 @@ void apply_dry(std::vector<float>& z, const SamplerConfig& cfg, const SamplerSta
   }
 }
 
+// XTC (Exclude Top Choices): exact closed-form marginal distribution
+// P_final = (1 - p_xtc) * P + p_xtc * P_excluded, preserving 100% lossless speculative rejection sampling.
+void apply_xtc(Dist& d, const SamplerConfig& cfg) {
+  if (cfg.xtc_probability <= 0.f || d.tok.size() < 2) return;
+  std::vector<size_t> above;
+  above.reserve(d.tok.size());
+  for (size_t i = 0; i < d.tok.size(); ++i) {
+    if (d.p[i] >= static_cast<double>(cfg.xtc_threshold)) above.push_back(i);
+  }
+  if (above.size() < 2) return;
+  size_t keep_idx = above[0];
+  for (size_t k = 1; k < above.size(); ++k) {
+    const size_t idx = above[k];
+    if (d.p[idx] < d.p[keep_idx] || (d.p[idx] == d.p[keep_idx] && d.tok[idx] > d.tok[keep_idx])) {
+      keep_idx = idx;
+    }
+  }
+  std::vector<uint8_t> excl(d.tok.size(), 0);
+  for (size_t idx : above) {
+    if (idx != keep_idx) excl[idx] = 1;
+  }
+  double rem_sum = 0.0;
+  for (size_t i = 0; i < d.tok.size(); ++i) {
+    if (!excl[i]) rem_sum += d.p[i];
+  }
+  if (!(rem_sum > 0.0)) return;
+  const double px = static_cast<double>(cfg.xtc_probability);
+  Dist mixed;
+  mixed.tok.reserve(d.tok.size());
+  mixed.p.reserve(d.tok.size());
+  double total = 0.0;
+  for (size_t i = 0; i < d.tok.size(); ++i) {
+    const double p_ex = excl[i] ? 0.0 : (d.p[i] / rem_sum);
+    const double pm = (1.0 - px) * d.p[i] + px * p_ex;
+    if (pm > 0.0) {
+      mixed.tok.push_back(d.tok[i]);
+      mixed.p.push_back(pm);
+      total += pm;
+    }
+  }
+  if (total > 0.0) {
+    for (double& pv : mixed.p) pv /= total;
+    d = std::move(mixed);
+  }
+}
+
 }  // namespace
 
 void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, const SamplerState& st) {
@@ -206,6 +252,203 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     fail_request(-1, "sampler: xtc_probability {} out of range [0, 1]", cfg.xtc_probability);
   if (cfg.xtc_probability > 0.f && (!std::isfinite(cfg.xtc_threshold) || cfg.xtc_threshold <= 0.f || cfg.xtc_threshold > 0.5f))
     fail_request(-1, "sampler: xtc_threshold {} out of range (0, 0.5]", cfg.xtc_threshold);
+  // Fast path: no top_nsigma, no top_k, no top_p, no min_p, no xtc (pure temperature softmax over finite tokens).
+  // Preserves 100% bit-exact token-id summation order while eliminating redundant sort & vector reallocations!
+  if (cfg.top_nsigma <= 0.f && cfg.top_k <= 0 && cfg.top_p >= 1.f && cfg.min_p <= 0.f && cfg.xtc_probability <= 0.f) {
+    const float inv_t = 1.f / cfg.temperature;
+    float mx = -std::numeric_limits<float>::infinity();
+    size_t n_fin = 0;
+    if (std::isfinite(inv_t)) {
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (std::isfinite(zt)) {
+          ++n_fin;
+          const float v = zt * inv_t;
+          if (v > mx) mx = v;
+        }
+      }
+    } else {
+      for (int32_t t = 0; t < n; ++t)
+        if (std::isfinite(z[static_cast<size_t>(t)])) ++n_fin;
+    }
+    if (n_fin == 0) fail_request(-1, "sampler: every token is masked");
+    const bool scaled_inf = !std::isfinite(inv_t) || !std::isfinite(mx);
+    float raw_mx = -std::numeric_limits<float>::infinity();
+    if (scaled_inf) {
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (std::isfinite(zt) && zt > raw_mx) raw_mx = zt;
+      }
+    }
+    d.tok.reserve(n_fin);
+    d.p.reserve(n_fin);
+    double s = 0.0;
+    for (int32_t t = 0; t < n; ++t) {
+      const float zt = z[static_cast<size_t>(t)];
+      if (!std::isfinite(zt)) continue;
+      float delta;
+      if (scaled_inf) {
+        const float diff = zt - raw_mx;
+        delta = (diff == 0.f) ? 0.f : diff * inv_t;
+        if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+      } else {
+        delta = zt * inv_t - mx;
+        if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+      }
+      if (delta == 0.f) delta = 0.f;
+      const double ev = (delta < -745.2f) ? 0.0 : std::exp(static_cast<double>(delta));
+      d.tok.push_back(t);
+      d.p.push_back(ev);
+      s += ev;
+    }
+    if (!(s > 0.0)) {
+      const size_t best_i = static_cast<size_t>(std::max_element(d.p.begin(), d.p.end()) - d.p.begin());
+      const int32_t bt = d.tok[best_i];
+      d.tok.assign(1, bt);
+      d.p.assign(1, 1.0);
+      return d;
+    }
+    for (double& pv : d.p) pv /= s;
+    return d;
+  }
+
+  // Fast path for top_k > 0 (without top_nsigma): single sequential scan over z[0..n-1] with a K-element min-heap.
+  // Eliminates O(V) cand allocation & random-access nth_element while remaining 100% bit-exact (same dv rank & ties).
+  if (cfg.top_nsigma <= 0.f && cfg.top_k > 0 && cfg.top_k <= 1024) {
+    const float inv_t = 1.f / cfg.temperature;
+    float mx = -std::numeric_limits<float>::infinity();
+    size_t n_fin = 0;
+    if (std::isfinite(inv_t)) {
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (std::isfinite(zt)) {
+          ++n_fin;
+          const float v = zt * inv_t;
+          if (v > mx) mx = v;
+        }
+      }
+    } else {
+      for (int32_t t = 0; t < n; ++t)
+        if (std::isfinite(z[static_cast<size_t>(t)])) ++n_fin;
+    }
+    if (n_fin == 0) fail_request(-1, "sampler: every token is masked");
+    const bool scaled_inf = !std::isfinite(inv_t) || !std::isfinite(mx);
+    float raw_mx = -std::numeric_limits<float>::infinity();
+    if (scaled_inf) {
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (std::isfinite(zt) && zt > raw_mx) raw_mx = zt;
+      }
+    }
+    auto calc_del = [&](float zt) -> float {
+      float delta;
+      if (scaled_inf) {
+        const float diff = zt - raw_mx;
+        delta = (diff == 0.f) ? 0.f : diff * inv_t;
+        if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+      } else {
+        delta = zt * inv_t - mx;
+        if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+      }
+      return delta == 0.f ? 0.f : delta;
+    };
+    struct TopCand {
+      float del;
+      int32_t tok;
+    };
+    // is_worse(a, b): true iff a ranks strictly worse than b (lower delta, or equal delta and higher tok id).
+    auto is_worse = [](const TopCand& a, const TopCand& b) {
+      return a.del < b.del || (a.del == b.del && a.tok > b.tok);
+    };
+    const size_t K = std::min(static_cast<size_t>(cfg.top_k), n_fin);
+    std::vector<TopCand> top;
+    top.reserve(K);
+    auto sift_down = [&](size_t i) {
+      const size_t sz = top.size();
+      while (true) {
+        size_t l = 2 * i + 1;
+        if (l >= sz) break;
+        size_t w = l;
+        if (l + 1 < sz && is_worse(top[l + 1], top[l])) w = l + 1;
+        if (!is_worse(top[w], top[i])) break;
+        std::swap(top[i], top[w]);
+        i = w;
+      }
+    };
+    if (n_fin <= K) {
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (std::isfinite(zt)) top.push_back({calc_del(zt), t});
+      }
+    } else {
+      bool heap_built = false;
+      for (int32_t t = 0; t < n; ++t) {
+        const float zt = z[static_cast<size_t>(t)];
+        if (!std::isfinite(zt)) continue;
+        const float del = calc_del(zt);
+        if (!heap_built) {
+          top.push_back({del, t});
+          if (top.size() == K) {
+            for (size_t i = K / 2; i-- > 0;) sift_down(i);
+            heap_built = true;
+          }
+        } else if (del > top[0].del || (del == top[0].del && t < top[0].tok)) {
+          top[0] = {del, t};
+          sift_down(0);
+        }
+      }
+      // Ascending token id: the summation order of every normalisation below.
+      std::sort(top.begin(), top.end(), [](const TopCand& a, const TopCand& b) { return a.tok < b.tok; });
+    }
+    const size_t M = top.size();
+    std::vector<double> e(M);
+    double s = 0.0;
+    for (size_t i = 0; i < M; ++i) {
+      s += (e[i] = (top[i].del < -745.2f) ? 0.0 : std::exp(static_cast<double>(top[i].del)));
+    }
+    std::vector<uint8_t> keep(M, 1);
+    if (cfg.top_p < 1.f) {
+      std::vector<size_t> ord(M);
+      std::iota(ord.begin(), ord.end(), 0);
+      std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        return top[a].del > top[b].del || (top[a].del == top[b].del && top[a].tok < top[b].tok);
+      });
+      std::fill(keep.begin(), keep.end(), uint8_t{0});
+      const double thr = static_cast<double>(cfg.top_p) * s;
+      double cum = 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        keep[ord[j]] = 1;
+        cum += e[ord[j]];
+        if (cum >= thr) break;
+      }
+    }
+    if (cfg.min_p > 0.f) {
+      double emax = 0.0;
+      for (size_t i = 0; i < M; ++i)
+        if (keep[i]) emax = std::max(emax, e[i]);
+      const double thr = static_cast<double>(cfg.min_p) * emax;
+      for (size_t i = 0; i < M; ++i)
+        if (keep[i] && e[i] < thr) keep[i] = 0;
+    }
+    double ks = 0.0;
+    for (size_t i = 0; i < M; ++i)
+      if (keep[i]) ks += e[i];
+    if (!(ks > 0.0)) {
+      const size_t best_i = static_cast<size_t>(std::max_element(e.begin(), e.end()) - e.begin());
+      d.tok.push_back(top[best_i].tok);
+      d.p.push_back(1.0);
+      return d;
+    }
+    d.tok.reserve(M);
+    d.p.reserve(M);
+    for (size_t i = 0; i < M; ++i)
+      if (keep[i]) {
+        d.tok.push_back(top[i].tok);
+        d.p.push_back(e[i] / ks);
+      }
+    apply_xtc(d, cfg);
+    return d;
+  }
   // temperature, then the finite candidates. One rank order for top-k and top-p: d(t) = fl(fl(z(t) * fl(1 / T)) - mx)
   // descending, ties to the lower id; e(t) = exp(double(d(t))) unnormalised (the largest is exp(0) = 1). The device
   // sampler (dsampler.h) computes the same float values.
@@ -268,11 +511,14 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
   if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < cand.size()) {
     std::nth_element(cand.begin(), cand.begin() + cfg.top_k, cand.end(), by_rank);
     cand.resize(static_cast<size_t>(cfg.top_k));
+    std::sort(cand.begin(), cand.end());  // ascending id: the summation order of every normalisation below
   }
-  std::sort(cand.begin(), cand.end());  // ascending id: the summation order of every normalisation below
   std::vector<double> e(cand.size());
   double s = 0;
-  for (size_t i = 0; i < cand.size(); ++i) s += (e[i] = std::exp(static_cast<double>(dv(cand[i]))));
+  for (size_t i = 0; i < cand.size(); ++i) {
+    const float del = dv(cand[i]);
+    s += (e[i] = (del < -745.2f) ? 0.0 : std::exp(static_cast<double>(del)));
+  }
   std::vector<uint8_t> keep(cand.size(), 1);
   if (cfg.top_p < 1.f) {  // the shortest rank-order prefix with mass >= top_p
     std::vector<size_t> ord(cand.size());
@@ -304,57 +550,14 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     d.p.push_back(1.0);
     return d;
   }
+  d.tok.reserve(cand.size());
+  d.p.reserve(cand.size());
   for (size_t i = 0; i < cand.size(); ++i)
     if (keep[i]) {
       d.tok.push_back(cand[i]);
       d.p.push_back(e[i] / ks);
     }
-  // XTC (Exclude Top Choices): exact closed-form marginal distribution
-  // P_final = (1 - p_xtc) * P + p_xtc * P_excluded, preserving 100% lossless speculative rejection sampling.
-  if (cfg.xtc_probability > 0.f && d.tok.size() >= 2) {
-    std::vector<size_t> above;
-    above.reserve(d.tok.size());
-    for (size_t i = 0; i < d.tok.size(); ++i) {
-      if (d.p[i] >= static_cast<double>(cfg.xtc_threshold)) above.push_back(i);
-    }
-    if (above.size() >= 2) {
-      size_t keep_idx = above[0];
-      for (size_t k = 1; k < above.size(); ++k) {
-        const size_t idx = above[k];
-        if (d.p[idx] < d.p[keep_idx] || (d.p[idx] == d.p[keep_idx] && d.tok[idx] > d.tok[keep_idx])) {
-          keep_idx = idx;
-        }
-      }
-      std::vector<uint8_t> excl(d.tok.size(), 0);
-      for (size_t idx : above) {
-        if (idx != keep_idx) excl[idx] = 1;
-      }
-      double rem_sum = 0.0;
-      for (size_t i = 0; i < d.tok.size(); ++i) {
-        if (!excl[i]) rem_sum += d.p[i];
-      }
-      if (rem_sum > 0.0) {
-        const double px = static_cast<double>(cfg.xtc_probability);
-        Dist mixed;
-        mixed.tok.reserve(d.tok.size());
-        mixed.p.reserve(d.tok.size());
-        double total = 0.0;
-        for (size_t i = 0; i < d.tok.size(); ++i) {
-          const double p_ex = excl[i] ? 0.0 : (d.p[i] / rem_sum);
-          const double pm = (1.0 - px) * d.p[i] + px * p_ex;
-          if (pm > 0.0) {
-            mixed.tok.push_back(d.tok[i]);
-            mixed.p.push_back(pm);
-            total += pm;
-          }
-        }
-        if (total > 0.0) {
-          for (double& pv : mixed.p) pv /= total;
-          d = std::move(mixed);
-        }
-      }
-    }
-  }
+  apply_xtc(d, cfg);
   return d;
 }
 
@@ -377,12 +580,20 @@ int32_t sample_index(const Dist& d, double u) {
 }
 
 Dist residual(const Dist& p, const Dist& q) {
+  // Both p.tok and q.tok are strictly ascending: O(|p| + |q|) two-pointer merge (bit-exact vs lower_bound!).
   Dist r;
+  r.tok.reserve(p.size());
+  r.p.reserve(p.size());
   double s = 0;
+  size_t j = 0;
+  const size_t qn = q.size();
   for (size_t i = 0; i < p.size(); ++i) {
-    const double v = p.p[i] - q.prob(p.tok[i]);
+    const int32_t pt = p.tok[i];
+    while (j < qn && q.tok[j] < pt) ++j;
+    const double qp = (j < qn && q.tok[j] == pt) ? q.p[j] : 0.0;
+    const double v = p.p[i] - qp;
     if (v > 0) {
-      r.tok.push_back(p.tok[i]);
+      r.tok.push_back(pt);
       r.p.push_back(v);
       s += v;
     }

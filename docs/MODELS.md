@@ -1,9 +1,10 @@
 # Companion Models, Drafters & 3-Tier Memory Regimes
 
-AmpereXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
+AmpereXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models and **`mistral5` (`NemoChonk-Nano-95B-A7B-Preview`) GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error):
 
-- **Qwen3.8-Flash-Next (125.7B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `B=16` `DFlash2` / `DMTP` drafters (`1.20–1.23 GB`).
-- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `B=16` `DFlash2` / `DMTP` drafters (`790–807 MB`, `L20/24/28/32/36` `attn_mix` taps), optional `mmproj-*.gguf` ViT vision projector, and prompt-aware `--lang-guard off|auto|force`.
+- **Qwen3.8-Flash-Next (125.7B MoE, `qwen4exp`)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, all 38 weight formats (`1.5–16 bpw`, centered on **FITQ-128** `FITQ_T2..T5`), external `mtp.vxd` (`1.89 GB`) and optional `B=16` `DFlash2` / `DMTP` drafters (`1.20–1.23 GB`).
+- **Qwen4-35B-A3B (35B MoE, `qwen4exp`)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, all 38 weight formats, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `B=16` `DFlash2` / `DMTP` drafters (`790–807 MB`, `L20/24/28/32/36` `attn_mix` taps), optional `mmproj-*.gguf` ViT vision projector, and prompt-aware `--lang-guard off|auto|force`.
+- **Mistral 5 / NemoChonk-Nano-95B-A7B-Preview (95B MoE / 7B Active, `mistral5`)**: `40` blocks (`30` Gated Delta Product `GDP` + `10` Sparse MQA+DSA `16Q/1KV` with `top_k=2048` indexer; `4` Dense smooth-tanh-clamped `ReLU²` FFN + `28` Latent Shortcut MoE [`512` routed / `10` active, `latent=768`, `d.ff=4096`] + `8` mixer-only blocks), `H = 3072`, `3`-stream wide residual, `262,144` Tekken v15 vocabulary (`tekken` / `tekken-num3`, rank-based BPE, `[THINK]` / `[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`), native Ampere **GGUF FITQ-128 (`FITQ_T2..T5`, types `58..63`)** and **standard GGUF (`Q8_0` / `BF16` / `F16` / `F32`)** with zero load-time swizzling, plus optional `mistral5_mtp` speculative sidecar GGUF (depth `1..3`).
 
 ---
 
@@ -45,7 +46,25 @@ All 7 tiers retain dense projections (`2.8B`) in `Q8_0` and routers in `BF16`, e
 
 ---
 
-## 3. Speculative Drafters (`DFlash2` / `DMTP`, `B=16` & `B=8`)
+## 3. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `general.architecture == "mistral5"`)
+
+AmpereXceed includes a dedicated native Ampere (`sm_80` + `sm_86`) execution engine for **`mistral5`** models:
+
+- **Supported Quantization Formats**:
+  - **GGUF-native FITQ-128 (`FITQ_T2..FITQ_T5`, GGML types `58..63`)**: zero load-time swizzling; native 2-stage `cp.async.cg.16B` + `dp4a` decode (`KS=4` Split-K on Down), `mma.m16n8k32` INT8 Tensor Core prefill, and exact rotated FP32 mode (`--mode exact` / `--mode lossless`).
+  - **Standard GGUF (`Q8_0`, `BF16`, `F16`, `F32`)**: native Ampere `BF16` (`CUDA_R_16BF`) cuBLAS prefill GEMM, native `Q8_0` `dp4a` + exact FP32 MoE and dense linear kernels, and fused `Q8_0` LM head argmax (`16`-warp warp-reduced argmax without materializing the `262,144`-float logit buffer during greedy decode).
+- **Native Ampere Core Kernels**:
+  - `mma.m16n8k16` FP16->FP32 Tensor Core WY Gated Delta Product (`GDP`, `H_h = 3` Householder updates) prefill, deterministic top-k (`2048`) DSA indexer + FlashAttention-2 sparse MQA (`16Q / 1KV`), smooth tanh-clamped `ReLU²` `(c·tanh(x/c))²`, and exact `F32` / default `F16` KV cache (`--kv f16|f32`).
+- **Memory & Multi-GPU Execution**:
+  - Direct contiguous VRAM upload (`0` load-time repacking), pinned host RAM or zero-copy `mmap` (`VX_M5_MMAP_OFFLOAD=1` / automatic fallback) expert offloading for single-GPU cards (`12–80 GB`), low-VRAM (`<= 14 GiB`) scratch scaling, and multi-GPU `TP+EP` (`--stages 0,1,...` / `--stages auto`, up to 8 GPUs) with `LL8` AllReduce (`VX_M5_LL8=1`; set `VX_M5_LL8=0` and `VX_M5_P2P=0` to force host-pinned FP32 AllReduce) and CUDA Graph decode capture (`VX_M5_GRAPH=1`).
+- **Native `mistral5_mtp` Speculative Decoding**:
+  - Auto-discovers the sidecar GGUF listed in `mistral5.mtp.file` (or override via `--drafter <mtp.gguf>` / disable via `--no-drafter` or `--draft 0`), supporting depth `1..3` chain drafting, tree verification, relaxed acceptance with control-token protection, and OpenAI `logprobs`/`top_logprobs`.
+- **Tekken v15 Serving Dialect**:
+  - Exact 7-class Unicode pre-tokenizer (`tekken` & `tekken-num3` right-aligned 3-digit chunking), rank-based BPE when `tokenizer.ggml.merges` is absent, single-BOS handling, `[THINK]...[/THINK]` reasoning extraction, multi-call `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}` streaming & non-streaming parsing, and strict JSON Schema (`strict: true`) tool-calling GBNF constraints. (Text-only architecture: `--mmproj` and `image_url` requests fail cleanly with explicit errors.)
+
+---
+
+## 4. Speculative Drafters (`DFlash2` / `DMTP`, `B=16` & `B=8`, `qwen4exp`)
 
 All drafters below run on **both Linux and Windows** (Same-GPU Zero-Copy co-location, dedicated Aux GPU, NVLink `TP+EP`, or Pure-PCIe Auto-TP) with automatic 128K EN+KO / 64K KO compact head selection, chunked 4096-row head loading, zero-copy pinned-RAM `token_embd` on `<= 13.5 GB` GPUs (`VX_DFLASH2_HOST_EMB=auto`), and automatic `Q4_1` runtime compression on `< 10 GiB` Volta+ GPUs (`VX_DFLASH2_Q4=auto`, override with `0..5`).
 
@@ -60,7 +79,7 @@ All drafters below run on **both Linux and Windows** (Same-GPU Zero-Copy co-loca
 
 ---
 
-## 4. 3-Tier Memory Regimes & Bundled Assets
+## 5. 3-Tier Memory Regimes & Bundled Assets
 - **`V` (All-VRAM)**: Aggregate VRAM fits all routed experts + dense layers + KV cache (`0` misses).
 - **`VR` (VRAM + Pinned Host RAM)**: GPU(s) paired with pinned NUMA host RAM.
 - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: Low-RAM setups streaming cold experts from SSD.

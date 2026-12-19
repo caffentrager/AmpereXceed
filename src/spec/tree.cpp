@@ -507,7 +507,8 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
 }
 
 AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<float>(int32_t)>& zrow, double R,
-                            std::optional<bool> mtp3_runner_up_override) {
+                            std::optional<bool> mtp3_runner_up_override,
+                            const std::function<bool(int32_t)>& is_protected) {
   AcceptResult res;
   int32_t v = 0;
   for (;;) {
@@ -527,11 +528,15 @@ AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<
       return s && *s && std::atoi(s) != 0;
     }();
     // Control/special token guard: never accept a non-argmax special/control token (or override a true
-    // argmax special/control token, id >= 248044 in Qwen3.8) via relaxed verification.
+    // argmax special/control token) via relaxed verification.
+    // Default fallback when no predicate is provided: Qwen3.8 special range [248044, 248320).
     const int32_t special_start = z.size() == 248320 ? 248044 : static_cast<int32_t>(z.size());
+    const auto token_protected = [&](int32_t tk) -> bool {
+      return is_protected ? is_protected(tk) : (tk >= special_start);
+    };
     auto passes = [&](int32_t tk) {
       if (tk < 0 || tk >= static_cast<int32_t>(z.size())) return false;
-      if (am >= special_start || tk >= special_start) return false;
+      if (token_protected(am) || token_protected(tk)) return false;
       const float zt = z[static_cast<size_t>(tk)];
       if (!(R > 0.0) || !std::isfinite(zt) || !std::isfinite(zmax)) return false;
       const double rel = std::exp(static_cast<double>(zt) - static_cast<double>(zmax));

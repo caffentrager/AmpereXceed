@@ -99,6 +99,29 @@ std::string dense_group(const std::string& role, int layer) {
 
 const char* layer_kind_name(LayerKind k) { return k == LayerKind::GDN ? "GDN" : "QSA"; }
 
+const char* layer_kind_name(LayerKind k, ArchKind arch) {
+  if (arch == ArchKind::Mistral5) return k == LayerKind::GDN ? "GDP" : "DSA";
+  return layer_kind_name(k);
+}
+
+const char* ffn_kind_name(FfnKind k) {
+  switch (k) {
+    case FfnKind::MoE: return "MoE";
+    case FfnKind::DenseReLU2: return "Dense";
+    case FfnKind::None: return "None";
+  }
+  return "None";
+}
+
+ModelBinding bind_model(const gguf::ModelFiles& mf) {
+  const auto* arch = mf.kv("general.architecture");
+  if (!arch) fail("no general.architecture in the model files");
+  const std::string& a = arch->as_string();
+  if (a == "qwen4exp") return bind_qwen4exp(mf);
+  if (a == "mistral5") return bind_mistral5(mf);
+  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5)", a);
+}
+
 const char* category_name(Category c) {
   switch (c) {
     case Category::RoutedExpert: return "routed_expert";
@@ -117,6 +140,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   if (!arch) fail("no general.architecture in the model files");
   hp.arch = arch->as_string();
   if (hp.arch != "qwen4exp") fail("architecture {} is not Qwen3.8-Flash-Next / Qwen4 (qwen4exp)", hp.arch);
+  hp.arch_kind = ArchKind::Qwen4Exp;
   const std::string a = hp.arch + ".";
   hp.n_layer_all = require_int_range(mf, a + "block_count", 1, 256);
   hp.n_layer_nextn = optional_int_range(mf, a + "nextn_predict_layers", 0, 0, 16);
@@ -124,6 +148,9 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     fail("model metadata key '{}nextn_predict_layers'={} must be < '{}block_count'={}",
          a, hp.n_layer_nextn, a, hp.n_layer_all);
   hp.n_layer = hp.n_layer_all - hp.n_layer_nextn;
+  hp.n_moe_layer = hp.n_layer;
+  hp.n_dense_ffn_layer = 0;
+  hp.n_mixer_only_layer = 0;
   hp.n_embd = require_int_range(mf, a + "embedding_length", 1, 65536);
   hp.ctx_train = optional_int_range(mf, a + "context_length", 8192, 1, 16777216);
   (void)optional_int_range(mf, a + "feed_forward_length", 0, 1, 262144);
@@ -286,6 +313,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
 
   // Layer kinds from the tensors present; cross-checked with the metadata.
   mb.kinds.resize(hp.n_layer, LayerKind::GDN);
+  mb.ffn_kinds.assign(static_cast<size_t>(hp.n_layer), FfnKind::MoE);
   const std::set<int> ple(hp.ple_layers.begin(), hp.ple_layers.end());
   for (int l = 0; l < hp.n_layer; ++l) {
     const bool qsa = roles[l].count("attn_q") > 0;

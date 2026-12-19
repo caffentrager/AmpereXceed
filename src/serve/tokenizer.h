@@ -38,6 +38,7 @@ struct VocabData {
   std::vector<std::string> merges;  // "left right", rank = index
   int32_t bos = -1, eos = -1, pad = -1;
   bool add_bos = false;
+  bool ignore_merges = false;
   std::string chat_template;        // Jinja source ("" = none)
 };
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf);

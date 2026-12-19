@@ -4,6 +4,25 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.6.0] - 2026-12-19
+
+### Native Ampere (`sm_80` + `sm_86`) Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) Support, Tekken v15 Rank-BPE & Serving Dialect, and `O(N)` Top-K Sampler
+- **Model, Planner & Architecture Dispatch (`src/model/mistral5.cpp`, `src/model/qwen4exp.{h,cpp}`, `src/plan/{ledger.h,ledger.cpp,vram_budget.cpp}`, `src/prefill/host_plan.h`, `src/multi/split_plan.cpp`)**:
+  - Added `model::bind_model()` dispatcher routing `general.architecture == "mistral5"` (`ArchKind::Mistral5`) alongside `qwen4exp` (`ArchKind::Qwen4Exp`) with tightened kernel-bounds validation (`wide_residual.stream_count == 3`, `indexer.head_count <= 8`, `indexer.key_length == 128`).
+  - Added full 40-block NemoChonk-Nano-95B layout support (`30 GDP + 10 Sparse MQA+DSA`; `4 DenseReLU2 + 28 Latent Shortcut MoE [512E/10A, latent=768] + 8 Mixer-only`), accurate `n_moe_layer`-scaled ledger & byte accounting, zero-blob non-MoE handling in `pf_host` and `split_plan::plan_input`, and clean `evaluate_model_vram_plan` isolation (never attaching Qwen4 DFlash2 to Mistral 5).
+- **Native Ampere `sm_80` / `sm_86` Mistral 5 Kernels & Engine (`src/mistral5/{mistral5_fitq.cuh,mistral5_kernels.cuh,mistral5_kernels.cu,mistral5_engine.h,mistral5_engine.cu,mistral5_backend.cpp,mistral5.cmake}`)**:
+  - **GGUF FITQ-128 (`FITQ_T2..T5`, types `58..63`) + Standard GGUF (`Q8_0`/`BF16`/`F16`/`F32`)**: Zero load-time swizzling; native Ampere 2-stage `cp.async.cg.16B` + `dp4a` decode (`KS=4` Split-K on Down), `mma.m16n8k32` INT8 Tensor Core prefill, exact rotated FP32 path (`--mode exact`/`lossless`), smooth tanh-clamped `ReLU²` `(c·tanh(x/c))²`, native `Q8_0` MoE/linear + fused `Q8_0` LM head argmax, and native Ampere `BF16` (`CUDA_R_16BF`) cuBLAS prefill GEMM.
+  - **Ampere `mma.m16n8k16` WY Gated Delta Product (`GDP`) & Sparse DSA**: Replaced Volta HMMA with native `mma.m16n8k16` FP16->FP32 Tensor Core WY `GDP` (`H_h = 3`) prefill, deterministic top-k (`2048`) DSA indexer + FlashAttention-2 sparse MQA (`16Q / 1KV`), and full batch-invariance (`--mode reproducible` / `--mode exact` / `--mode lossless`) across cuBLAS bypass, `KS=1` gating, exact conv1d prefill eval order, and accumulate-in-place MoE reduction.
+  - **Offload, Low-VRAM, Multi-GPU `TP+EP` & Native `mistral5_mtp`**: Direct contiguous VRAM upload, pinned RAM or zero-copy `mmap` (`VX_M5_MMAP_OFFLOAD=1` / auto-fallback) expert offloading, `<= 14 GiB` low-VRAM scratch scaling, up to 8-GPU `TP+EP` with `LL8` P2P AllReduce (`VX_M5_LL8=1`) and CUDA Graphs (`VX_M5_GRAPH=1`), and native depth-`1..3` `mistral5_mtp` sidecar speculative decoding with OpenAI `logprobs`/`top_logprobs` parity and explicit HTTP 400 / CLI fail-fast on unsupported vision/`--mmproj` inputs.
+- **Tekken v15 Tokenizer, Mistral Serving Dialect & `O(N)` Sampler (`src/serve/{tokenizer.h,tokenizer.cpp,openai.cpp,cli.cpp,gpu_backend.cpp,ollama.cpp}`, `src/spec/{sampler.cpp,tree.h,tree.cpp,selftest.cpp}`, `src/cli/{vx_main.cpp,vx_gpu_cmd.cpp,vx_pf_cmd.cpp}`)**:
+  - Implemented 7-class Unicode `tekken` / `tekken-num3` (right-aligned 3-digit grouping) pre-tokenizer, `ignore_merges`, and exact rank-based BPE (scan + `O(n log n)` heap) when `tokenizer.ggml.merges` is omitted.
+  - Implemented Mistral v15 `[THINK]...[/THINK]` reasoning extraction, streaming & non-streaming multi-call `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}` parsing, isolated per-function JSON Schema GBNF tool constraints (`strict: true` HTTP 400 validation, including lazy `[TOOL_CALLS]`-triggered enforcement under `tool_choice: "auto"` on Mistral; **compatibility note**: `strict: true` with `tool_choice: "auto"` now fails fast with HTTP 400 on non-Mistral dialects such as Qwen4 rather than silently skipping schema enforcement), single-BOS enforcement (preserving AmpereXceed Vision `vision_spans` offset shifting), `is_protected` control-token gating in `verify_relaxed`, and `O(N)` `nth_element` top-k sampling (fast over `262,144` vocab).
+  - Registered public `VX_M5_GRAPH`, `VX_M5_LL8` (disable with `VX_M5_P2P=0` to force host-pinned FP32 AllReduce), `VX_M5_P2P`, and `VX_M5_MMAP_OFFLOAD` controls in `src/core/env_registry.h` and `docs/CLI_AND_ENV.md`.
+- **Verification**:
+  - Windows `sm_86` & `sm_80` (`-DVX_WERROR=ON`) + Linux host-only (`-DVX_CUDA=OFF -DVX_WERROR=ON`) zero-warning builds, full CTest pass (including `PASS 58–59` Mistral 5 binding/bounds/planner/config checks and `serve_protocol_fixture` Tekken rank-BPE / `[THINK]` / `[TOOL_CALLS]` / strict tool GBNF / logprobs suites), and `vx gpu-kcheck --synthetic` (`0 failure(s)` across both `qwen4exp` and all native Ampere Mistral 5 FITQ-128 / WY `m16n8k16` GDP / `Q8_0` LM head / `BF16` cuBLAS / DSA top-k checks).
+
+---
+
 ## [0.5.2] - 2026-12-19
 
 ### EN-DFlash2-B16 & Multi-Profile `--lang-guard` (PR #34), VoltaXceed v0.3.9 Portable Sync, S3 `R=16..64` Lossless `B=16` Unlock & PR #48 Hardening (PR #35)

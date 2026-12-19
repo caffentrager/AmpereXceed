@@ -29,10 +29,43 @@ uint64_t eff_card_fixed(uint64_t per_card_fixed, uint64_t card_vram) {
   const uint64_t cap = std::max<uint64_t>(std::min<uint64_t>(384000000ull, card_vram / 3), card_vram / 4);
   return std::min<uint64_t>(per_card_fixed, cap);
 }
-uint64_t kv_size(const Inputs& in, int ctx) {
+uint64_t eff_per_card_kv_per_token(const Inputs& in, bool include_mtp) {
+  if (!in.tp_ep || in.cards.size() <= 1) return 0ULL;
+  auto per_gpu = [&](uint64_t total_tok, uint64_t ix_tok) -> uint64_t {
+    if (total_tok == 0) return 0ULL;
+    const uint64_t K = static_cast<uint64_t>(in.cards.size());
+    const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, in.kv_heads)));
+    const uint64_t clamped_ix = std::min(ix_tok, total_tok);
+    const uint64_t kv_only = total_tok - clamped_ix;
+    return (kv_only + kv_div - 1) / kv_div + clamped_ix;
+  };
+  uint64_t tok = per_gpu(in.kv_bytes_per_token, in.kv_ix_bytes_per_token);
+  if (include_mtp && in.mtp_kv_bytes_per_token > 0) {
+    tok += per_gpu(in.mtp_kv_bytes_per_token, in.mtp_kv_ix_bytes_per_token);
+  }
+  return tok;
+}
+
+uint64_t eff_kv_per_token(const Inputs& in, bool include_mtp) {
+  if (in.tp_ep && in.cards.size() > 1) {
+    return static_cast<uint64_t>(in.cards.size()) * eff_per_card_kv_per_token(in, include_mtp);
+  }
+  uint64_t tok = in.kv_bytes_per_token;
+  if (include_mtp && in.mtp_kv_bytes_per_token > 0) tok += in.mtp_kv_bytes_per_token;
+  return tok;
+}
+
+uint64_t per_card_kv_size(const Inputs& in, int ctx, bool include_mtp = true) {
+  if (!in.tp_ep || in.cards.size() <= 1) return 0ULL;
   const uint64_t page = static_cast<uint64_t>(std::max(in.kv_page, 1));
   const uint64_t pages = (static_cast<uint64_t>(std::max(ctx, 0)) + page - 1) / page;
-  return in.kv_bytes_per_token * pages * page * static_cast<uint64_t>(std::max(in.requests, 1));
+  return eff_per_card_kv_per_token(in, include_mtp) * pages * page * static_cast<uint64_t>(std::max(in.requests, 1));
+}
+
+uint64_t kv_size(const Inputs& in, int ctx, bool include_mtp = true) {
+  const uint64_t page = static_cast<uint64_t>(std::max(in.kv_page, 1));
+  const uint64_t pages = (static_cast<uint64_t>(std::max(ctx, 0)) + page - 1) / page;
+  return eff_kv_per_token(in, include_mtp) * pages * page * static_cast<uint64_t>(std::max(in.requests, 1));
 }
 
 double interp(const std::vector<std::pair<double, double>>& c, double f) {
@@ -64,6 +97,38 @@ StateShape state_shape(const model::ModelBinding& mb) {
   s.key_len = hp.key_length;
   s.value_len = hp.value_length > 0 ? hp.value_length : hp.key_length;
   s.ix_dim = hp.indexer_key_length;
+  if (hp.is_mistral5()) {
+    s.ix_ratio = 1;
+    s.ple_slots = 0;
+    s.ix_matches_kv_dtype = true;
+    s.has_ix_ring = false;
+    s.k_heads = hp.ssm_group;
+    s.v_heads = hp.ssm_dt_rank;
+    s.kd = hp.ssm_state;
+    s.vd = s.v_heads ? hp.ssm_inner / s.v_heads : 0;
+    const int P = std::max(1, hp.gdp_householder);
+    s.conv_dim = (1 + P) * s.k_heads * s.kd + P * s.v_heads * s.vd;
+    s.conv_hist = std::max(0, hp.ssm_conv_kernel - 1);
+    s.hch = hp.n_embd * hp.hc_count;
+    const uint64_t H = static_cast<uint64_t>(hp.n_embd);
+    const uint64_t HCH = static_cast<uint64_t>(s.hch);
+    const uint64_t qq = static_cast<uint64_t>(hp.n_head) * static_cast<uint64_t>(hp.key_length);
+    const uint64_t kvd = static_cast<uint64_t>(hp.n_head_kv) * static_cast<uint64_t>(hp.key_length);
+    const uint64_t ixq = static_cast<uint64_t>(hp.indexer_heads) * static_cast<uint64_t>(s.ix_dim);
+    const uint64_t vvd = static_cast<uint64_t>(s.v_heads) * static_cast<uint64_t>(s.vd);
+    const uint64_t K = static_cast<uint64_t>(hp.n_expert_used);
+    const uint64_t ff = static_cast<uint64_t>(hp.expert_ff);
+    const uint64_t fs = static_cast<uint64_t>(std::max(hp.shared_ff, hp.dense_ff));
+    const uint64_t D = static_cast<uint64_t>(hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd);
+    s.act_floats_per_row = 4 * HCH + static_cast<uint64_t>(hp.hc_count) + 5 * H +
+                           2 * static_cast<uint64_t>(s.conv_dim) + 3 * vvd +
+                           2 * static_cast<uint64_t>(P) * static_cast<uint64_t>(s.v_heads) +
+                           4 * qq + 2 * kvd + 2 * ixq + static_cast<uint64_t>(s.ix_dim) +
+                           static_cast<uint64_t>(hp.n_expert) + 2 + 4 * K + 2 * D +
+                           K * ff + K * D + 2 * fs + 128;
+    s.vocab = hp.n_vocab;
+    return s;
+  }
   for (int r : hp.compress_ratios)
     if (r > 0) s.ix_ratio = r;
   s.k_heads = hp.ssm_group;
@@ -87,7 +152,7 @@ StateShape state_shape(const model::ModelBinding& mb) {
 
 StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   StateBytes b;
-  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0));
+  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0) + std::max(c.extra_qsa_layers, 0));
   const uint64_t ix_ratio = static_cast<uint64_t>(std::max(s.ix_ratio, 1));
   const uint64_t kv_page = static_cast<uint64_t>(std::max(c.kv_page, 1));
   const uint64_t ctx = static_cast<uint64_t>(std::max(c.ctx, 0));
@@ -110,8 +175,15 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
                   (kl + vl) / 64 * static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0));
   }
   const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) * kv_per_head;
-  const uint64_t ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
-                                                           : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
+  uint64_t ix = 0;
+  if (s.ix_matches_kv_dtype) {
+    const uint64_t ix_eb =
+        ((c.kv_mode.has_value() && *c.kv_mode == KvMode::F32) || (!c.kv_mode.has_value() && c.kv_k_bytes >= 4)) ? 4ULL : 2ULL;
+    ix = q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * ix_eb;
+  } else {
+    ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
+                                              : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
+  }
   b.kv_per_token = kv + ix;
   const uint64_t pages = (ctx + kv_page - 1) / kv_page;
   b.kv_per_request = b.kv_per_token * pages * kv_page;
@@ -121,7 +193,7 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   b.conv_per_request = static_cast<uint64_t>(std::max(s.n_gdn, 0)) * static_cast<uint64_t>(std::max(s.conv_hist, 0)) *
                        static_cast<uint64_t>(std::max(s.conv_dim, 0)) * 4;
   b.ple_per_request = static_cast<uint64_t>(std::max(s.ple_slots, 0)) * static_cast<uint64_t>(std::max(s.hch, 0)) * 4;
-  b.ring_per_request = q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4;  // raw keys of the open indexer block
+  b.ring_per_request = s.has_ix_ring ? (q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4) : 0ULL;  // raw keys of the open indexer block
   b.per_request = b.kv_per_request + b.gdn_per_request + b.conv_per_request + b.ple_per_request + b.ring_per_request;
   b.frontier = static_cast<uint64_t>(std::max(c.frontier_nodes, 0)) * static_cast<uint64_t>(std::max(s.v_heads, 0)) *
                static_cast<uint64_t>(std::max(s.kd, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) *
@@ -183,6 +255,7 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   in.token_embd = mb.bytes.token_embd;
   in.expert_avg = mb.bytes.expert_bytes_avg;
   in.n_layer = hp.n_layer;
+  in.n_moe_layer = hp.n_moe_layer > 0 ? hp.n_moe_layer : hp.n_layer;
   in.n_expert = hp.n_expert;
   in.n_expert_used = hp.n_expert_used;
   if (!hp.ple_layers.empty() && hp.ple_ngram >= 2 && hp.ple_heads_per_ngram > 0) {
@@ -206,8 +279,11 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   kc.kv_v_bytes = kv_v_bytes;
   kc.n_used = hp.n_expert_used;
   kc.n_expert = hp.n_expert;
-  const StateBytes sb = state_bytes(state_shape(mb), kc);
+  const StateShape ss = state_shape(mb);
+  const StateBytes sb = state_bytes(ss, kc);
   in.kv_bytes_per_token = sb.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc), sb.kv_per_token);
+  in.kv_heads = ss.kv_heads;
   in.kv_page = kc.kv_page;
   in.state_bytes = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
   in.hit_curve = default_hit_curve();
@@ -221,8 +297,11 @@ Inputs inputs_from_model(const model::ModelBinding& mb, KvMode kv_mode) {
   kc.set_kv(kv_mode);
   kc.n_used = mb.hp.n_expert_used;
   kc.n_expert = mb.hp.n_expert;
-  const StateBytes sb = state_bytes(state_shape(mb), kc);
+  const StateShape ss = state_shape(mb);
+  const StateBytes sb = state_bytes(ss, kc);
   in.kv_bytes_per_token = sb.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc), sb.kv_per_token);
+  in.kv_heads = ss.kv_heads;
   return in;
 }
 
@@ -230,32 +309,36 @@ Result compute(const Inputs& in) {
   Result r;
   r.kv = kv_size(in, in.ctx);
   r.one_time = in.dense + in.mtp_bytes + r.kv + in.state_bytes * static_cast<uint64_t>(std::max(in.requests, 1)) + in.workspace_bytes;
+  const uint64_t per_card_kv = per_card_kv_size(in, in.ctx, /*include_mtp=*/true);
+  const uint64_t spread_onetime = (per_card_kv > 0 && r.one_time >= r.kv) ? (r.one_time - r.kv) : r.one_time;
 
   uint64_t vram_sum = 0;
   for (const auto& c : in.cards) vram_sum += c.vram;
-  // Each card keeps its fixed share; the one-time items are spread in proportion to card size.
-  // If a small card cannot absorb its proportional share of one_time, water-fill (deduct) the
-  // remaining deficit from the cards that still have positive space so total expert_vram is exact.
+  // Each card keeps its fixed share (and mandatory per-GPU KV/indexer under TP+EP); the remaining
+  // distributable one-time items are spread in proportion to card size, with water-fill for deficits.
   int64_t space_total = 0;
   int64_t deficit = 0;
   uint64_t fixed_sum = 0;
   bool any_integrated = false;
+  bool any_card_kv_overflow = false;
   std::vector<uint64_t> card_non_exp(in.cards.size(), 0);
   for (size_t i = 0; i < in.cards.size(); ++i) {
     const auto& c = in.cards[i];
     if (c.integrated) any_integrated = true;
     const uint64_t c_fixed = eff_card_fixed(in.per_card_fixed, c.vram);
     fixed_sum += c_fixed;
+    const uint64_t c_mandatory = c_fixed + per_card_kv;
+    if (per_card_kv > 0 && c_mandatory > c.vram) any_card_kv_overflow = true;
     const double share = vram_sum ? static_cast<double>(c.vram) / static_cast<double>(vram_sum) : 0;
-    const uint64_t c_onetime = static_cast<uint64_t>(std::llround(share * static_cast<double>(r.one_time)));
+    const uint64_t c_onetime = static_cast<uint64_t>(std::llround(share * static_cast<double>(spread_onetime)));
     const int64_t space =
-        static_cast<int64_t>(c.vram) - static_cast<int64_t>(c_fixed) - static_cast<int64_t>(c_onetime);
+        static_cast<int64_t>(c.vram) - static_cast<int64_t>(c_mandatory) - static_cast<int64_t>(c_onetime);
     if (space < 0) {
       deficit += -space;
       card_non_exp[i] = c.vram;
       r.expert_vram_per_card.push_back(0);
     } else {
-      card_non_exp[i] = c_fixed + c_onetime;
+      card_non_exp[i] = c_mandatory + c_onetime;
       r.expert_vram_per_card.push_back(static_cast<uint64_t>(space));
       space_total += space;
     }
@@ -281,9 +364,15 @@ Result compute(const Inputs& in) {
   }
   if (space_total < 0) space_total = 0;
   std::vector<uint64_t> card_caps = r.expert_vram_per_card;
-  if (vram_sum < fixed_sum + r.one_time) {
-    r.notes.push_back("the dense weights, KV and fixed shares do not fit in VRAM at this context");
+  if (any_card_kv_overflow || vram_sum < fixed_sum + r.one_time) {
+    if (any_card_kv_overflow) {
+      r.notes.push_back("at least one TP+EP card cannot fit its per-GPU fixed reserve and replicated KV/indexer at this context");
+    } else {
+      r.notes.push_back("the dense weights, KV and fixed shares do not fit in VRAM at this context");
+    }
     space_total = 0;
+    std::fill(r.expert_vram_per_card.begin(), r.expert_vram_per_card.end(), 0ULL);
+    std::fill(card_caps.begin(), card_caps.end(), 0ULL);
   } else {
     const uint64_t max_exp = vram_sum - fixed_sum - r.one_time;
     if (static_cast<uint64_t>(space_total) > max_exp) space_total = static_cast<int64_t>(max_exp);
@@ -418,7 +507,8 @@ Result compute(const Inputs& in) {
 
   r.vram_fraction = in.routed_expert ? static_cast<double>(r.expert_vram) / static_cast<double>(in.routed_expert) : 1;
   r.hit = r.vram_fraction >= 1 ? 1.0 : interp(in.hit_curve, r.vram_fraction);
-  const double b_e = static_cast<double>(in.n_layer) * in.n_expert_used * in.expert_avg;  // routed bytes per token, T=1
+  const int n_moe = in.n_moe_layer > 0 ? in.n_moe_layer : in.n_layer;
+  const double b_e = static_cast<double>(n_moe) * in.n_expert_used * in.expert_avg;  // routed bytes per token, T=1
   if (in.bw_hbm > 0) {
     r.t_dense_ms = static_cast<double>(in.dense) / (in.bw_hbm * 1e9) * 1e3;
     r.t_hit_ms = r.hit * b_e / (in.bw_hbm * 1e9) * 1e3;
@@ -432,21 +522,36 @@ Result compute(const Inputs& in) {
 Evaluation evaluate(const Inputs& in, const Candidate& c) {
   Evaluation e;
   const uint64_t req = static_cast<uint64_t>(std::max(in.requests, 1));
-  const uint64_t kv = kv_size(in, c.kv_ctx > 0 ? c.kv_ctx : in.ctx);
+  const bool include_mtp_kv = (c.mtp != MtpMode::Off);
+  const int eff_ctx = c.kv_ctx > 0 ? c.kv_ctx : in.ctx;
+  const uint64_t kv = kv_size(in, eff_ctx, include_mtp_kv);
   const uint64_t mtp = c.mtp == MtpMode::Body ? in.mtp_bytes : c.mtp == MtpMode::HeadOnly ? in.mtp_head_bytes : 0;
+  const uint64_t state = in.state_bytes * req;
+  const uint64_t kv_out = c.kv_ram + c.kv_ssd, state_out = c.state_ram + c.state_ssd;
+  const uint64_t kv_vram = kv - std::min(kv, kv_out);
+  const uint64_t per_card_kv =
+      (in.tp_ep && in.cards.size() > 1)
+          ? ((kv_vram + static_cast<uint64_t>(in.cards.size()) - 1ULL) / static_cast<uint64_t>(in.cards.size()))
+          : 0ULL;
   uint64_t fixed_sum = 0;
   bool any_integrated = false;
   bool all_integrated = !in.cards.empty();
+  bool tp_ep_card_overflow = false;
+  uint64_t tp_ep_card_over_bytes = 0;
   for (const auto& k : in.cards) {
     e.vram_have += k.vram;
-    fixed_sum += eff_card_fixed(in.per_card_fixed, k.vram);
+    const uint64_t c_fixed = eff_card_fixed(in.per_card_fixed, k.vram);
+    fixed_sum += c_fixed;
+    if (per_card_kv > 0 && c_fixed + per_card_kv > k.vram) {
+      tp_ep_card_overflow = true;
+      tp_ep_card_over_bytes = std::max(tp_ep_card_over_bytes, (c_fixed + per_card_kv) - k.vram);
+    }
     if (k.integrated) any_integrated = true;
     else all_integrated = false;
   }
-  const uint64_t state = in.state_bytes * req;
-  const uint64_t kv_out = c.kv_ram + c.kv_ssd, state_out = c.state_ram + c.state_ssd;
-  const uint64_t one_time_vram = in.dense + mtp + kv - std::min(kv, kv_out) +
+  const uint64_t one_time_vram = in.dense + mtp + kv_vram +
                                  state - std::min(state, state_out) + c.ple_vram + in.workspace_bytes;
+  const uint64_t spread_onetime_vram = (per_card_kv > 0 && one_time_vram >= kv_vram) ? (one_time_vram - kv_vram) : one_time_vram;
   e.vram_need = fixed_sum + one_time_vram + c.expert_vram;
   const uint64_t ram_res = eff_ram_reserve(in);
   const uint64_t usable_ram = eff_usable_ram(in, ram_res);
@@ -463,14 +568,15 @@ Evaluation evaluate(const Inputs& in, const Candidate& c) {
       for (size_t i = 0; i < in.cards.size(); ++i) {
         const auto& k = in.cards[i];
         const uint64_t c_fixed = eff_card_fixed(in.per_card_fixed, k.vram);
+        const uint64_t c_mandatory = c_fixed + per_card_kv;
         const double share = e.vram_have ? static_cast<double>(k.vram) / static_cast<double>(e.vram_have) : 0.0;
-        const uint64_t c_onetime = static_cast<uint64_t>(std::llround(share * static_cast<double>(one_time_vram)));
-        const int64_t space = static_cast<int64_t>(k.vram) - static_cast<int64_t>(c_fixed) - static_cast<int64_t>(c_onetime);
+        const uint64_t c_onetime = static_cast<uint64_t>(std::llround(share * static_cast<double>(spread_onetime_vram)));
+        const int64_t space = static_cast<int64_t>(k.vram) - static_cast<int64_t>(c_mandatory) - static_cast<int64_t>(c_onetime);
         if (space < 0) {
           deficit += -space;
           card_non_exp[i] = k.vram;
         } else {
-          card_non_exp[i] = c_fixed + c_onetime;
+          card_non_exp[i] = c_mandatory + c_onetime;
           card_space[i] = static_cast<uint64_t>(space);
           space_total += space;
         }
@@ -538,6 +644,10 @@ Evaluation evaluate(const Inputs& in, const Candidate& c) {
   if (c.ple_vram + c.ple_ram > in.ple_table) e.notes.push_back("PLE shares exceed the table");
   if (kv_out > kv) e.notes.push_back("KV tier shares exceed the KV");
   if (state_out > state) e.notes.push_back("state tier shares exceed the state");
+  if (tp_ep_card_overflow) {
+    e.notes.push_back("TP+EP per-card fixed + replicated KV exceeds smallest GPU VRAM by " +
+                      std::to_string((tp_ep_card_over_bytes + 999999ULL) / 1000000ULL) + " MB");
+  }
   e.fits = e.vram_need <= e.vram_have && e.ram_need <= e.ram_have && e.notes.empty();
   if (e.vram_need > e.vram_have) e.notes.push_back("VRAM over by " + std::to_string((e.vram_need - e.vram_have) / 1000000) + " MB");
   if (e.ram_need > e.ram_have) e.notes.push_back("RAM over by " + std::to_string((e.ram_need - e.ram_have) / 1000000) + " MB");
@@ -553,7 +663,8 @@ Evaluation evaluate(const Inputs& in, const Candidate& c) {
              ((c.expert_ram || c.ple_ram || c.kv_ram || c.state_ram) ? "VR" : "V");
   const double f = in.routed_expert ? static_cast<double>(c.expert_vram) / static_cast<double>(in.routed_expert) : 1.0;
   e.hit = f >= 1 ? 1.0 : interp(in.hit_curve, f);
-  const double b_e = static_cast<double>(in.n_layer) * in.n_expert_used * in.expert_avg;
+  const int n_moe = in.n_moe_layer > 0 ? in.n_moe_layer : in.n_layer;
+  const double b_e = static_cast<double>(n_moe) * in.n_expert_used * in.expert_avg;
   const uint64_t nonres = in.routed_expert - std::min(in.routed_expert, c.expert_vram);
   const double ssd_share = nonres ? static_cast<double>(e.ssd_expert) / static_cast<double>(nonres) : 0.0;
   e.ssd_expert_bytes_per_token = (1 - e.hit) * b_e * ssd_share;
@@ -634,11 +745,27 @@ std::vector<StartupCandidate> startup_candidates(const Inputs& in, const BranchI
       empty.mtp = variant == 2 ? MtpMode::Off : MtpMode::Body;
       empty.kv_ctx = 1;
       const Evaluation minimal = evaluate(sub, empty);
-      const uint64_t each_token = sub.kv_bytes_per_token * static_cast<uint64_t>(sub.requests);
+      const uint64_t each_token =
+          eff_kv_per_token(sub, empty.mtp != MtpMode::Off) * static_cast<uint64_t>(sub.requests);
       const uint64_t page = static_cast<uint64_t>(sub.kv_page);
       const uint64_t held = minimal.vram_need - each_token * page;
       const uint64_t free = minimal.vram_have > held ? minimal.vram_have - held : 0;
-      const uint64_t cap = std::min<uint64_t>((free / each_token / page) * page, static_cast<uint64_t>(std::numeric_limits<int>::max()));
+      uint64_t cap =
+          each_token > 0
+              ? std::min<uint64_t>((free / each_token / page) * page, static_cast<uint64_t>(std::numeric_limits<int>::max()))
+              : static_cast<uint64_t>(std::numeric_limits<int>::max());
+      if (sub.tp_ep && sub.cards.size() > 1) {
+        const uint64_t each_card_token =
+            eff_per_card_kv_per_token(sub, empty.mtp != MtpMode::Off) * static_cast<uint64_t>(sub.requests);
+        if (each_card_token > 0) {
+          for (const auto& card : sub.cards) {
+            const uint64_t c_fixed = eff_card_fixed(sub.per_card_fixed, card.vram);
+            const uint64_t c_free = card.vram > c_fixed ? (card.vram - c_fixed) : 0ULL;
+            const uint64_t c_cap = (c_free / each_card_token / page) * page;
+            cap = std::min(cap, c_cap);
+          }
+        }
+      }
       const int limit = static_cast<int>(cap);
       const int ctx = std::min(sub.ctx, limit);
       if (ctx < 1) {
@@ -653,7 +780,11 @@ std::vector<StartupCandidate> startup_candidates(const Inputs& in, const BranchI
       }
       Inputs bounded = sub;
       bounded.ctx = ctx;
-      if (variant == 2) bounded.mtp_bytes = 0;
+      if (variant == 2) {
+        bounded.mtp_bytes = 0;
+        bounded.mtp_kv_bytes_per_token = 0;
+        bounded.mtp_kv_ix_bytes_per_token = 0;
+      }
       const auto reference = candidates(bounded);
       Candidate c = reference[variant == 1 ? 1u : 0u];
       c.mtp = empty.mtp;
@@ -728,6 +859,8 @@ std::vector<Candidate> candidates(const Inputs& in) {
   Inputs in_nomtp = in;
   in_nomtp.mtp_bytes = 0;
   in_nomtp.mtp_head_bytes = 0;
+  in_nomtp.mtp_kv_bytes_per_token = 0;
+  in_nomtp.mtp_kv_ix_bytes_per_token = 0;
   const Result r_nomtp = compute(in_nomtp);
   Candidate c;  // recompute whole budget with drafter disabled so VRAM deficits and APU unified RAM stay consistent
   c.name = "MTP off";
@@ -759,7 +892,7 @@ void print(const Inputs& in, const Result& r) {
   for (const auto& c : in.cards) std::printf(" [%s %.1f GB]", c.label.c_str(), gb(c.vram));
   std::printf("   RAM %.1f GB (reserve %.1f GB [assumption])   context %d\n", gb(in.ram_total), gb(in.ram_reserved), in.ctx);
   std::printf("  one-time VRAM %.2f GB = dense %.2f + MTP %.2f + KV %.2f (%.1f KB/token) + GDN state %.3f + extra workspace %.3f\n", gb(r.one_time),
-              gb(in.dense), gb(in.mtp_bytes), gb(r.kv), static_cast<double>(in.kv_bytes_per_token) / 1e3, gb(in.state_bytes), gb(in.workspace_bytes));
+              gb(in.dense), gb(in.mtp_bytes), gb(r.kv), static_cast<double>(eff_kv_per_token(in, true)) / 1e3, gb(in.state_bytes), gb(in.workspace_bytes));
   std::printf("  fixed per card %.2f GB [assumption]; token_embd %.2f GB kept in RAM\n", gb(in.per_card_fixed), gb(in.token_embd));
   std::printf("  routed experts %.2f GB: VRAM %.2f (%.1f %%) / RAM %.2f / SSD %.2f   PLE %.2f GB: RAM %.2f / SSD %.2f\n",
               gb(in.routed_expert), gb(r.expert_vram), 100 * r.vram_fraction, gb(r.expert_ram), gb(r.expert_ssd),

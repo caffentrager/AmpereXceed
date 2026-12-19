@@ -1,11 +1,13 @@
 #pragma once
 // Memory capacity ledger and analytical per-window bandwidth floor across VRAM, host RAM, and SSD tiers.
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/error.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
 
@@ -20,10 +22,15 @@ struct Card {
 struct Inputs {
   // model
   uint64_t dense = 0, routed_expert = 0, ple_table = 0, token_embd = 0;
-  double expert_avg = 0;            // bytes of one expert (gate+up+down)
-  int n_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
-  uint64_t kv_bytes_per_token = 0;  // fp16 KV + indexer keys, from ledger v2 (state_bytes below)
-  uint64_t state_bytes = 0;         // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
+  double expert_avg = 0;            // bytes of one expert (gate+up+down, or up+down for ungated MoE)
+  int n_layer = 0, n_moe_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
+  uint64_t kv_bytes_per_token = 0;         // base single-copy KV + indexer keys per token (excl. MTP extra KV)
+  uint64_t kv_ix_bytes_per_token = 0;      // replicated indexer portion of kv_bytes_per_token (for TP+EP scaling)
+  uint64_t mtp_kv_bytes_per_token = 0;     // additional per-token KV + indexer keys when MTP is enabled (e.g. Mistral 5 +1 MQA layer)
+  uint64_t mtp_kv_ix_bytes_per_token = 0;  // replicated indexer portion of mtp_kv_bytes_per_token (for TP+EP scaling)
+  int kv_heads = 0;                        // KV heads per QSA/MQA layer (for TP+EP KV sharding vs replication)
+  bool tp_ep = false;                      // true when multi-GPU cards run TP+EP (replicates indexer & unsharded MQA KV per card)
+  uint64_t state_bytes = 0;                // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
   int requests = 1;                 // concurrent requests the KV and state are counted for
   // machine
   std::vector<Card> cards;
@@ -132,11 +139,47 @@ enum class IndexerStore : uint8_t {
 struct StateShape {
   int n_qsa = 0, n_gdn = 0, kv_heads = 0, key_len = 0, value_len = 0, ix_dim = 0, ix_ratio = 4;
   int v_heads = 0, kd = 0, vd = 0, k_heads = 0, conv_dim = 0, conv_hist = 3, hch = 0, ple_slots = 9;
+  bool ix_matches_kv_dtype = false;  // Mistral 5 stores indexer keys in KV dtype (F16/F32) instead of PooledF32
+  bool has_ix_ring = true;           // false on Mistral 5 (unpooled per-token indexer, zero ring scratch)
   // activations of one window row (the engine's per-row buffers: HC streams, GDN / QSA / MoE scratch, routed cells)
   uint64_t act_floats_per_row = 0;
   int vocab = 0;             // logits per row
 };
 StateShape state_shape(const model::ModelBinding& mb);
+
+// Shared per-architecture KV precision capability check (planner, CLI, and GPU backends).
+inline bool arch_supports_kv_mode(model::ArchKind arch, KvMode m) {
+  if (arch == model::ArchKind::Mistral5) {
+    return m == KvMode::F16 || m == KvMode::F32;
+  }
+  return true;
+}
+
+inline void validate_arch_kv_mode(model::ArchKind arch, KvMode m, const char* where = "plan") {
+  if (!arch_supports_kv_mode(arch, m)) {
+    fail("{}: --kv {} is not supported on mistral5 models (supported: f16, f32)", where, kv_mode_name(m));
+  }
+}
+
+// Bounded tiled DSA workspace sizing shared between Mistral5Engine pre-allocation and VRAM budget planner.
+struct Mistral5DsaWsShape {
+  int tile_rows = 0;
+  uint64_t scores_bytes = 0;
+  uint64_t topk_bytes = 0;
+  uint64_t total_bytes() const { return scores_bytes + topk_bytes; }
+};
+
+inline Mistral5DsaWsShape mistral5_dsa_ws_shape(int max_context, int buf_rows, int idx_topk) {
+  Mistral5DsaWsShape s{};
+  if (max_context <= idx_topk || buf_rows <= 0 || idx_topk <= 0) return s;
+  constexpr uint64_t kMaxScoresBytes = 64ULL << 20;  // 64 MiB cap per rank (tiled across rows)
+  const uint64_t row_bytes = static_cast<uint64_t>(max_context) * sizeof(float);
+  const int cap_rows = std::max(1, static_cast<int>(kMaxScoresBytes / std::max<uint64_t>(row_bytes, 1ULL)));
+  s.tile_rows = std::min(buf_rows, cap_rows);
+  s.scores_bytes = static_cast<uint64_t>(s.tile_rows) * row_bytes;
+  s.topk_bytes = static_cast<uint64_t>(buf_rows) * static_cast<uint64_t>(idx_topk) * sizeof(int32_t);
+  return s;
+}
 
 struct StateConfig {
   int ctx = 4096;              // positions per request
@@ -145,6 +188,7 @@ struct StateConfig {
   int kv_k_bytes = 2, kv_v_bytes = 2;  // KV element sizes in bytes: 2 = fp16 (default), 4 = fp32 (exact mode / K of k32), 0 = sub-byte Q4
   int kv_group_scale_bytes = 0;  // scale bytes per 64 K or V values (int8: 2, q4: 4)
   std::optional<KvMode> kv_mode;  // exact mode when set (supports sub-byte KvMode::Q4)
+  int extra_qsa_layers = 0;      // additional MQA/QSA KV+indexer layers (e.g. +1 for active Mistral 5 MTP sidecar)
   void set_kv(KvMode m) {
     kv_mode = m;
     kv_k_bytes = vx::kv_k_bytes(m);
@@ -192,6 +236,57 @@ struct StateBytes {
   int max_requests(uint64_t budget) const;
 };
 StateBytes state_bytes(const StateShape& s, const StateConfig& c);
+
+// Indexer bytes per token matching state_bytes() (used by both per-GPU VRAM planner and multi-GPU TP+EP ledger).
+inline uint64_t state_indexer_bytes_per_token(const StateShape& s, const StateConfig& c) {
+  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0) + std::max(c.extra_qsa_layers, 0));
+  const uint64_t ix_ratio = static_cast<uint64_t>(std::max(s.ix_ratio, 1));
+  if (s.ix_matches_kv_dtype) {
+    const uint64_t ix_eb =
+        ((c.kv_mode.has_value() && *c.kv_mode == KvMode::F32) || (!c.kv_mode.has_value() && c.kv_k_bytes >= 4)) ? 4ULL : 2ULL;
+    return q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * ix_eb;
+  }
+  return c.indexer == IndexerStore::PooledF32 ? (q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio)
+                                              : (q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2);
+}
+
+// Per-GPU KV + indexer bytes per token across `n_gpus` GPUs (PP: 1x; TP+EP: KV sharded across min(K, kv_heads), indexer replicated).
+inline uint64_t per_gpu_kv_bytes_per_token(const StateShape& s, const StateConfig& c,
+                                           bool tp_ep, size_t n_gpus) {
+  const StateBytes sb = state_bytes(s, c);
+  if (!tp_ep || n_gpus <= 1) return sb.kv_per_token;
+  const uint64_t K = static_cast<uint64_t>(n_gpus);
+  const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, s.kv_heads)));
+  const uint64_t ix_tok = std::min(state_indexer_bytes_per_token(s, c), sb.kv_per_token);
+  const uint64_t kv_only_tok = sb.kv_per_token - ix_tok;
+  return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
+}
+
+// Populate base KV, separate MTP extra KV (excluded by MTP-off candidates), indexer share, and TP+EP flag on Ledger Inputs.
+inline void set_ledger_kv_policy(Inputs& in, const model::ModelBinding& mb, KvMode km,
+                                 bool mistral5_mtp_active, bool tp_ep) {
+  const StateShape ss = state_shape(mb);
+  StateConfig kc_base;
+  kc_base.set_kv(km);
+  const StateBytes sb_base = state_bytes(ss, kc_base);
+  in.kv_bytes_per_token = sb_base.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc_base), sb_base.kv_per_token);
+  in.kv_heads = ss.kv_heads;
+  in.tp_ep = tp_ep;
+  if (mb.hp.is_mistral5() && mistral5_mtp_active) {
+    StateConfig kc_mtp = kc_base;
+    kc_mtp.extra_qsa_layers = 1;
+    const StateBytes sb_mtp = state_bytes(ss, kc_mtp);
+    const uint64_t ix_mtp = std::min(state_indexer_bytes_per_token(ss, kc_mtp), sb_mtp.kv_per_token);
+    in.mtp_kv_bytes_per_token =
+        sb_mtp.kv_per_token > sb_base.kv_per_token ? (sb_mtp.kv_per_token - sb_base.kv_per_token) : 0ULL;
+    in.mtp_kv_ix_bytes_per_token =
+        ix_mtp > in.kv_ix_bytes_per_token ? (ix_mtp - in.kv_ix_bytes_per_token) : 0ULL;
+  } else {
+    in.mtp_kv_bytes_per_token = 0ULL;
+    in.mtp_kv_ix_bytes_per_token = 0ULL;
+  }
+}
 
 // Prefill workspace model (StateConfig::prefill_workspace):
 //   buffers * largest non-resident expert range of a single layer (~1.14-1.18 GB at long chunks, less at short ones)

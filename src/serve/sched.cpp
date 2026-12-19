@@ -2860,49 +2860,61 @@ void Scheduler::decode_window_sync() {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      static const bool d2_batch_on = [] {
-        const char* s = std::getenv("VX_DFLASH2_MODEL");
-        return s && *s;
-      }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : -1;
+    int need = 1;
+    if (c_.reproducible) {
+      // Batch invariance: keep each request's decode/speculation mode independent of concurrent batch size m.
+      // Stochastic requests (T > 0) always stay on plain 1-token decode (Draw::Plain vs Draw::Draft Philox stream),
+      // while greedy requests keep a fixed draft budget clamped only by the server row cap.
+      const int64_t want = r->g.sampler.greedy()
+                               ? (1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes)))
+                               : 1;
+      need = static_cast<int>(std::min<int64_t>(want, static_cast<int64_t>(rows)));
+      if (used + need > rows) break;
+    } else {
+      int fair = (rows - used) / (m - i);
+      if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
+        const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+        const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+        const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+        const double f_res = b_.info().expert_residency;
+        static const bool d2_batch_on = [] {
+          const char* s = std::getenv("VX_DFLASH2_MODEL");
+          return s && *s;
         }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
-        // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
-        // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
-        const bool tp_ep = b_.info().tp_ep;
-        const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
-        const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
-        const int def_f8 = d2_batch_on ? 8 : 2;
-        const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
-        const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
-        const int f8 = env_f8 >= 0 ? env_f8 : def_f8;
-        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
+        if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+          static const int env_f2 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M2");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          static const int env_f4 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M4");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          static const int env_f8 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M8");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
+          // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
+          // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
+          const bool tp_ep = b_.info().tp_ep;
+          const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
+          const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
+          const int def_f8 = d2_batch_on ? 8 : 2;
+          const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
+          const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
+          const int f8 = env_f8 >= 0 ? env_f8 : def_f8;
+          const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
+          if (cap > 0) fair = std::min(fair, cap);
+        } else if (m >= 3) {
+          const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                                (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+          fair = allow_d1 ? std::min(fair, 2) : 1;
+        }
       }
+      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+      need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     }
-    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
-    int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
     if (check_kv) {
       int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
@@ -2910,6 +2922,9 @@ void Scheduler::decode_window_sync() {
         int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
         if (backend_faulted_) return;
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
+        if (c_.reproducible && need > 1 && need_p > avail_p) {
+          if (used > 0) break;
+        }
         while (need > 1 && need_p > avail_p) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
@@ -3046,49 +3061,58 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      static const bool d2_batch_on = [] {
-        const char* s = std::getenv("VX_DFLASH2_MODEL");
-        return s && *s;
-      }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : -1;
+    int need = 1;
+    if (c_.reproducible) {
+      const int64_t want = r->g.sampler.greedy()
+                               ? (1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes)))
+                               : 1;
+      need = static_cast<int>(std::min<int64_t>(want, static_cast<int64_t>(rows)));
+      if (used + need > rows) break;
+    } else {
+      int fair = (rows - used) / (m - i);
+      if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
+        const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+        const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+        const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+        const double f_res = b_.info().expert_residency;
+        static const bool d2_batch_on = [] {
+          const char* s = std::getenv("VX_DFLASH2_MODEL");
+          return s && *s;
         }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
-        // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
-        // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
-        const bool tp_ep = b_.info().tp_ep;
-        const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
-        const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
-        const int def_f8 = d2_batch_on ? 8 : 2;
-        const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
-        const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
-        const int f8 = env_f8 >= 0 ? env_f8 : def_f8;
-        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
+        if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+          static const int env_f2 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M2");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          static const int env_f4 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M4");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          static const int env_f8 = [] {
+            const char* s = std::getenv("VX_TPEP_FAIR_M8");
+            return (s && *s) ? std::atoi(s) : -1;
+          }();
+          // Single-GPU R>16 switches from fused tc2_16816+hc3 decode to pf_gemm_hilo tiles (~50 ms/win),
+          // which benefits m>=5 (N=8/16) but regresses m=2/4 where R=16 already saturates E[tau].
+          // Multi-GPU TP+EP keeps full R=32/64 expansion at m=2/4 to amortize inter-GPU sync.
+          const bool tp_ep = b_.info().tp_ep;
+          const int def_f2 = d2_batch_on ? ((tp_ep && rows >= 32) ? 16 : 8) : 4;
+          const int def_f4 = d2_batch_on ? ((tp_ep && rows >= 64) ? 16 : ((tp_ep && rows >= 48) ? 12 : (tp_ep ? 8 : 4))) : 4;
+          const int def_f8 = d2_batch_on ? 8 : 2;
+          const int f2 = env_f2 >= 0 ? env_f2 : def_f2;
+          const int f4 = env_f4 >= 0 ? env_f4 : def_f4;
+          const int f8 = env_f8 >= 0 ? env_f8 : def_f8;
+          const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
+          if (cap > 0) fair = std::min(fair, cap);
+        } else if (m >= 3) {
+          const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                                (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+          fair = allow_d1 ? std::min(fair, 2) : 1;
+        }
       }
+      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+      need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     }
-    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
-    int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
     if (check_kv) {
       int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));

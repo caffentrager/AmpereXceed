@@ -225,9 +225,11 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
 // drafted child equal to the row's argmax is accepted, else the first drafted child (node order) that is in the row's
 // top 20 with exp(z'(t) - z'max) >= R; with no such child the argmax is the final token. zrow(v) = node v's row logits
 // after the request's mask and penalties (T = 1). AcceptResult::rejections counts the relaxed acceptances (drafts that
-// were not the argmax) here.
+// were not the argmax) here. If `is_protected` is provided, tokens for which it returns true are never accepted via
+// relaxed matching over a different argmax AND never overridden when they are the true argmax.
 AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<float>(int32_t node)>& zrow, double R,
-                            std::optional<bool> mtp3_runner_up_override = std::nullopt);
+                            std::optional<bool> mtp3_runner_up_override = std::nullopt,
+                            const std::function<bool(int32_t)>& is_protected = {});
 
 // q-only pruning (rule 2b): keep tokens with q(t) >= ratio * max q, renormalised.
 Dist prune_min_p(const Dist& q, float ratio);

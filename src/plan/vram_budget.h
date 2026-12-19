@@ -171,6 +171,7 @@ struct ModelVramPlanOptions {
   KvMode explicit_kv_mode = KvMode::F16;
   bool kv_explicit = false;
   bool allow_dflash2 = false;
+  bool mistral5_mtp_active = false;  // true when Mistral 5 sidecar MTP GGUF is active (+1 MQA/DSA KV+indexer layer)
   std::optional<bool> prefer_en_vocab{};
   spec::dflash2::MtpDrafterKind mtp_drafter_kind = spec::dflash2::MtpDrafterKind::None;
   uint64_t external_mtp_bytes = 0;  // estimated body bytes when DMTP attaches via external .vxd/.gguf MTP drafter
@@ -200,7 +201,17 @@ struct ModelVramPlanResult {
   bool pf_bufs_explicit = false;
   bool dense_rq_explicit = false;
   bool head_rq_explicit = false;
+  bool mistral5_mtp_active = false;
 };
+
+// Shared Mistral 5 sidecar MTP activation check matching Mistral5Engine::init()
+// (false on --no-drafter / --draft 0 / --drafter none|off / missing or non-mistral5_mtp sidecar).
+bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
+                                 const model::ModelBinding& mb,
+                                 bool draft_allowed,
+                                 bool has_drafter_opt = false,
+                                 std::string_view drafter_opt = {},
+                                 bool allow_auto_drafter = true);
 
 // Core unified model-level planner used directly by gpu_backend and via the cards overload by vx plan / vx plan --notice.
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,

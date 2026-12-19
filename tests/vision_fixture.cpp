@@ -601,6 +601,42 @@ void test_vit_encoder_and_serving() {
         "completions logprobs returned");
 
   sched.stop();
+
+  // 3. BOS prepending (`add_bos = true`) shifts vision_spans token_offset identically to inserted BOS token
+  {
+    auto vd_bos = make_vision_vocab();
+    const int32_t bos_id = static_cast<int32_t>(vd_bos.tokens.size());
+    vd_bos.tokens.emplace_back("<s>");
+    vd_bos.types.push_back(vx::serve::kTokControl);
+    vd_bos.bos = bos_id;
+    vd_bos.add_bos = true;
+    vx::serve::Tokenizer tok_bos(vd_bos);
+    vx::serve::ChatTemplate tmpl_bos(vd_bos.chat_template, "", "<|im_end|>");
+    VisionMockBackend backend_bos(tok_bos.n_vocab(), vd_bos.eos, enc);
+    vx::serve::SchedConfig sc_bos;
+    sc_bos.park_slots = 0;
+    sc_bos.max_snapshots = 0;
+    vx::serve::Scheduler sched_bos(backend_bos, sc_bos);
+    vx::serve::Api api_bos(sched_bos, tok_bos, &tmpl_bos, nullptr, ac);
+
+    const auto rep_bos = api_bos.chat(req1.dump());
+    check(rep_bos.reply.status == 200, "Vision + add_bos multimodal chat 200");
+    check(backend_bos.seen_spans.size() == 1 && backend_bos.seen_spans[0].size() == 1,
+          "Vision + add_bos delivered VisionSpan");
+    const auto& sp_bos = backend_bos.seen_spans[0][0];
+    const auto& p_bos = backend_bos.seen_prompts[0];
+    check(!p_bos.empty() && p_bos[0] == bos_id, "Vision + add_bos prepended BOS token at index 0");
+    check(sp_bos.token_offset == sp1.token_offset + 1, "Vision + add_bos shifted VisionSpan token_offset by +1");
+    check(p_bos[static_cast<size_t>(sp_bos.token_offset - 1)] == vis_start,
+          "Vision + add_bos: <|vision_start|> aligns at shifted token_offset - 1");
+    for (int i = 0; i < sp_bos.n_tokens; ++i) {
+      check(p_bos[static_cast<size_t>(sp_bos.token_offset + i)] == img_pad,
+            "Vision + add_bos: shifted span covers exact <|image_pad|> tokens");
+    }
+    check(p_bos[static_cast<size_t>(sp_bos.token_offset + sp_bos.n_tokens)] == vis_end,
+          "Vision + add_bos: <|vision_end|> aligns at shifted token_offset + n_tokens");
+    sched_bos.stop();
+  }
 }
 
 }  // namespace

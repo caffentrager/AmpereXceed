@@ -539,7 +539,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   if (!a.pos.empty() || a.has("model")) {
     const std::string mpath = !a.pos.empty() ? a.pos[0] : a.get("model");
     m.mf.emplace(gguf::ModelFiles::open(utf8_path(mpath)));
-    m.mb.emplace(model::bind_qwen4exp(*m.mf));
+    m.mb.emplace(model::bind_model(*m.mf));
     v = load_vocab_gguf(*m.mf);
   } else if (a.has("tok-dir")) {
     if (need_model) fail("this backend needs the model file (give the .gguf path)");
@@ -575,7 +575,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 
 std::vector<int32_t> end_tokens(const Tokenizer& t) {
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
     if (int32_t id = t.find(s); id >= 0) e.push_back(id);
   if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
   return e;
@@ -1115,7 +1115,16 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   std::string def_model_id = c.model_id;
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
-    if (hp.n_embd == 2048 && hp.n_layer == 40) {
+    if (hp.is_mistral5()) {
+      def_model_id = (hp.n_embd == 3072 && hp.n_layer == 40) ? "mistral5-nano-95b" : "mistral5";
+      if (hp.n_embd == 3072 && hp.n_layer == 40) c.model_meta.parameter_size = "95B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
+    } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
     } else if (hp.n_embd == 2560 && hp.n_layer == 48) {
@@ -1195,6 +1204,27 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   return c;
 }
 
+plan::StateBytes notice_state_bytes(const model::ModelBinding& mb, KvMode km, int ctx,
+                                    bool m5_mtp_active, bool tp_ep, size_t n_cards) {
+  plan::StateConfig sc;
+  sc.ctx = ctx;
+  sc.set_kv(km);
+  sc.extra_qsa_layers = (mb.hp.is_mistral5() && m5_mtp_active) ? 1 : 0;
+  const auto st_sh = plan::state_shape(mb);
+  plan::StateBytes sb = plan::state_bytes(st_sh, sc);
+  if (tp_ep && n_cards > 1) {
+    const uint64_t kv_tok =
+        static_cast<uint64_t>(n_cards) * plan::per_gpu_kv_bytes_per_token(st_sh, sc, true, n_cards);
+    const uint64_t kv_pg = static_cast<uint64_t>(std::max(sc.kv_page, 1));
+    const uint64_t pages = (static_cast<uint64_t>(std::max(sc.ctx, 0)) + kv_pg - 1) / kv_pg;
+    const uint64_t kv_req = kv_tok * pages * kv_pg;
+    sb.per_request = (sb.per_request - sb.kv_per_request) + kv_req;
+    sb.kv_per_request = kv_req;
+    sb.kv_per_token = kv_tok;
+  }
+  return sb;
+}
+
 plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& a, const BackendInfo* bi) {
   plan::Inputs in;
   const std::string fallback_mode = (bi && !bi->mode.empty() && bi->mode != "mock") ? bi->mode : "default";
@@ -1202,12 +1232,24 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
       kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt,
                                 fallback_mode);
   const KvMode km = (bi && bi->kv_mode.has_value()) ? *bi->kv_mode : resolve_cli_kv_mode(a, mode_str);
+  bool m5_mtp = false;
   if (m.mb) {
     in = plan::inputs_from_model(*m.mb, km);
-    plan::StateConfig kc;
-    kc.set_kv(km);
-    const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
-    if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
+    if (m.mb->hp.is_mistral5()) {
+      if (bi) {
+        m5_mtp = bi->drafter;
+      } else if (m.mf) {
+        const bool no_dr = a.has("no-drafter");
+        const std::string ds = a.get("draft", "");
+        const bool has_dr = a.has("drafter");
+        const std::string drs = a.get("drafter", "");
+        m5_mtp = plan::resolve_mistral5_mtp_active(
+            *m.mf, *m.mb,
+            plan::parse_cli_draft_allowed(no_dr, a.has("draft") ? std::optional<std::string_view>(ds) : std::nullopt),
+            has_dr, drs, !a.has("arm"));
+      }
+    }
+    plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, bi ? bi->tp_ep : false);
     if (bi && bi->dense_rq_savings_bytes > 0) {
       in.dense = (in.dense > bi->dense_rq_savings_bytes) ? (in.dense - bi->dense_rq_savings_bytes) : 0ULL;
     }
@@ -1222,6 +1264,12 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
                                         g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
       }
+    }
+    if (m.mb) {
+      const bool eff_tp_ep =
+          (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
+          (m.mb->hp.is_mistral5() && in.cards.size() > 1);
+      plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
     in.ram_total = rp.cg_limit > 0 && rp.cg_limit < p->mem.total ? rp.cg_limit : p->mem.total;
@@ -1259,6 +1307,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   // always hold permanently address-stable pointers into rt->m (never a moved-from stack ModelCtx).
   auto init_rt = std::make_unique<ServeRuntime>();
   load_model(a, init_rt->m, want_gpu);
+  if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
+    plan::validate_mistral5_cli_opts(a.opt, sel);
+  }
   bool cached = false;
   std::optional<probe::Result> pr;
   const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a, gpu) : std::vector<int>{};
@@ -1374,10 +1425,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         ni.mode = backend->info().mode;
         if (cur_rt.m.mb) {
           const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
-          plan::StateConfig sc;
-          sc.ctx = ni.plan_in.ctx;
-          sc.set_kv(km);
-          const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
+          const plan::StateBytes sb = notice_state_bytes(
+              *cur_rt.m.mb, km, ni.plan_in.ctx, backend->info().drafter, ni.plan_in.tp_ep, ni.plan_in.cards.size());
           uint64_t vram = 0;
           for (const auto& c : ni.plan_in.cards) vram += c.vram;
           const uint64_t eff_dense = ni.plan_in.dense;
@@ -1547,10 +1596,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("max-context");
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/arch options/embedded drafter BEFORE tearing down `rt`.
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
+      if (next_rt->m.mb && next_rt->m.mb->hp.is_mistral5()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_mistral5_cli_opts(next_a.opt, next_sel);
+      }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
@@ -1748,12 +1801,22 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     const auto& d = m.tok->data();
     const std::string bos = d.bos >= 0 ? m.tok->token_bytes(d.bos) : "";
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
     static constexpr const char* kFallbackChatMl =
         "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n"
         "{% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}"
         "{% endif %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(kFallbackChatMl, bos, eos);
+    static constexpr const char* kFallbackMistral =
+        "{{- bos_token }}"
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+        "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+        "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+        "{% endif %}"
+        "{% endfor %}";
+    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m, backend.get());
@@ -2238,7 +2301,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   ModelCtx m;
   if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|i8|q4] [--remeasure]");
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
-  m.mb.emplace(model::bind_qwen4exp(*m.mf));
+  m.mb.emplace(model::bind_model(*m.mf));
   bool cached = false;
   const probe::Result pr = probe_cached(a, gpu, &cached, resolve_cli_probe_devices(a, gpu));
   NoticeInput ni;
@@ -2280,6 +2343,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
   KvMode km = rkv.mode;
+  plan::validate_arch_kv_mode(m.mb->hp.arch_kind, km, "vx plan");
   const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
   const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
   const std::string track_off_s = a.get("track-off", "none");
@@ -2319,6 +2383,12 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
       a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
+  bi.tp_ep =
+      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) || (m.mb->hp.is_mistral5() && plan_cards.size() > 1);
+  if (m.mb->hp.is_mistral5()) {
+    bi.drafter = mvp.mistral5_mtp_active;
+    ni.mtp_found = mvp.mistral5_mtp_active;
+  }
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {
     if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
@@ -2362,6 +2432,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (n_plan_cards == 1 && eff_vram > 0 && !a.has("slots") && !a.has("requests") && !a.has("ctx") && !a.has("max-context")) {
     plan::StateConfig kc_pre;
     kc_pre.set_kv(km);
+    kc_pre.extra_qsa_layers = (m.mb->hp.is_mistral5() && mvp.mistral5_mtp_active) ? 1 : 0;
     const plan::StateBytes sb_pre = plan::state_bytes(plan::state_shape(*m.mb), kc_pre);
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
@@ -2385,10 +2456,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (bi.max_context < 2) fail("--ctx {}: expected >= 2", bi.max_context);
   ni.plan_in = plan_inputs(m, &pr, a, &bi);
   ni.backend = &bi;
-  plan::StateConfig sc;
-  sc.ctx = ni.plan_in.ctx;
-  sc.set_kv(km);
-  const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
+  const plan::StateBytes sb = notice_state_bytes(
+      *m.mb, km, ni.plan_in.ctx, mvp.mistral5_mtp_active, ni.plan_in.tp_ep, ni.plan_in.cards.size());
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;
   if (vram > ni.plan_in.dense) ni.max_requests = sb.max_requests((vram - ni.plan_in.dense) / 2);
@@ -2508,6 +2577,13 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
         b.prompt = m.tok->encode(text, true);
       } else {
         b.prompt = m.tok->encode(p, true);
+      }
+      const auto& vd = m.tok->data();
+      const int32_t max_v = (m.mb && m.mb->hp.effective_vocab() > 0)
+                                ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+                                : m.tok->n_vocab();
+      if (vd.add_bos && vd.bos >= 0 && vd.bos < max_v && !b.prompt.empty() && b.prompt.front() != vd.bos) {
+        b.prompt.insert(b.prompt.begin(), vd.bos);
       }
     }
     if (m.trie && (it.contains("json_schema") || it.contains("grammar") || it.value("json_object", false))) {
@@ -2968,7 +3044,12 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   const int n_turns = a.has("turns") ? a.geti("turns", 2) : 0;
   if (n_turns >= 2) {  // conversation reuse: turn t = previous prompt + reply + follow-up, with and without reuse
-    const auto fu = m.tok->encode("<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const auto fu = m.tok->encode(
+        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {
       BenchItem conv = items[i];
@@ -3727,7 +3808,7 @@ int cmd_export_tokenizer(const Args& a) {
   write_all(d / "chat_template.jinja", v.chat_template, true);
   json tj = {{"model", v.model}, {"pre", v.pre}, {"vocab_size", v.tokens.size()}, {"n_merges", v.merges.size()},
              {"special_ids", {{"tokenizer.ggml.eos_token_id", v.eos}, {"tokenizer.ggml.padding_token_id", v.pad}, {"tokenizer.ggml.bos_token_id", v.bos}}},
-             {"add_bos_token", v.add_bos}};
+             {"add_bos_token", v.add_bos}, {"ignore_merges", v.ignore_merges}};
   write_all(d / "tokenizer.json", tj.dump(1));
   std::printf("wrote %s (%zu tokens, %zu merges, template %zu bytes)\n", path_to_utf8(d).c_str(), v.tokens.size(), v.merges.size(), v.chat_template.size());
   return 0;
