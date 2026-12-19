@@ -415,8 +415,8 @@ void test_tekken_tokenizer() {
     check(r2 == "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Hi![/INST][THINK][/THINK]",
           "tekken v15 enable_thinking=false render");
     const std::string r3 = ct.render(msgs, nullptr, true, nlohmann::ordered_json{{"reasoning_effort", "low"}});
-    check(r3 == "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Hi![/INST]",
-          "tekken v15 reasoning_effort render");
+    check(r3 == "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi![/INST]",
+          "tekken v15 reasoning_effort render (official Mistral v15 section order)");
   }
 
   std::error_code ec;

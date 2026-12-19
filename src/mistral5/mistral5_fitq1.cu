@@ -543,7 +543,8 @@ __device__ __forceinline__ void warp_fwht128_in_reg(float& v0, float& v1, float&
 
 __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
     const float* __restrict__ y_in, const uint32_t* __restrict__ out_signs,
-    int R, int M, int ld_in, int ld_out, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int ld_in, int ld_out, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
   const int nblk = M >> 7;
   const int wid = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (wid >= R * nblk) return;
@@ -552,7 +553,10 @@ __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
   const int blk = wid - r * nblk;
   const int col0 = blk * 128 + lane * 4;
 
-  const float4 v = *reinterpret_cast<const float4*>(y_in + static_cast<int64_t>(r) * ld_in + col0);
+  const bool is_s2 = (y_out2 != nullptr && col0 >= split_m);
+  const float* src_p = is_s2 ? (y_out2 + static_cast<int64_t>(r) * ld_out2 + (col0 - split_m))
+                             : (y_in + static_cast<int64_t>(r) * ld_in + col0);
+  const float4 v = *reinterpret_cast<const float4*>(src_p);
   float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
   warp_fwht128_in_reg(v0, v1, v2, v3, lane);
 
@@ -564,7 +568,8 @@ __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
     if ((sw >> (sh + 2)) & 1u) v2 = -v2;
     if ((sw >> (sh + 3)) & 1u) v3 = -v3;
   }
-  float* dst = y_out + static_cast<int64_t>(r) * ld_out + col0;
+  float* dst = is_s2 ? (y_out2 + static_cast<int64_t>(r) * ld_out2 + (col0 - split_m))
+                     : (y_out + static_cast<int64_t>(r) * ld_out + col0);
   if (add_to_y) {
     const float4 cur = *reinterpret_cast<const float4*>(dst);
     *reinterpret_cast<float4*>(dst) = make_float4(cur.x + v0, cur.y + v1, cur.z + v2, cur.w + v3);
@@ -575,7 +580,8 @@ __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
 
 __global__ void __launch_bounds__(256) m5_fitq1_inv_rot_gen_kernel(
     const float* __restrict__ y_in, const uint32_t* __restrict__ out_signs,
-    int R, int M, int ld_in, int ld_out, int rot_out, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int ld_in, int ld_out, int rot_out, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
   extern __shared__ float sm[];
   const int nblk = M / rot_out;
   const int bid = static_cast<int>(blockIdx.x);
@@ -584,14 +590,19 @@ __global__ void __launch_bounds__(256) m5_fitq1_inv_rot_gen_kernel(
   const int r = bid / nblk;
   const int blk = bid - r * nblk;
   const int col0 = blk * rot_out;
+  const bool is_s2 = (y_out2 != nullptr && col0 >= split_m);
+  const float* src_row = is_s2 ? (y_out2 + static_cast<int64_t>(r) * ld_out2 + (col0 - split_m))
+                               : (y_in + static_cast<int64_t>(r) * ld_in + col0);
+  float* dst_row = is_s2 ? (y_out2 + static_cast<int64_t>(r) * ld_out2 + (col0 - split_m))
+                         : (y_out + static_cast<int64_t>(r) * ld_out + col0);
   for (int i = tid; i < rot_out; i += 256) {
-    sm[i] = y_in[static_cast<int64_t>(r) * ld_in + col0 + i];
+    sm[i] = src_row[i];
   }
   __syncthreads();
   cta_fwht_256(sm, rot_out, tid);
   for (int i = tid; i < rot_out; i += 256) {
     const float v = sm[i] * sign_mul(out_signs, col0 + i);
-    float* dst = y_out + static_cast<int64_t>(r) * ld_out + col0 + i;
+    float* dst = dst_row + i;
     *dst = add_to_y ? (*dst + v) : v;
   }
 }
@@ -695,7 +706,8 @@ template <int CODE>
 __global__ void __launch_bounds__(128) m5_fitq1_packed_exact_kernel(
     const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
     float unit, const float* __restrict__ x_rot,
-    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
   using T = CodeTraits<CODE>;
   __shared__ uint32_t sm_tile[4][T::W];
 
@@ -748,7 +760,9 @@ __global__ void __launch_bounds__(128) m5_fitq1_packed_exact_kernel(
       if (i < nr) {
         const float sum = acc[i] + __shfl_xor_sync(0xFFFFFFFFu, acc[i], 1);
         if (half == 0) {
-          float* dst = y_out + static_cast<int64_t>(r0 + i) * ld_y + row;
+          float* dst = (y_out2 != nullptr && row >= split_m)
+                           ? (y_out2 + static_cast<int64_t>(r0 + i) * ld_y2 + (row - split_m))
+                           : (y_out + static_cast<int64_t>(r0 + i) * ld_y + row);
           const float val = sum * sr_u;
           *dst = add_to_y ? (*dst + val) : val;
         }
@@ -762,7 +776,8 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_ks_kernel(
     const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
     float unit, const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
-    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
   using T = CodeTraits<CODE>;
   constexpr int kTrPerCta = 8 / KS;
   __shared__ uint32_t sm_tile[8][T::W];
@@ -826,7 +841,9 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_ks_kernel(
           for (int k = 0; k < KS; ++k) tot += sm_red[sub_tr][k][i][lr];
           const float val = fitq1_epilogue_scale(tot, __ldg(x_sum + r0 + i), T::c256,
                                                  __ldg(x_scale + r0 + i), sr_u);
-          float* dst = y_out + static_cast<int64_t>(r0 + i) * ld_y + row;
+          float* dst = (y_out2 != nullptr && row >= split_m)
+                           ? (y_out2 + static_cast<int64_t>(r0 + i) * ld_y2 + (row - split_m))
+                           : (y_out + static_cast<int64_t>(r0 + i) * ld_y + row);
           *dst = add_to_y ? (*dst + val) : val;
         }
       }
@@ -842,7 +859,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
     const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
     float unit, const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
-    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using T = CodeTraits<CODE>;
   constexpr int kTStride = T::W | 1;
@@ -920,6 +938,11 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
   const float sr_lo = fitq1_f16(__ldg(s_row + out_lo)) * unit;
   const float sr_hi = fitq1_f16(__ldg(s_row + out_hi)) * unit;
 
+  auto dst_ptr = [&](int col_r, int out_r) -> float* {
+    return (y_out2 != nullptr && out_r >= split_m)
+               ? (y_out2 + static_cast<int64_t>(col_r) * ld_y2 + (out_r - split_m))
+               : (y_out + static_cast<int64_t>(col_r) * ld_y + out_r);
+  };
   auto store_ntile = [&](int n_off, const int32_t (&id)[4]) {
     const int c0 = r_base + n_off + 2 * t_id;
     const int c1 = c0 + 1;
@@ -928,8 +951,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
       const int32_t xa = __ldg(x_sum + c0);
       const float v0 = fitq1_epilogue_scale(id[0], xa, T::c256, xs, sr_lo);
       const float v2 = fitq1_epilogue_scale(id[2], xa, T::c256, xs, sr_hi);
-      float* p0 = y_out + static_cast<int64_t>(c0) * ld_y + out_lo;
-      float* p2 = y_out + static_cast<int64_t>(c0) * ld_y + out_hi;
+      float* p0 = dst_ptr(c0, out_lo);
+      float* p2 = dst_ptr(c0, out_hi);
       *p0 = add_to_y ? (*p0 + v0) : v0;
       *p2 = add_to_y ? (*p2 + v2) : v2;
     }
@@ -938,8 +961,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
       const int32_t xa = __ldg(x_sum + c1);
       const float v1 = fitq1_epilogue_scale(id[1], xa, T::c256, xs, sr_lo);
       const float v3 = fitq1_epilogue_scale(id[3], xa, T::c256, xs, sr_hi);
-      float* p1 = y_out + static_cast<int64_t>(c1) * ld_y + out_lo;
-      float* p3 = y_out + static_cast<int64_t>(c1) * ld_y + out_hi;
+      float* p1 = dst_ptr(c1, out_lo);
+      float* p3 = dst_ptr(c1, out_hi);
       *p1 = add_to_y ? (*p1 + v1) : v1;
       *p3 = add_to_y ? (*p3 + v3) : v3;
     }
@@ -951,6 +974,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
 #else
   (void)streams; (void)s_row; (void)unit; (void)x_i8; (void)x_scale; (void)x_sum;
   (void)R; (void)M; (void)K; (void)ld_y; (void)add_to_y; (void)y_out;
+  (void)y_out2; (void)ld_y2; (void)split_m;
 #endif
 }
 
@@ -1987,6 +2011,73 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   }
 }
 
+void launch_m5_fitq1_packed_linear_split2(uint8_t code, const uint32_t* streams, const uint16_t* s_row,
+                                          const uint32_t* out_signs, float unit, int32_t /*c256*/, int rot_out,
+                                          const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                          const float* x_rot_f32,
+                                          int R, int split_m, int M, int K,
+                                          float* y1, int ld_y1, float* y2, int ld_y2,
+                                          bool exact_mode, bool det_mode, cudaStream_t s) {
+  if (R <= 0 || M <= 0 || K <= 0) return;
+  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
+  const int gx_tile = (M + 63) >> 6;
+  const int tr_n = (M + 15) >> 4;
+  const bool use_ks8 = (tr_n < 288);
+
+  auto dispatch = [&]<int C>() {
+    if (exact_mode) {
+      m5_fitq1_packed_exact_kernel<C><<<static_cast<unsigned>(gx_tile), 128, 0, s>>>(
+          streams, s_row, unit, x_rot_f32, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+    } else if (use_imma) {
+      const dim3 grid(static_cast<unsigned>(gx_tile), static_cast<unsigned>((R + 31) >> 5));
+      m5_fitq1_packed_imma_kernel<C><<<grid, 128, 0, s>>>(
+          streams, s_row, unit, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+    } else if (use_ks8) {
+      if (R == 1) {
+        m5_fitq1_packed_dp4a_ks_kernel<C, 8, 1><<<static_cast<unsigned>(tr_n), 256, 0, s>>>(
+            streams, s_row, unit, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+      } else {
+        m5_fitq1_packed_dp4a_ks_kernel<C, 8, 4><<<static_cast<unsigned>(tr_n), 256, 0, s>>>(
+            streams, s_row, unit, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+      }
+    } else {
+      const unsigned gx4 = static_cast<unsigned>((tr_n + 1) >> 1);
+      if (R == 1) {
+        m5_fitq1_packed_dp4a_ks_kernel<C, 4, 1><<<gx4, 256, 0, s>>>(
+            streams, s_row, unit, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+      } else {
+        m5_fitq1_packed_dp4a_ks_kernel<C, 4, 4><<<gx4, 256, 0, s>>>(
+            streams, s_row, unit, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+      }
+    }
+  };
+
+  switch (code) {
+    case kCodeT2:   dispatch.template operator()<kCodeT2>(); break;
+    case kCodeT2P5: dispatch.template operator()<kCodeT2P5>(); break;
+    case kCodeT3:   dispatch.template operator()<kCodeT3>(); break;
+    case kCodeT3P5: dispatch.template operator()<kCodeT3P5>(); break;
+    case kCodeT4:   dispatch.template operator()<kCodeT4>(); break;
+    case kCodeT5:   dispatch.template operator()<kCodeT5>(); break;
+    case kCodeT6:   dispatch.template operator()<kCodeT6>(); break;
+    default: fail("mistral5 fitq1: unsupported code id {}", static_cast<int>(code));
+  }
+
+  if (rot_out > 1) {
+    if (rot_out == 128 && (M & 127) == 0 && (split_m & 127) == 0) {
+      const int n_warps = R * (M >> 7);
+      const int grid = (n_warps + 3) >> 2;
+      m5_fitq1_inv_rot128_kernel<<<static_cast<unsigned>(grid), 128, 0, s>>>(
+          y1, out_signs, R, M, ld_y1, ld_y1, false, y1, y2, ld_y2, split_m);
+    } else {
+      const int grid = R * (M / rot_out);
+      const size_t smem = static_cast<size_t>(std::max(rot_out, 256)) * sizeof(float);
+      m5_fitq1_inv_rot_gen_kernel<<<static_cast<unsigned>(grid), 256, smem, s>>>(
+          y1, out_signs, R, M, ld_y1, ld_y1, rot_out, false, y1, y2, ld_y2, split_m);
+    }
+  }
+}
+
 bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row,
                                       const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                                       const float* x_rot_f32,
@@ -2283,6 +2374,44 @@ int run_fitq1_synthetic_kcheck(int dev) {
       if (!ok) ++fails;
       std::printf("  fitq1 %-4s R=%2d (%s): exact_err=%.3e a8_err=%.3e [%s]\n",
                   cs->name, test_r, test_r >= 8 ? "IMMA" : "dp4a", max_exact, max_a8, ok ? "PASS" : "FAIL");
+    }
+    if (ci == kCodeT2) {
+      // Verify fused split2 output (exact FP32 + dp4a R=3 + IMMA R=17) bit-identically matches single output!
+      float *d_y1 = nullptr, *d_y2 = nullptr;
+      const int split_m = 128;
+      VX_CK_ALLOC(cudaMalloc(&d_y1, static_cast<size_t>(R_max) * split_m * 4));
+      VX_CK_ALLOC(cudaMalloc(&d_y2, static_cast<size_t>(R_max) * (M - split_m) * 4));
+      for (int test_r : {3, 17}) {
+        launch_m5_fitq1_rot_a8(d_x, d_sin, test_r, K, rot_in, false, 0.0f, d_xi8, d_xs, d_xsum, d_xrot, nullptr);
+        launch_m5_fitq1_packed_linear(static_cast<uint8_t>(ci), d_streams, d_srow, d_sout,
+                                      unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+                                      test_r, M, K, M, false, false, false, d_y, d_ytmp, nullptr);
+        launch_m5_fitq1_packed_linear_split2(static_cast<uint8_t>(ci), d_streams, d_srow, d_sout,
+                                             unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+                                             test_r, split_m, M, K, d_y1, split_m, d_y2, M - split_m,
+                                             false, false, nullptr);
+        VX_CK(cudaDeviceSynchronize());
+        std::vector<float> hy(static_cast<size_t>(test_r) * M);
+        std::vector<float> hy1(static_cast<size_t>(test_r) * split_m);
+        std::vector<float> hy2(static_cast<size_t>(test_r) * (M - split_m));
+        VX_CK(cudaMemcpy(hy.data(), d_y, hy.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hy1.data(), d_y1, hy1.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hy2.data(), d_y2, hy2.size() * 4, cudaMemcpyDeviceToHost));
+        double max_sp = 0.0;
+        for (int r = 0; r < test_r; ++r) {
+          for (int c = 0; c < split_m; ++c)
+            max_sp = std::max(max_sp, std::fabs(static_cast<double>(hy[static_cast<size_t>(r) * M + c]) -
+                                                static_cast<double>(hy1[static_cast<size_t>(r) * split_m + c])));
+          for (int c = split_m; c < M; ++c)
+            max_sp = std::max(max_sp, std::fabs(static_cast<double>(hy[static_cast<size_t>(r) * M + c]) -
+                                                static_cast<double>(hy2[static_cast<size_t>(r) * (M - split_m) + (c - split_m)])));
+        }
+        const bool ok_sp = (max_sp == 0.0);
+        if (!ok_sp) ++fails;
+        std::printf("  fitq1 t2 split2 R=%2d: max_diff=%.3e [%s]\n", test_r, max_sp, ok_sp ? "PASS" : "FAIL");
+      }
+      cudaFree(d_y1);
+      cudaFree(d_y2);
     }
     cudaFree(d_streams);
     cudaFree(d_srow);

@@ -24,6 +24,7 @@
 #include "kern/kv_q8.cuh"
 #include "mistral5/mistral5_fitq.cuh"
 #include "quant/fitq.h"
+#include "quant/nvfp4.h"
 
 namespace vx::mistral5::kern {
 
@@ -617,15 +618,15 @@ __global__ void __launch_bounds__(256) m5_argmax_pairs_stage2_kernel(
   }
 }
 
-// Grouped standard GGUF (Q8_0, BF16, F16, F32) routed-expert Up / Down kernel (8 warps/CTA, 4 cells/pass).
+// Grouped standard GGUF (Q8_0, MXFP4, BF16, F16, F32) routed-expert Up / Down kernel (8 warps/CTA, 4 cells/pass).
 template <int WTYPE, bool IsDown, bool AtomicOut, bool UseQ8Dp4a>
 __global__ void __launch_bounds__(256) m5_std_moe_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
     const float* __restrict__ x_f32, const M5Q8Act32* __restrict__ x_q8,
     float* __restrict__ out, int ng_max, int K, int M, const int* __restrict__ d_counts) {
-  static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 8 || WTYPE == 30,
-                "m5_std_moe_kernel supports F32(0), F16(1), Q8_0(8), BF16(30)");
+  static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 8 || WTYPE == 30 || WTYPE == 39,
+                "m5_std_moe_kernel supports F32(0), F16(1), Q8_0(8), BF16(30), MXFP4(39)");
   constexpr int kGrpNc = 4;
 
   const int ng = d_counts ? d_counts[0] : ng_max;
@@ -647,13 +648,30 @@ __global__ void __launch_bounds__(256) m5_std_moe_kernel(
 #pragma unroll
     for (int c = 0; c < kGrpNc; ++c) acc[c] = 0.0f;
 
-    if constexpr (WTYPE == 8) {
+    if constexpr (WTYPE == 8 || WTYPE == 39) {
       const int nb = K >> 5;
-      const uint8_t* wrow = base + static_cast<int64_t>(o) * static_cast<int64_t>(nb) * 34;
+      constexpr int64_t kBlkB = (WTYPE == 8) ? 34 : 17;
+      const uint8_t* wrow = base + static_cast<int64_t>(o) * static_cast<int64_t>(nb) * kBlkB;
       for (int b = lane; b < nb; b += 32) {
         float dw;
         int32_t qw[8];
-        load_q8_0_block(wrow + static_cast<int64_t>(b) * 34, dw, qw);
+        if constexpr (WTYPE == 8) {
+          load_q8_0_block(wrow + static_cast<int64_t>(b) * 34, dw, qw);
+        } else {
+          const uint8_t* bp = wrow + static_cast<int64_t>(b) * 17;
+          dw = vx::quant::nvfp::ue8m0_to_f32_half(__ldg(bp));
+          const uint8_t* qs = bp + 1;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const uint32_t raw =
+                static_cast<uint32_t>(__ldg(qs + 4 * k + 0)) |
+                (static_cast<uint32_t>(__ldg(qs + 4 * k + 1)) << 8) |
+                (static_cast<uint32_t>(__ldg(qs + 4 * k + 2)) << 16) |
+                (static_cast<uint32_t>(__ldg(qs + 4 * k + 3)) << 24);
+            qw[k] = static_cast<int32_t>(vx::quant::nvfp::e2m1_nibbles4_to_i8x4(raw & 0x0F0F0F0Fu));
+            qw[k + 4] = static_cast<int32_t>(vx::quant::nvfp::e2m1_nibbles4_to_i8x4((raw >> 4) & 0x0F0F0F0Fu));
+          }
+        }
 #pragma unroll
         for (int c = 0; c < kGrpNc; ++c) {
           if (c < nc) {
@@ -5507,6 +5525,16 @@ static void dispatch_m5_std_moe(uint32_t w_type, int ng_max, int K, int M, bool 
     }
     return;
   }
+  if (w_type == static_cast<uint32_t>(GgmlType::MXFP4)) {
+    if (!exact_mode && q8p != nullptr) {
+      m5_std_moe_kernel<39, IsDown, AtomicOut, true><<<grid, 256, 0, s>>>(
+          ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts);
+    } else {
+      m5_std_moe_kernel<39, IsDown, AtomicOut, false><<<grid, 256, 0, s>>>(
+          ptrs, starts, cell_row, cell_w, x_f32, nullptr, out, ng_max, K, M, d_counts);
+    }
+    return;
+  }
   if (w_type == static_cast<uint32_t>(GgmlType::BF16)) {
     m5_std_moe_kernel<30, IsDown, AtomicOut, false><<<grid, 256, 0, s>>>(
         ptrs, starts, cell_row, cell_w, x_f32, nullptr, out, ng_max, K, M, d_counts);
@@ -6192,6 +6220,77 @@ int run_synthetic_kcheck(int dev) {
     check_report("Std MoE Q8_0 Up dp4a vs CPU", rl2_d < 2e-2, ma_d, rl2_d);
     cudaFree(d_wq8); cudaFree(d_x); cudaFree(d_ex); cudaFree(d_dp);
     cudaFree(d_cw); cudaFree(d_st); cudaFree(d_cr); cudaFree(d_ptr); cudaFree(d_xq);
+  }
+
+  // 3b. Native MXFP4 Grouped MoE Up (exact FP32 + dp4a INT8) vs CPU reference
+  {
+    constexpr int K_m = 256, M_m = 64, R_m = 2;
+    const int nb = K_m >> 5;
+    uint32_t rng = 0x39BEEF11u;
+    std::vector<uint8_t> h_wmx(static_cast<size_t>(M_m) * nb * 17);
+    std::vector<float> h_wf(static_cast<size_t>(M_m) * K_m);
+    for (int m = 0; m < M_m; ++m) {
+      for (int b = 0; b < nb; ++b) {
+        uint8_t* bp = h_wmx.data() + (static_cast<size_t>(m) * nb + b) * 17;
+        bp[0] = static_cast<uint8_t>(124 + ((m + b) & 5));
+        for (int j = 0; j < 16; ++j) {
+          rng = rng * 1664525u + 1013904223u;
+          bp[1 + j] = static_cast<uint8_t>(rng >> 24);
+        }
+        vx::quant::nvfp::dequant_block_mxfp4(bp, h_wf.data() + static_cast<size_t>(m) * K_m + b * 32);
+      }
+    }
+    std::vector<float> h_x(static_cast<size_t>(R_m) * K_m);
+    for (auto& v : h_x) v = lcg(rng);
+    std::vector<float> ref(static_cast<size_t>(R_m) * M_m, 0.0f);
+    for (int r = 0; r < R_m; ++r) {
+      for (int m = 0; m < M_m; ++m) {
+        double acc = 0.0;
+        for (int k = 0; k < K_m; ++k) acc += static_cast<double>(h_wf[m * K_m + k]) * h_x[r * K_m + k];
+        ref[r * M_m + m] = static_cast<float>(acc);
+      }
+    }
+    uint8_t* d_w = nullptr;
+    float *d_x = nullptr, *d_ex = nullptr, *d_dp = nullptr;
+    int32_t *d_st = nullptr, *d_cr = nullptr;
+    uint64_t* d_ptr = nullptr;
+    void* d_xq = nullptr;
+    const int32_t h_st[2] = {0, R_m};
+    const int32_t h_cr[R_m] = {0, 1};
+    VX_CK(cudaMalloc(&d_w, h_wmx.size()));
+    VX_CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_ex, ref.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_dp, ref.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_st, 2 * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_cr, R_m * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ptr, sizeof(uint64_t)));
+    VX_CK(cudaMalloc(&d_xq, static_cast<size_t>(R_m) * nb * 36));
+    const uint64_t pw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_w));
+    VX_CK(cudaMemcpyAsync(d_w, h_wmx.data(), h_wmx.size(), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_st, h_st, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_cr, h_cr, R_m * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_ptr, &pw, sizeof(uint64_t), cudaMemcpyHostToDevice, s));
+    launch_m5_moe_q8_quant_act(d_x, d_xq, R_m, K_m, false, 0.0f, s);
+    launch_m5_moe_std_up(static_cast<uint32_t>(GgmlType::MXFP4), 1, K_m, M_m, true, d_ptr, d_st, d_cr, d_x, nullptr, d_ex, s);
+    launch_m5_moe_std_up(static_cast<uint32_t>(GgmlType::MXFP4), 1, K_m, M_m, false, d_ptr, d_st, d_cr, d_x, d_xq, d_dp, s);
+    std::vector<float> o_ex(ref.size()), o_dp(ref.size());
+    VX_CK(cudaMemcpyAsync(o_ex.data(), d_ex, o_ex.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaMemcpyAsync(o_dp.data(), d_dp, o_dp.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaStreamSynchronize(s));
+    double ma_e = 0.0, ma_d = 0.0, e2_d = 0.0, r2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      ma_e = std::max(ma_e, std::fabs(static_cast<double>(o_ex[i]) - static_cast<double>(ref[i])));
+      const double dd = static_cast<double>(o_dp[i]) - static_cast<double>(ref[i]);
+      ma_d = std::max(ma_d, std::fabs(dd));
+      e2_d += dd * dd;
+      r2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    const double rl2_d = std::sqrt(e2_d / std::max(r2, 1e-12));
+    check_report("Std MoE MXFP4 Up exact vs CPU", ma_e < 1e-4, ma_e, 0.0);
+    check_report("Std MoE MXFP4 Up dp4a vs CPU", rl2_d < 2e-2, ma_d, rl2_d);
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_ex); cudaFree(d_dp);
+    cudaFree(d_st); cudaFree(d_cr); cudaFree(d_ptr); cudaFree(d_xq);
   }
 
   // 4. Deterministic DSA Top-K (kv_len=3000, topk=2048, idx_H=4, idx_D=128)

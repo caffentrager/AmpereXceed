@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "core/ggml_types.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -431,27 +432,63 @@ bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
            spec::dflash2::iequals_ascii(t, "false") || t == "0";
   };
 
+  auto probe_mtp_gguf = [](const std::filesystem::path& p) -> bool {
+    std::error_code ec;
+    if (p.empty() || !std::filesystem::is_regular_file(p, ec) || ec) return false;
+    try {
+      const gguf::ModelFiles opened = gguf::ModelFiles::open(p);
+      const auto* ma = opened.kv("general.architecture");
+      return ma && ma->as_string() == "mistral5_mtp";
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+
   std::filesystem::path cand;
   if (has_drafter_opt) {
     const std::string_view t = trim_sv(drafter_opt);
     if (is_off(t)) return false;
     cand = platform::utf8_path(std::string(t));
-  } else if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) {
+    return probe_mtp_gguf(cand);
+  }
+  if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) {
     if (is_off(*env_dr)) return false;
     cand = platform::utf8_path(std::string(trim_sv(*env_dr)));
-  } else if (allow_auto_drafter && !mb.hp.mtp_file.empty() && !mf.shards().empty()) {
+    return probe_mtp_gguf(cand);
+  }
+  if (!allow_auto_drafter) return false;
+  if (!mb.hp.mtp_file.empty() && !mf.shards().empty()) {
     cand = mf.shards().front().path.parent_path() / platform::utf8_path(mb.hp.mtp_file);
+    return probe_mtp_gguf(cand);
   }
-  if (cand.empty()) return false;
-  std::error_code ec;
-  if (!std::filesystem::exists(cand, ec) || ec) return false;
-  try {
-    const gguf::ModelFiles opened = gguf::ModelFiles::open(cand);
-    const auto* ma = opened.kv("general.architecture");
-    return ma && ma->as_string() == "mistral5_mtp";
-  } catch (const std::exception&) {
-    return false;
+  if (mf.is_fitq() && mf.fitq()) {
+    std::vector<std::filesystem::path> cands;
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator(mf.fitq()->folder(), ec)) {
+      if (ec) break;
+      if (!ent.is_regular_file(ec) || ec) continue;
+      const auto p = ent.path();
+      std::string fname = platform::path_to_utf8(p.filename());
+      for (char& ch : fname) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (fname.size() > 5 && fname.ends_with(".gguf") && fname.find("mtp") != std::string::npos) {
+        cands.push_back(p);
+      }
+    }
+    std::sort(cands.begin(), cands.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+      std::string fa = platform::path_to_utf8(a.filename());
+      std::string fb = platform::path_to_utf8(b.filename());
+      for (char& ch : fa) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      for (char& ch : fb) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const bool ae = (fa == "mtp.gguf");
+      const bool be = (fb == "mtp.gguf");
+      if (ae != be) return ae;
+      return fa < fb;
+    });
+    for (const auto& p : cands) {
+      if (probe_mtp_gguf(p)) return true;
+    }
   }
+  return false;
 }
 
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,

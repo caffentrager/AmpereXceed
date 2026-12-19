@@ -1224,6 +1224,11 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
       const bool has_tool_res = has_tok("[TOOL_RESULTS]") && has_tok("[/TOOL_RESULTS]");
       const bool has_tool_content = has_tok("[TOOL_CONTENT]");
       std::string tmpl = "{{- bos_token }}";
+      if (has_sys) {
+        tmpl += "{%- if messages and messages[0]['role'] == 'system' %}[SYSTEM_PROMPT]"
+                "{%- if messages[0]['content'] is string %}{{ messages[0]['content'] }}{%- endif %}"
+                "[/SYSTEM_PROMPT]{%- endif %}";
+      }
       if (has_tools) {
         tmpl += "{%- if tools is defined and tools %}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{%- endif %}";
       }
@@ -1234,9 +1239,9 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
       }
       tmpl += "{%- for message in messages %}";
       if (has_sys) {
-        tmpl += "{%- if message['role'] == 'system' %}[SYSTEM_PROMPT]"
+        tmpl += "{%- if message['role'] == 'system' %}{%- if not loop.first %}[SYSTEM_PROMPT]"
                 "{%- if message['content'] is string %}{{ message['content'] }}{%- endif %}"
-                "[/SYSTEM_PROMPT]";
+                "[/SYSTEM_PROMPT]{%- endif %}";
       } else {
         tmpl += "{%- if message['role'] == 'system' %}[INST]"
                 "{%- if message['content'] is string %}{{ message['content'] }}{%- endif %}"

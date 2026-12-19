@@ -257,22 +257,24 @@ __device__ __forceinline__ uint32_t nvfp3_unpack_i8x4(uint32_t L_word, uint32_t 
 
 // ---- Block Dequantizers -------------------------------------------------------------------------------------------
 VX_NVFP_HD void dequant_block_mxfp4(const uint8_t* b, float* y) {
+  constexpr int8_t kVal2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
   const float d = ue8m0_to_f32_half(b[0]);
   for (int j = 0; j < 16; ++j) {
-    y[j] = static_cast<float>(kMxfp4Val2[b[1 + j] & 0x0fu]) * d;
-    y[j + 16] = static_cast<float>(kMxfp4Val2[b[1 + j] >> 4]) * d;
+    y[j] = static_cast<float>(kVal2[b[1 + j] & 0x0fu]) * d;
+    y[j + 16] = static_cast<float>(kVal2[b[1 + j] >> 4]) * d;
   }
 }
 
 // Upstream ggml GGML_TYPE_NVFP4 (id 40): 64 elements, 36 bytes (4 x UE4M3 scales + 4 x 8B E2M1 sub-blocks of 16 elems)
 VX_NVFP_HD void dequant_block_ggml_nvfp4(const uint8_t* b, float* y) {
+  constexpr int8_t kVal2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
   for (int s = 0; s < 4; ++s) {
     const float d = ue4m3_to_f32_half(b[s]);
     float* yb = y + 16 * s;
     const uint8_t* qs = b + 4 + 8 * s;
     for (int j = 0; j < 8; ++j) {
-      yb[j] = static_cast<float>(kMxfp4Val2[qs[j] & 0x0fu]) * d;
-      yb[j + 8] = static_cast<float>(kMxfp4Val2[qs[j] >> 4]) * d;
+      yb[j] = static_cast<float>(kVal2[qs[j] & 0x0fu]) * d;
+      yb[j + 8] = static_cast<float>(kVal2[qs[j] >> 4]) * d;
     }
   }
 }
