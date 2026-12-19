@@ -41,11 +41,11 @@
 #include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
+#include "mistral5/mistral5_engine.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
 #include "gpu/track.h"
-#include "mistral5/mistral5_engine.h"
 namespace vx::mistral5 {
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
@@ -8063,6 +8063,58 @@ int main(int argc, char** argv) {
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
             sel_def);
         vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:0.0"}}, sel_def);
+
+        // Tri-state VX_M5_P2P parser (auto / 0 / 1) — explicit "auto" must NOT map to ForceOff via atoi()
+        check(vx::mistral5::parse_m5_p2p_env(nullptr) == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("auto") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env(" AUTO ") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("0") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_p2p_env("off") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_p2p_env("1") == vx::mistral5::M5P2pPolicy::ForceOn &&
+                  vx::mistral5::parse_m5_p2p_env("on") == vx::mistral5::M5P2pPolicy::ForceOn,
+              "PASS 59: parse_m5_p2p_env tri-state distinguishes auto, 0/off, and 1/on");
+        expect_throws([&] { (void)vx::mistral5::parse_m5_p2p_env("bogus"); },
+                      "PASS 59: parse_m5_p2p_env rejects invalid token");
+
+        // Mixed-batch host fallback shape + Top-K recovery (grammar mask, penalties, ties, NaN/Inf, all-masked -1)
+        {
+          const std::vector<float> lg = {
+              5.0f,                                      // id 0: masked out
+              4.0f,                                      // id 1: allowed, repeat 2.0 + pres 0.5 -> 1.5
+              3.0f,                                      // id 2: allowed, tie with id 4 -> id 2 wins
+              std::numeric_limits<float>::infinity(),    // id 3: non-finite ignored
+              3.0f,                                      // id 4: allowed, tie with id 2
+              -2.0f,                                     // id 5: allowed, penalized (-2*2 - 1.0 - 0.5 = -5.5)
+              std::numeric_limits<float>::quiet_NaN(),   // id 6: NaN ignored
+              2.5f                                       // id 7: allowed
+          };
+          vx::mistral5::LogitShapeRow sh{};
+          sh.mask_words = {0xFEu};  // mask out id 0 only
+          sh.pen_ids = {1, 5};
+          sh.pen_cnts = {1, 2};
+          sh.repeat_penalty = 2.0f;
+          sh.presence_penalty = 0.5f;
+          sh.frequency_penalty = 0.5f;
+          int32_t am = -1;
+          vx::mistral5::TopKRow tk{};
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh, 3, am, &tk);
+          check(am == 2 && tk.ids.size() == 3 && tk.ids[0] == 2 && tk.ids[1] == 4 && tk.ids[2] == 7 &&
+                    std::abs(tk.vals[0] - 3.0f) < 1e-6f && std::abs(tk.vals[2] - 2.5f) < 1e-6f,
+                "PASS 59: apply_host_shape_and_topk_row honors grammar mask, penalties, ties, and exact req_topk");
+          // Argmax-only path (req_topk == 0, out_topk == nullptr) must match
+          int32_t am_only = -1;
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh, 0, am_only, nullptr);
+          check(am_only == 2, "PASS 59: apply_host_shape_and_topk_row argmax-only path matches Top-K");
+          // All-masked must return argmax=-1 and empty topk
+          vx::mistral5::LogitShapeRow sh_empty{};
+          sh_empty.mask_words = {0u};
+          int32_t am_empty = 99;
+          vx::mistral5::TopKRow tk_empty{};
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh_empty, 4, am_empty, &tk_empty);
+          check(am_empty == -1 && tk_empty.ids.empty() && tk_empty.vals.empty(),
+                "PASS 59: apply_host_shape_and_topk_row returns -1 and empty topk when all tokens are masked");
+        }
       }
 
 #if defined(VX_HAVE_CUDA)

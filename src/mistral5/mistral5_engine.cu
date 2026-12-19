@@ -669,6 +669,7 @@ struct Mistral5Engine::Impl {
   cudaEvent_t prof_e0 = nullptr, prof_e1 = nullptr;
   int ar_parity = 0;
   bool ar_buf_in_use[2] = {false, false};
+  bool host_ar_bcast_inflight = false;
   bool all_resident = false;
   bool ll8_enabled = false;
   bool ll8_is_host = false;
@@ -988,9 +989,9 @@ struct Mistral5Engine::Impl {
     p2p_all = (W > 1);
     p2p_nvlink = (W > 1);
     p2p_root = 0;
-    const char* p2p_env = std::getenv("VX_M5_P2P");
-    const bool p2p_force_pcie = (p2p_env && *p2p_env && std::atoi(p2p_env) > 0);
-    if (p2p_env && *p2p_env && std::atoi(p2p_env) == 0) {
+    const M5P2pPolicy p2p_policy = parse_m5_p2p_env(std::getenv("VX_M5_P2P"));
+    const bool p2p_force_pcie = (p2p_policy == M5P2pPolicy::ForceOn);
+    if (p2p_policy == M5P2pPolicy::ForceOff) {
       p2p_all = false;
       p2p_nvlink = false;
     }
@@ -2112,6 +2113,15 @@ struct Mistral5Engine::Impl {
 
     // Host-pinned fallback AllReduce (PCIe-only / no P2P)
     const size_t bytes = static_cast<size_t>(n_elems) * sizeof(float);
+    if (host_ar_bcast_inflight) {
+      // Wait for every peer rank [1..W-1] to finish reading `ranks[0].h_ar_buf` from the previous
+      // host broadcast before rank 0's next D2H overwrites `ranks[0].h_ar_buf`.
+      VX_CK(cudaSetDevice(ranks[0].dev));
+      for (int o = 1; o < W; ++o) {
+        VX_CK(cudaStreamWaitEvent(ranks[0].stream, ranks[static_cast<size_t>(o)].ar_done[0], 0));
+      }
+      host_ar_bcast_inflight = false;
+    }
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
@@ -2131,7 +2141,9 @@ struct Mistral5Engine::Impl {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaMemcpyAsync(Rk.d_ar_buf, acc, bytes, cudaMemcpyHostToDevice, Rk.stream));
+      VX_CK(cudaEventRecord(Rk.ar_done[0], Rk.stream));
     }
+    host_ar_bcast_inflight = true;
     prof_end(prof.allreduce);
   }
 
@@ -4026,16 +4038,47 @@ struct Mistral5Engine::Impl {
       sids[static_cast<size_t>(i)] = sl;
       pids[static_cast<size_t>(i)] = slots[static_cast<size_t>(sl)].pos;
       offs[static_cast<size_t>(i)] = i;
-      if (rows[static_cast<size_t>(i)].want_logits) any_logits = true;
-      if (rows[static_cast<size_t>(i)].top_k > 0) max_topk = std::max(max_topk, rows[static_cast<size_t>(i)].top_k);
-      if (rows[static_cast<size_t>(i)].shape.has_mask() || rows[static_cast<size_t>(i)].shape.has_penalties()) {
-        any_shape = true;
-        if (rows[static_cast<size_t>(i)].shape.has_penalties()) any_pen = true;
-        shapes[static_cast<size_t>(i)] = rows[static_cast<size_t>(i)].shape;
+      if (rows[static_cast<size_t>(i)].want_logits) {
+        any_logits = true;
+      } else {
+        if (rows[static_cast<size_t>(i)].top_k > 0) max_topk = std::max(max_topk, rows[static_cast<size_t>(i)].top_k);
+        if (rows[static_cast<size_t>(i)].shape.has_mask() || rows[static_cast<size_t>(i)].shape.has_penalties()) {
+          any_shape = true;
+          if (rows[static_cast<size_t>(i)].shape.has_penalties()) any_pen = true;
+          shapes[static_cast<size_t>(i)] = rows[static_cast<size_t>(i)].shape;
+        }
       }
     }
     const int eff_topk = any_logits ? 0 : std::min(max_topk, kMaxGpuTopK);
     const LogitShapeRow* shapes_ptr = (!any_logits && any_shape) ? shapes.data() : nullptr;
+
+    auto finalize_decode_outputs = [&](std::vector<std::vector<float>>& all_lg) {
+      if (any_logits) {
+        out.logits.resize(static_cast<size_t>(R));
+        if (max_topk > 0) out.topk.resize(static_cast<size_t>(R));
+        for (int i = 0; i < R; ++i) {
+          const size_t ui = static_cast<size_t>(i);
+          if (rows[ui].want_logits) {
+            out.logits[ui] = std::move(all_lg[ui]);
+          } else if (rows[ui].top_k > 0 || shapes[ui].has_mask() || shapes[ui].has_penalties()) {
+            apply_host_shape_and_topk_row(all_lg[ui].data(), V, shapes[ui], rows[ui].top_k,
+                                          out.argmax[ui], rows[ui].top_k > 0 ? &out.topk[ui] : nullptr);
+          }
+        }
+      } else if (eff_topk > 0) {
+        for (int i = 0; i < R; ++i) {
+          const size_t ui = static_cast<size_t>(i);
+          const int req_k = std::min(rows[ui].top_k, kMaxGpuTopK);
+          if (req_k <= 0) {
+            out.topk[ui].vals.clear();
+            out.topk[ui].ids.clear();
+          } else if (static_cast<int>(out.topk[ui].ids.size()) > req_k) {
+            out.topk[ui].ids.resize(static_cast<size_t>(req_k));
+            out.topk[ui].vals.resize(static_cast<size_t>(req_k));
+          }
+        }
+      }
+    };
 
     // Keep MTP KV synchronized on non-speculative decode steps
     if (mtp_mf) {
@@ -4077,12 +4120,7 @@ struct Mistral5Engine::Impl {
         sm.mtp_kv_pos = std::max(0, sm.pos - 1);
         sm.has_h_final = true;
       }
-      if (any_logits) {
-        out.logits.resize(static_cast<size_t>(R));
-        for (int i = 0; i < R; ++i) {
-          if (rows[static_cast<size_t>(i)].want_logits) out.logits[static_cast<size_t>(i)] = std::move(all_lg[static_cast<size_t>(i)]);
-        }
-      }
+      finalize_decode_outputs(all_lg);
     } else {
       run_trunk_chunk(RunMode::Decode, tokens, sids, pids, sids, offs, lens, -1, 0);
 
@@ -4108,12 +4146,7 @@ struct Mistral5Engine::Impl {
       std::vector<std::vector<float>> all_lg;
       run_lm_head(h_ptrs, R, any_logits, out.argmax, any_logits ? &all_lg : nullptr,
                   eff_topk, shapes_ptr, eff_topk > 0 ? &out.topk : nullptr);
-      if (any_logits) {
-        out.logits.resize(static_cast<size_t>(R));
-        for (int i = 0; i < R; ++i) {
-          if (rows[static_cast<size_t>(i)].want_logits) out.logits[static_cast<size_t>(i)] = std::move(all_lg[static_cast<size_t>(i)]);
-        }
-      }
+      finalize_decode_outputs(all_lg);
     }
 
     st.decode_tokens += static_cast<uint64_t>(R);
@@ -4268,7 +4301,7 @@ struct Mistral5Engine::Impl {
         tokens.push_back(ch.tokens[static_cast<size_t>(t)]);
         sids.push_back(sl);
         pids.push_back(slots[static_cast<size_t>(sl)].pos + t);
-        if (static_cast<int>(ch.shapes.size()) == cl) {
+        if (!ch.want_logits && static_cast<int>(ch.shapes.size()) == cl) {
           const auto& sh = ch.shapes[static_cast<size_t>(t)];
           if (sh.has_mask() || sh.has_penalties()) any_shape = true;
           if (sh.has_penalties()) any_pen = true;
@@ -4277,8 +4310,11 @@ struct Mistral5Engine::Impl {
           all_shapes.emplace_back();
         }
       }
-      if (ch.want_logits) any_logits = true;
-      if (ch.top_k > 0) max_topk = std::max(max_topk, ch.top_k);
+      if (ch.want_logits) {
+        any_logits = true;
+      } else if (ch.top_k > 0) {
+        max_topk = std::max(max_topk, ch.top_k);
+      }
     }
 
     last_ver_slots = ch_slots;
@@ -4318,18 +4354,36 @@ struct Mistral5Engine::Impl {
 
     out.resize(static_cast<size_t>(n_ch));
     for (int ci = 0; ci < n_ch; ++ci) {
+      const auto& ch = chains[static_cast<size_t>(ci)];
       const int off = ch_offs[static_cast<size_t>(ci)];
       const int cl = ch_lens[static_cast<size_t>(ci)];
       out[static_cast<size_t>(ci)].argmax.assign(all_am.begin() + off, all_am.begin() + off + cl);
-      if (chains[static_cast<size_t>(ci)].want_logits) {
+      if (ch.want_logits) {
         out[static_cast<size_t>(ci)].logits.resize(static_cast<size_t>(cl));
         for (int t = 0; t < cl; ++t) {
           out[static_cast<size_t>(ci)].logits[static_cast<size_t>(t)] = std::move(all_lg[static_cast<size_t>(off + t)]);
         }
-      } else if (eff_topk > 0 && chains[static_cast<size_t>(ci)].top_k > 0) {
+      } else if (any_logits) {
+        const bool need_tk = (ch.top_k > 0);
+        if (need_tk) out[static_cast<size_t>(ci)].topk.resize(static_cast<size_t>(cl));
+        for (int t = 0; t < cl; ++t) {
+          const size_t ri = static_cast<size_t>(off + t);
+          if (need_tk || all_shapes[ri].has_mask() || all_shapes[ri].has_penalties()) {
+            apply_host_shape_and_topk_row(all_lg[ri].data(), V, all_shapes[ri], ch.top_k,
+                                          out[static_cast<size_t>(ci)].argmax[static_cast<size_t>(t)],
+                                          need_tk ? &out[static_cast<size_t>(ci)].topk[static_cast<size_t>(t)] : nullptr);
+          }
+        }
+      } else if (eff_topk > 0 && ch.top_k > 0) {
+        const int req_k = std::min(ch.top_k, kMaxGpuTopK);
         out[static_cast<size_t>(ci)].topk.resize(static_cast<size_t>(cl));
         for (int t = 0; t < cl; ++t) {
-          out[static_cast<size_t>(ci)].topk[static_cast<size_t>(t)] = std::move(all_tk[static_cast<size_t>(off + t)]);
+          TopKRow tk = std::move(all_tk[static_cast<size_t>(off + t)]);
+          if (static_cast<int>(tk.ids.size()) > req_k) {
+            tk.ids.resize(static_cast<size_t>(req_k));
+            tk.vals.resize(static_cast<size_t>(req_k));
+          }
+          out[static_cast<size_t>(ci)].topk[static_cast<size_t>(t)] = std::move(tk);
         }
       }
     }

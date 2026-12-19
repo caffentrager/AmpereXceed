@@ -4,12 +4,18 @@
 //
 // Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
 // can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/error.h"
 #include "core/kv_mode.h"
 
 namespace vx::gguf {
@@ -64,6 +70,123 @@ struct LogitShapeRow {
            (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
   }
 };
+
+// Tri-state parser for VX_M5_P2P (auto | 0 | 1).
+enum class M5P2pPolicy : uint8_t { Auto = 0, ForceOff = 1, ForceOn = 2 };
+
+inline M5P2pPolicy parse_m5_p2p_env(const char* raw) {
+  if (!raw) return M5P2pPolicy::Auto;
+  std::string_view sv(raw);
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) return M5P2pPolicy::Auto;
+  std::string low;
+  low.reserve(sv.size());
+  for (char c : sv) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  if (low == "auto") return M5P2pPolicy::Auto;
+  if (low == "0" || low == "off" || low == "false" || low == "no") return M5P2pPolicy::ForceOff;
+  if (low == "1" || low == "on" || low == "true" || low == "yes") return M5P2pPolicy::ForceOn;
+  fail("mistral5: invalid VX_M5_P2P='{}' (expected auto, 0, or 1)", raw);
+}
+
+// Host-side bit-exact equivalent of GPU m5_apply_logit_penalties + m5_argmax + m5_logits_topk.
+// Shared by decode_batch and verify_chains when a mixed batch requests full logits for some rows
+// and shaped argmax / Top-K for other rows.
+inline void apply_host_shape_and_topk_row(const float* raw_logits, int n_vocab,
+                                          const LogitShapeRow& shape, int req_topk,
+                                          int32_t& out_argmax, TopKRow* out_topk) {
+  if (out_topk) {
+    out_topk->vals.clear();
+    out_topk->ids.clear();
+  }
+  out_argmax = -1;
+  if (!raw_logits || n_vocab <= 0) return;
+
+  std::vector<float> pen_buf;
+  const float* src = raw_logits;
+  if (shape.has_penalties()) {
+    pen_buf.assign(raw_logits, raw_logits + static_cast<size_t>(n_vocab));
+    const int n_pen = std::min<int>({64, static_cast<int>(shape.pen_ids.size()),
+                                     static_cast<int>(shape.pen_cnts.size())});
+    const float rep_p =
+        (std::isfinite(shape.repeat_penalty) && shape.repeat_penalty > 0.0f) ? shape.repeat_penalty : 1.0f;
+    for (int i = 0; i < n_pen; ++i) {
+      const int32_t gid = shape.pen_ids[static_cast<size_t>(i)];
+      if (gid < 0 || gid >= n_vocab) continue;
+      float v = pen_buf[static_cast<size_t>(gid)];
+      if (!std::isfinite(v)) continue;
+      v = (v > 0.0f) ? (v / rep_p) : (v * rep_p);
+      v -= static_cast<float>(shape.pen_cnts[static_cast<size_t>(i)]) * shape.frequency_penalty +
+           shape.presence_penalty;
+      pen_buf[static_cast<size_t>(gid)] = v;
+    }
+    src = pen_buf.data();
+  }
+
+  const bool masked = shape.has_mask();
+  const size_t n_words = shape.mask_words.size();
+  auto allowed = [&](int32_t tid) -> bool {
+    if (!masked) return true;
+    const size_t w = static_cast<size_t>(tid >> 5);
+    return w < n_words && ((shape.mask_words[w] >> (tid & 31)) & 1u) != 0u;
+  };
+
+  const int eff_k = (out_topk && req_topk > 0) ? std::min(req_topk, 128) : 0;
+  if (eff_k == 0) {
+    float bv = -std::numeric_limits<float>::max();
+    int32_t bi = -1;
+    for (int32_t t = 0; t < n_vocab; ++t) {
+      if (!allowed(t)) continue;
+      const float v = src[static_cast<size_t>(t)];
+      if (std::isfinite(v) && (bi < 0 || v > bv || (v == bv && t < bi))) {
+        bv = v;
+        bi = t;
+      }
+    }
+    out_argmax = bi;
+    return;
+  }
+
+  struct Cand {
+    float val;
+    int32_t id;
+  };
+  auto better = [](const Cand& a, const Cand& b) {
+    return a.val > b.val || (a.val == b.val && a.id < b.id);
+  };
+  std::vector<Cand> heap;
+  heap.reserve(static_cast<size_t>(eff_k));
+  for (int32_t t = 0; t < n_vocab; ++t) {
+    if (!allowed(t)) continue;
+    const float v = src[static_cast<size_t>(t)];
+    if (!std::isfinite(v)) continue;
+    const Cand c{v, t};
+    if (static_cast<int>(heap.size()) < eff_k) {
+      heap.push_back(c);
+      if (static_cast<int>(heap.size()) == eff_k) {
+        std::make_heap(heap.begin(), heap.end(), better);
+      }
+    } else if (better(c, heap.front())) {
+      std::pop_heap(heap.begin(), heap.end(), better);
+      heap.back() = c;
+      std::push_heap(heap.begin(), heap.end(), better);
+    }
+  }
+  std::sort(heap.begin(), heap.end(), better);
+  if (!heap.empty()) {
+    out_argmax = heap[0].id;
+    out_topk->vals.reserve(heap.size());
+    out_topk->ids.reserve(heap.size());
+    for (const Cand& c : heap) {
+      out_topk->vals.push_back(c.val);
+      out_topk->ids.push_back(c.id);
+    }
+  }
+}
 
 struct StepRowIn {
   int slot = -1;
