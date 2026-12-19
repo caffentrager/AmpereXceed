@@ -2070,6 +2070,7 @@ int cmd_sim(const Args& a) {
 int cmd_dequant(const Args& a) {
   if (a.pos.size() < 5) fail("usage: vx dequant <model.gguf> <tensor> <row0> <nrows> <out.f32>");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
+  if (mf.is_fitq()) fail("dequant: FITQ 1.0 containers are not supported by raw GGUF row dequant");
   const auto* t = mf.tensor(a.pos[1]);
   if (!t) fail("no tensor {}", a.pos[1]);
   const int64_t row0 = parse_strict_i64(a.pos[2], "row0");

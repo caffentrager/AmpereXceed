@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -51,6 +52,34 @@ inline double ms_since(std::chrono::steady_clock::time_point t0) {
 
 inline float host_sigmoid(float x) {
   return 1.0f / (1.0f + std::exp(-x));
+}
+
+template <typename Fn>
+void run_parallel_range(int nt, int begin, int end, Fn&& fn) {
+  const int cnt = end - begin;
+  if (cnt <= 0) return;
+  if (nt <= 1) {
+    fn(begin, end);
+    return;
+  }
+  std::vector<std::thread> ths;
+  ths.reserve(static_cast<size_t>(nt));
+  std::mutex err_mu;
+  std::exception_ptr err;
+  for (int t = 0; t < nt; ++t) {
+    const int a = begin + (t * cnt) / nt;
+    const int b = begin + ((t + 1) * cnt) / nt;
+    ths.emplace_back([&, a, b]() {
+      try {
+        fn(a, b);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (!err) err = std::current_exception();
+      }
+    });
+  }
+  for (auto& th : ths) th.join();
+  if (err) std::rethrow_exception(err);
 }
 
 const gguf::TensorInfo* find_role(const gguf::ModelFiles& mf, const std::string& prefix,
@@ -1098,7 +1127,10 @@ struct Mistral5Engine::Impl {
           return fa < fb;
         });
         for (const auto& p : cands) {
-          if (try_open_mtp(p, false)) break;
+          if (try_open_mtp(p, false)) {
+            mf->fitq()->verify_used_source_file(platform::path_to_utf8(p.filename()));
+            break;
+          }
         }
       }
     }
@@ -1203,9 +1235,28 @@ struct Mistral5Engine::Impl {
       if (fitq_tok_embd->shape.size() != 2 || fitq_tok_embd->shape[0] < V || fitq_tok_embd->shape[1] != D) {
         fail("mistral5 fitq1: embedding '{}' shape invalid for vocab={} dim={}", emb_name, V, D);
       }
-      if (fitq_tok_embd->kind != fitq::StorageKind::Int8Row &&
-          fitq_tok_embd->kind != fitq::StorageKind::PackedRow &&
-          fitq_tok_embd->kind != fitq::StorageKind::Exact) {
+      if (fitq_tok_embd->kind == fitq::StorageKind::Int8Row) {
+        if (!fitq_tok_embd->has_u8 || !fitq_tok_embd->has_scale) {
+          fail("mistral5 fitq1: Int8Row embedding '{}' missing required u8/scale parts", emb_name);
+        }
+      } else if (fitq_tok_embd->kind == fitq::StorageKind::PackedRow) {
+        if (!fitq_tok_embd->has_streams || !fitq_tok_embd->has_scale) {
+          fail("mistral5 fitq1: PackedRow embedding '{}' missing required streams/scale parts", emb_name);
+        }
+      } else if (fitq_tok_embd->kind == fitq::StorageKind::Exact) {
+        if (fitq_tok_embd->dtype != fitq::ExactDtype::F32 &&
+            fitq_tok_embd->dtype != fitq::ExactDtype::BF16 &&
+            fitq_tok_embd->dtype != fitq::ExactDtype::F16) {
+          fail("mistral5 fitq1: unsupported exact embedding dtype '{}' for '{}' (supported: f32, bf16, f16)",
+               fitq::exact_dtype_name(fitq_tok_embd->dtype), emb_name);
+        }
+        const uint64_t need_b = static_cast<uint64_t>(V) * static_cast<uint64_t>(D) *
+                                fitq::exact_dtype_bytes(fitq_tok_embd->dtype);
+        if (!fitq_tok_embd->has_data || fitq_tok_embd->data.nbytes < need_b) {
+          fail("mistral5 fitq1: exact embedding '{}' data too small ({} < {})",
+               emb_name, fitq_tok_embd->has_data ? fitq_tok_embd->data.nbytes : 0ULL, need_b);
+        }
+      } else {
         fail("mistral5 fitq1: unsupported embedding storage kind '{}' for '{}'",
              fitq::storage_kind_name(fitq_tok_embd->kind), emb_name);
       }
@@ -2150,14 +2201,17 @@ struct Mistral5Engine::Impl {
     for (int le = 0; le < m.E_l; ++le) {
       const int ge = m.e0 + le;
       const std::string ep = pfx + epfx + "." + std::to_string(ge) + ".";
-      const auto* ru = ff.find(ep + "gate_up");
-      if (!ru) ru = &ff.require(ep + "gate_up.weight");
-      const auto* rd = ff.find(ep + "down");
-      if (!rd) rd = &ff.require(ep + "down.weight");
+      const std::string uname = ff.find(ep + "gate_up") ? (ep + "gate_up") : (ep + "gate_up.weight");
+      const std::string dname = ff.find(ep + "down") ? (ep + "down") : (ep + "down.weight");
+      const fitq::TensorRecord* ru = &ff.require(uname);
+      const fitq::TensorRecord* rd = &ff.require(dname);
 
       if (ru->kind != fitq::StorageKind::Packed || rd->kind != fitq::StorageKind::Packed) {
         fail("mistral5 fitq1: routed expert '{}{{gate_up,down}}' must use packed storage (got {}, {})",
              ep, fitq::storage_kind_name(ru->kind), fitq::storage_kind_name(rd->kind));
+      }
+      if (!ru->has_streams || !ru->has_s_row || !rd->has_streams || !rd->has_s_row) {
+        fail("mistral5 fitq1: routed expert '{}{{gate_up,down}}' missing required streams/s_row parts", ep);
       }
       if (ru->shape.size() != 2 || ru->shape[0] != exp_ff || ru->shape[1] != D_lat ||
           rd->shape.size() != 2 || rd->shape[0] != D_lat || rd->shape[1] != exp_ff) {
@@ -2245,7 +2299,7 @@ struct Mistral5Engine::Impl {
 
   void run_linear_mat(RankCtx& Rk, const DevMatrix& mat, const float* x, float* y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool det,
-                      bool reuse_fitq1_input = false) {
+                      bool reuse_fitq1_input = false, bool allow_q8_act = true) {
     if (mat.fitq1_kind == 1) {
       if (!reuse_fitq1_input) prepare_fitq1_input(Rk, mat, x, R, false);
       fitq1::launch_m5_fitq1_packed_linear(
@@ -2262,7 +2316,8 @@ struct Mistral5Engine::Impl {
           R, M, K, ld_y, add_to_y, cfg.exact_mode, det, y, Rk.fitq1_act.y_tmp, Rk.stream);
     } else {
       kern::launch_m5_linear(&Rk.cublas, mat.type, mat.ptr, x, y,
-                             R, M, K, ld_x, ld_y, add_to_y, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+                             R, M, K, ld_x, ld_y, add_to_y, cfg.exact_mode, det,
+                             allow_q8_act ? Rk.d_q8_x : nullptr, Rk.stream);
     }
   }
 
@@ -2397,6 +2452,8 @@ struct Mistral5Engine::Impl {
           const bool can_fuse_qkvg =
               rq.kind == fitq::StorageKind::Packed && rk.kind == fitq::StorageKind::Packed &&
               rv.kind == fitq::StorageKind::Packed && rg.kind == fitq::StorageKind::Packed &&
+              rq.has_streams && rq.has_s_row && rk.has_streams && rk.has_s_row &&
+              rv.has_streams && rv.has_s_row && rg.has_streams && rg.has_s_row &&
               rq.shape.size() == 2 && rk.shape.size() == 2 && rv.shape.size() == 2 && rg.shape.size() == 2 &&
               rq.shape[1] == D && rk.shape[1] == D && rv.shape[1] == D && rg.shape[1] == D &&
               rq.shape[0] >= rq0 + nrq && rk.shape[0] >= rk0 + nrk &&
@@ -2418,6 +2475,22 @@ struct Mistral5Engine::Impl {
           if (can_fuse_qkvg) {
             const auto* cs = fitq::code_spec(rq.code);
             if (!cs) fail("mistral5 fitq1: invalid code for GDP qkv+gate in layer {}", l);
+            const size_t tile_row_bytes_chk = static_cast<size_t>(D >> 4) * static_cast<size_t>(cs->W) * sizeof(uint32_t);
+            auto check_part_bounds = [&](const fitq::TensorRecord& rec, int r0_s, int nr_s, const char* nm) {
+              const uint64_t end_row = static_cast<uint64_t>(r0_s + nr_s);
+              if (end_row * sizeof(uint16_t) > rec.s_row.nbytes ||
+                  (end_row >> 4) * tile_row_bytes_chk > rec.streams.nbytes) {
+                fail("mistral5 fitq1: GDP {} part byte size too small in layer {}", nm, l);
+              }
+              if (rec.rot_out > 1 && rec.has_out_signs &&
+                  ((end_row + 31ULL) / 32ULL) * sizeof(uint32_t) > rec.out_signs.nbytes) {
+                fail("mistral5 fitq1: GDP {} out_signs byte size too small in layer {}", nm, l);
+              }
+            };
+            check_part_bounds(rq, rq0, nrq, "wq");
+            check_part_bounds(rk, rk0, nrk, "wk");
+            check_part_bounds(rv, rv0, nrv, "wv");
+            check_part_bounds(rg, rg0, nrg, "wo_gate");
             g.qkv_fused = true;
             g.qkv_gate_fused = true;
             DevMatrix& qm = g.qkv_w;
@@ -2495,11 +2568,21 @@ struct Mistral5Engine::Impl {
           const auto& ta = ff.require(p + "attention.w_decay.weight");
           const auto& tb = ff.require(p + "attention.w_beta.weight");
           if (ta.kind == fitq::StorageKind::Exact && tb.kind == fitq::StorageKind::Exact &&
-              ta.dtype == tb.dtype &&
+              ta.dtype == tb.dtype && ta.has_data && tb.has_data &&
               (ta.dtype == fitq::ExactDtype::F16 || ta.dtype == fitq::ExactDtype::BF16 || ta.dtype == fitq::ExactDtype::F32)) {
-            g.ab_fused = true;
+            if (ta.shape.size() != 2 || ta.shape[0] != H_gdp || ta.shape[1] != D ||
+                tb.shape.size() != 2 || tb.shape[0] != H_gdp * 3 || tb.shape[1] != D) {
+              fail("mistral5 fitq1: GDP w_decay/w_beta shape mismatch in layer {} (expected [{},{}] and [{},{}])",
+                   l, H_gdp, D, H_gdp * 3, D);
+            }
             const size_t eb = fitq::exact_dtype_bytes(ta.dtype);
             const size_t rb = static_cast<size_t>(D) * eb;
+            const uint64_t need_a = static_cast<uint64_t>(Rk.h0 + Rk.H_l) * rb;
+            const uint64_t need_b = static_cast<uint64_t>((Rk.h0 + Rk.H_l) * 3) * rb;
+            if (need_a > ta.data.nbytes || need_b > tb.data.nbytes) {
+              fail("mistral5 fitq1: GDP w_decay/w_beta data size too small in layer {}", l);
+            }
+            g.ab_fused = true;
             const size_t a_b = static_cast<size_t>(Rk.H_l) * rb;
             const size_t b_b = static_cast<size_t>(Rk.H_l * 3) * rb;
             g.ab_w.type = (ta.dtype == fitq::ExactDtype::F16)
@@ -2850,7 +2933,7 @@ struct Mistral5Engine::Impl {
       }
       VX_CK_ALLOC(cudaHostAlloc(&Rk.h_ar_buf, ar_elems * sizeof(float), cudaHostAllocPortable));
     }
-    const int max_k_q8 = std::max({D, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
+    const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
     VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
 
     // MoE grouped FITQ-128 / FITQ 1.0 / standard GGUF scratch (scaled leanly on <= 14 GiB GPUs).
@@ -2861,12 +2944,14 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_xq, static_cast<size_t>(br) * (D_lat >> 7) * sizeof(kern::FitqAct128)));
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_hq, static_cast<size_t>(Rk.max_cells_cap) * (exp_ff >> 7) * sizeof(kern::FitqAct128)));
     }
-    if (cfg.exact_mode || (mf->is_fitq() && exp_ff > 4096)) {
+    if (cfg.exact_mode || (mf->is_fitq() && D_lat > 4096)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_rot_f32, static_cast<size_t>(br) * D_lat * sizeof(float)));
+    }
+    if (cfg.exact_mode || (mf->is_fitq() && exp_ff > 4096)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_h_rot, static_cast<size_t>(Rk.max_cells_cap) * exp_ff * sizeof(float)));
     }
     if (mf->is_fitq()) {
-      const int max_k_fitq1 = std::max({D, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, Rk.H_l * 64, 2 * D});
+      const int max_k_fitq1 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, Rk.H_l * 64, 2 * D});
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_i8, static_cast<size_t>(br) * static_cast<size_t>(max_k_fitq1)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_scale, static_cast<size_t>(br) * sizeof(float)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_sum, static_cast<size_t>(br) * sizeof(int32_t)));
@@ -3039,6 +3124,7 @@ struct Mistral5Engine::Impl {
     }
     if (has_partial_fitq1 && mf->is_fitq() && mf->fitq()) {
       const auto& ff = *mf->fitq();
+      ff.verify_used_source_file("fitq_stats.json");
       fitq1_pop = parse_fitq1_expert_popularity(
           ff.folder() / "fitq_stats.json", ff.names().layers, ff.names().experts, hp.n_layer, E);
     }
@@ -3120,32 +3206,15 @@ struct Mistral5Engine::Impl {
                                 uint8_t* dst_u, uint8_t* dst_d) {
       const int cnt = le1 - le0;
       const int nt = std::min(std::min(load_threads, 8), cnt / 16);
-      if (nt <= 1) {
-        for (int le = le0; le < le1; ++le) {
+      run_parallel_range(nt, le0, le1, [&](int a, int b) {
+        for (int le = a; le < b; ++le) {
           const size_t ule = static_cast<size_t>(le);
           pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, m.fitq1_up_meta[ule],
                                  dst_u + m.fitq1_up_meta[ule].slab_off);
           pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], m.fitq1_dn_meta[ule],
                                  dst_d + m.fitq1_dn_meta[ule].slab_off);
         }
-        return;
-      }
-      std::vector<std::thread> ths;
-      ths.reserve(static_cast<size_t>(nt));
-      for (int t = 0; t < nt; ++t) {
-        const int a = le0 + (t * cnt) / nt;
-        const int b = le0 + ((t + 1) * cnt) / nt;
-        ths.emplace_back([&, a, b]() {
-          for (int le = a; le < b; ++le) {
-            const size_t ule = static_cast<size_t>(le);
-            pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, m.fitq1_up_meta[ule],
-                                   dst_u + m.fitq1_up_meta[ule].slab_off);
-            pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], m.fitq1_dn_meta[ule],
-                                   dst_d + m.fitq1_dn_meta[ule].slab_off);
-          }
-        });
-      }
-      for (auto& th : ths) th.join();
+      });
     };
 
     auto pack_fitq1_indexed = [&](const fitq::FitqFile& ff, const MoeLayerWeights& m,
@@ -3153,7 +3222,7 @@ struct Mistral5Engine::Impl {
                                   uint8_t* dst_u, uint8_t* dst_d) {
       const int cnt = k1 - k0;
       const int nt = std::min(std::min(load_threads, 8), cnt / 16);
-      auto work = [&](int a, int b) {
+      run_parallel_range(nt, k0, k1, [&](int a, int b) {
         for (int k = a; k < b; ++k) {
           const int le = ord[static_cast<size_t>(k)];
           const size_t ule = static_cast<size_t>(le);
@@ -3162,17 +3231,7 @@ struct Mistral5Engine::Impl {
           pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, m.fitq1_up_meta[ule], dst_u + ou);
           pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], m.fitq1_dn_meta[ule], dst_d + od);
         }
-      };
-      if (nt <= 1) {
-        work(k0, k1);
-        return;
-      }
-      std::vector<std::thread> ths;
-      ths.reserve(static_cast<size_t>(nt));
-      for (int t = 0; t < nt; ++t) {
-        ths.emplace_back(work, k0 + (t * cnt) / nt, k0 + ((t + 1) * cnt) / nt);
-      }
-      for (auto& th : ths) th.join();
+      });
     };
 
     out_res_bytes = 0;
@@ -3641,24 +3700,12 @@ struct Mistral5Engine::Impl {
       emb_inflight = false;
     }
     const int R = static_cast<int>(tokens.size());
-    auto work = [&](int r0, int r1) {
+    const int nt = (R >= 64 && load_threads > 1) ? std::min(load_threads, R / 32) : 1;
+    run_parallel_range(nt, 0, R, [&](int r0, int r1) {
       for (int r = r0; r < r1; ++r) {
         decode_token_embedding_row(tokens[static_cast<size_t>(r)], h_emb_pinned + static_cast<size_t>(r) * D);
       }
-    };
-    if (R >= 64 && load_threads > 1) {
-      const int nt = std::min(load_threads, R / 32);
-      std::vector<std::thread> ths;
-      ths.reserve(static_cast<size_t>(nt));
-      for (int t = 0; t < nt; ++t) {
-        const int a = (t * R) / nt;
-        const int b = ((t + 1) * R) / nt;
-        ths.emplace_back(work, a, b);
-      }
-      for (auto& th : ths) th.join();
-    } else {
-      work(0, R);
-    }
+    });
     const size_t bytes = static_cast<size_t>(R) * D * sizeof(float);
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -3811,7 +3858,7 @@ struct Mistral5Engine::Impl {
     float* ar_sub = Rk.d_ar_buf + static_cast<size_t>(r0) * D_lat;
 
     if (prof_on && r == 0) prof_begin();
-    run_linear_mat(Rk, m.gate_inp, x_sc_sub, Rk.d_router_logits, rb, E, D, D, E, false, use_det);
+    run_linear_mat(Rk, m.gate_inp, x_sc_sub, Rk.d_router_logits, rb, E, D, D, E, false, use_det, false, false);
     if (m.is_fitq1) {
       fitq1::launch_m5_fitq1_router_topk_bucket_resident(
           Rk.d_router_logits, m.exp_bias, rb, E, K_top,
@@ -4025,7 +4072,7 @@ struct Mistral5Engine::Impl {
       RankCtx& R0 = ranks[0];
       VX_CK(cudaSetDevice(R0.dev));
       const MoeLayerWeights& m0 = is_mtp ? R0.mtp.moe : R0.layers[static_cast<size_t>(layer_idx)].moe;
-      run_linear_mat(R0, m0.gate_inp, R0.d_x_sc, R0.d_router_logits, R, E, D, D, E, false, det_reduce);
+      run_linear_mat(R0, m0.gate_inp, R0.d_x_sc, R0.d_router_logits, R, E, D, D, E, false, det_reduce, false, false);
       kern::launch_m5_router_topk(R0.d_router_logits, m0.exp_bias, R, E, K_top,
                                   bias_in_logits, weights_norm, routed_scale,
                                   R0.d_top_ids, R0.d_top_w, R0.stream);

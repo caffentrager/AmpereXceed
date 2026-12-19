@@ -417,7 +417,15 @@ std::vector<const TensorInfo*> ModelFiles::tensors() const {
   return out;
 }
 
-const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const { return shards_[t.shard].map.data() + t.abs_offset; }
+const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const {
+  if (fitq_) {
+    fail("tensor_data: FITQ 1.0 tensor '{}' uses multi-part storage and cannot be read as a flat GGUF blob", t.name);
+  }
+  if (t.shard < 0 || static_cast<size_t>(t.shard) >= shards_.size() || !shards_[t.shard].map.data()) {
+    fail("tensor_data: tensor '{}' references invalid shard {} or unmapped payload", t.name, t.shard);
+  }
+  return shards_[t.shard].map.data() + t.abs_offset;
+}
 
 std::vector<std::string> ModelFiles::validate() const {
   if (fitq_) {

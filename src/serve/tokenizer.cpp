@@ -1044,10 +1044,16 @@ std::string StreamDecoder::flush() {
 }
 
 // ---------------------------------------------------------------- loading
-VocabData load_vocab_dir(const fs::path& dir) {
+namespace {
+
+VocabData load_vocab_dir_impl(const fs::path& dir, const fitq::FitqFile* fitq_verify) {
   using nlohmann::json;
+  auto verify_if_fitq = [&](std::string_view fname) {
+    if (fitq_verify) fitq_verify->verify_used_source_file(fname);
+  };
   VocabData v;
   {
+    verify_if_fitq("vocab.json");
     const json vocab = json::parse(read_file(dir / "vocab.json"));
     if (!vocab.is_object()) fail("tokenizer: {} is not an object", (dir / "vocab.json").string());
     v.tokens.resize(vocab.size());
@@ -1061,6 +1067,7 @@ VocabData load_vocab_dir(const fs::path& dir) {
     }
   }
   {
+    verify_if_fitq("merges.txt");
     const std::string text = read_file(dir / "merges.txt");
     size_t a = 0;
     while (a < text.size()) {
@@ -1073,11 +1080,13 @@ VocabData load_vocab_dir(const fs::path& dir) {
     }
   }
   if (fs::exists(dir / "token_type.json")) {
+    verify_if_fitq("token_type.json");
     const json types = json::parse(read_file(dir / "token_type.json"));
     v.types.reserve(types.size());
     for (const auto& t : types) v.types.push_back(t.get<int32_t>());
   }
   if (fs::exists(dir / "tokenizer.json")) {
+    verify_if_fitq("tokenizer.json");
     const json cfg = json::parse(read_file(dir / "tokenizer.json"));
     v.model = cfg.value("model", v.model);
     v.pre = cfg.value("pre", v.pre);
@@ -1090,8 +1099,17 @@ VocabData load_vocab_dir(const fs::path& dir) {
       v.pad = sp.value("tokenizer.ggml.padding_token_id", v.pad);
     }
   }
-  if (fs::exists(dir / "chat_template.jinja")) v.chat_template = read_file(dir / "chat_template.jinja");
+  if (fs::exists(dir / "chat_template.jinja")) {
+    verify_if_fitq("chat_template.jinja");
+    v.chat_template = read_file(dir / "chat_template.jinja");
+  }
   return v;
+}
+
+}  // namespace
+
+VocabData load_vocab_dir(const fs::path& dir) {
+  return load_vocab_dir_impl(dir, nullptr);
 }
 
 namespace {
@@ -1128,18 +1146,32 @@ std::string decode_base64(std::string_view in) {
 
 }  // namespace
 
-VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& folder_dir) {
+namespace {
+
+VocabData load_vocab_tekken_json_impl(const fs::path& tekken_path, const fs::path& folder_dir,
+                                      const fitq::FitqFile* fitq_verify) {
   using nlohmann::json;
   const json root = json::parse(read_file(tekken_path));
   if (!root.is_object() || !root.contains("vocab") || !root["vocab"].is_array()) {
     fail("tokenizer: {} is not a valid tekken.json file", tekken_path.string());
   }
   const json& cfg = root.contains("config") && root["config"].is_object() ? root["config"] : json::object();
-  const size_t n_special = static_cast<size_t>(cfg.value("default_num_special_tokens", 1000));
+  const int64_t n_special_i64 = cfg.value("default_num_special_tokens", int64_t{1000});
+  if (n_special_i64 < 0) {
+    fail("tokenizer: tekken.json negative default_num_special_tokens {}", n_special_i64);
+  }
+  const size_t n_special = static_cast<size_t>(n_special_i64);
   const json& jvocab = root["vocab"];
-  const size_t vocab_default = static_cast<size_t>(
-      cfg.value("default_vocab_size", static_cast<int64_t>(n_special + jvocab.size())));
-  const size_t total = std::max(vocab_default, n_special + jvocab.size());
+  const int64_t raw_total_i64 = static_cast<int64_t>(n_special + jvocab.size());
+  const int64_t vocab_default_i64 = cfg.contains("default_vocab_size")
+                                        ? cfg["default_vocab_size"].get<int64_t>()
+                                        : cfg.value("num_vocab_tokens", raw_total_i64);
+  if (vocab_default_i64 < n_special_i64) {
+    fail("tokenizer: tekken.json default_vocab_size {} < default_num_special_tokens {}",
+         vocab_default_i64, n_special_i64);
+  }
+  // Active Tekken vocabulary size is default_vocab_size; extra tail ranks >= total are inactive.
+  const size_t total = static_cast<size_t>(vocab_default_i64);
 
   VocabData v;
   v.model = "gpt2";
@@ -1148,7 +1180,7 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
   v.add_bos = true;
   v.ignore_merges = true;
   v.tokens.resize(total);
-  v.types.assign(total, kTokNormal);
+  v.types.assign(total, kTokUnused);
 
   // Fill reserved special slots [0..n_special) first so gaps get unique unused labels.
   for (size_t i = 0; i < n_special && i < total; ++i) {
@@ -1183,10 +1215,11 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
   for (const auto& ent : jvocab) {
     if (!ent.is_object() || !ent.contains("rank") || !ent.contains("token_bytes")) continue;
     const int64_t rk = ent["rank"].get<int64_t>();
-    const size_t id = n_special + static_cast<size_t>(rk);
-    if (rk < 0 || id >= total) {
-      fail("tokenizer: tekken.json vocab rank {} (id {}) out of range [0..{})", rk, id, total);
+    if (rk < 0) {
+      fail("tokenizer: tekken.json negative vocab rank {}", rk);
     }
+    const size_t id = n_special + static_cast<size_t>(rk);
+    if (id >= total) continue;  // Clamp to active default_vocab_size per Tekken spec
     const std::string raw = decode_base64(ent["token_bytes"].get<std::string>());
     std::string bpe_str;
     bpe_str.reserve(raw.size() * 2);
@@ -1197,8 +1230,10 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
 
   const fs::path base_dir = folder_dir.empty() ? tekken_path.parent_path() : folder_dir;
   if (fs::exists(base_dir / "chat_template.jinja")) {
+    if (fitq_verify) fitq_verify->verify_used_source_file("chat_template.jinja");
     v.chat_template = read_file(base_dir / "chat_template.jinja");
   } else if (fs::exists(base_dir / "tokenizer_config.json")) {
+    if (fitq_verify) fitq_verify->verify_used_source_file("tokenizer_config.json");
     try {
       const json tc = json::parse(read_file(base_dir / "tokenizer_config.json"));
       if (tc.contains("chat_template") && tc["chat_template"].is_string()) {
@@ -1291,19 +1326,54 @@ VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& fo
   return v;
 }
 
+}  // namespace
+
+VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& folder_dir) {
+  return load_vocab_tekken_json_impl(tekken_path, folder_dir, nullptr);
+}
+
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
   if (mf.is_fitq()) {
     const auto* ff = mf.fitq();
+    VocabData v;
     const fs::path tk_p = ff->folder() / "tekken.json";
     std::error_code ec;
     if (fs::is_regular_file(tk_p, ec)) {
       ff->verify_used_source_file("tekken.json");
-      return load_vocab_tekken_json(tk_p, ff->folder());
+      v = load_vocab_tekken_json_impl(tk_p, ff->folder(), ff);
+    } else if (fs::is_regular_file(ff->folder() / "vocab.json", ec)) {
+      v = load_vocab_dir_impl(ff->folder(), ff);
+    } else {
+      fail("tokenizer: FITQ model folder '{}' has no tekken.json or vocab.json", ff->folder().string());
     }
-    if (fs::is_regular_file(ff->folder() / "vocab.json", ec)) {
-      return load_vocab_dir(ff->folder());
+    // Validate tokenizer vocab fits within model effective_vocab() (config.json vocab_size & embedding/head rows).
+    size_t model_eff_vocab = 0;
+    auto clamp_min_pos = [&](int64_t n) {
+      if (n > 0) {
+        const size_t sn = static_cast<size_t>(n);
+        model_eff_vocab = (model_eff_vocab > 0) ? std::min(model_eff_vocab, sn) : sn;
+      }
+    };
+    const fs::path cfg_p = ff->folder() / "config.json";
+    if (fs::is_regular_file(cfg_p, ec)) {
+      ff->verify_used_source_file("config.json");
+      try {
+        const auto cj = nlohmann::json::parse(read_file(cfg_p));
+        if (cj.is_object()) {
+          const auto& tc = (cj.contains("text_config") && cj["text_config"].is_object()) ? cj["text_config"] : cj;
+          if (tc.contains("vocab_size") && tc["vocab_size"].is_number_integer()) {
+            clamp_min_pos(tc["vocab_size"].get<int64_t>());
+          }
+        }
+      } catch (...) {
+      }
     }
-    fail("tokenizer: FITQ model folder '{}' has no tekken.json or vocab.json", ff->folder().string());
+    if (const auto* er = ff->find(ff->names().embedding); er && er->shape.size() == 2) clamp_min_pos(er->shape[0]);
+    if (const auto* hr = ff->find(ff->names().head); hr && hr->shape.size() == 2) clamp_min_pos(hr->shape[0]);
+    if (model_eff_vocab > 0 && v.tokens.size() > model_eff_vocab) {
+      fail("tokenizer: active vocab size {} exceeds FITQ model effective_vocab {}", v.tokens.size(), model_eff_vocab);
+    }
+    return v;
   }
   using gguf::ValueType;
   VocabData v;

@@ -217,7 +217,8 @@ void write_synthetic_fitq(const std::filesystem::path& path,
                           bool bad_sig = false,
                           bool bad_align = false,
                           bool bad_gap = false,
-                          bool add_unknown = false) {
+                          bool add_unknown = false,
+                          const std::string& source_files_json = "{}") {
   // Sorted tensor order (§3.3):
   //   If add_unknown: "future.x" [0..16), "in.s" [64..68), "w.weight" [128..192)
   //   Else:           "in.s" [0..4),      "w.weight" [64..128)
@@ -264,7 +265,7 @@ void write_synthetic_fitq(const std::filesystem::path& path,
     return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"a8\",\"model\":{\"model_type\":\"test\"},"
            "\"names\":{\"embedding\":\"tok_embeddings.weight\",\"experts\":\"experts\","
            "\"head\":\"output.weight\",\"layers\":\"layers.\"},"
-           "\"signature\":\"" + sig_val + "\",\"snapshot\":\"1.0\",\"source_files\":{},"
+           "\"signature\":\"" + sig_val + "\",\"snapshot\":\"1.0\",\"source_files\":" + source_files_json + ","
            "\"tensor_sha256\":" + tsha + ",\"weights_sha256\":\"" + wsha +
            "\"},\"tensors\":" + tensors + ",\"version\":1}";
   };
@@ -310,6 +311,14 @@ void test_container_and_refusals() {
     try { (void)ff.require("future.x"); } catch (const std::exception&) { threw_unknown = true; }
     check(threw_unknown, "require(unknown) throws per §11.1");
     check(ff.validate_all(true).empty(), "validate_all(true) passes");
+
+    // P1-01 regression: ModelFiles::tensor_data() must throw cleanly on FITQ containers instead of dereferencing null.
+    const auto mf = vx::gguf::ModelFiles::open(p);
+    const auto* ti = mf.tensor("w.weight");
+    check(mf.is_fitq() && ti != nullptr, "ModelFiles::open exposes FITQ tensor metadata");
+    bool threw_td = false;
+    try { (void)mf.tensor_data(*ti); } catch (const std::exception&) { threw_td = true; }
+    check(threw_td, "ModelFiles::tensor_data refuses FITQ multi-part container");
   }
 
   // 2. Refusal tests (§11.1)
@@ -421,6 +430,126 @@ void test_tekken_tokenizer() {
 
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
+
+  // P1-07 regression: Tekken active vocab clamping (default_vocab_size < n_special + raw vocab entries)
+  {
+    const auto clamp_dir = std::filesystem::temp_directory_path() / "vx_tekken_clamp_test";
+    std::filesystem::remove_all(clamp_dir, ec);
+    std::filesystem::create_directories(clamp_dir, ec);
+    auto write_tk = [&](const std::filesystem::path& fp, int def_vocab) {
+      std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+      out << "{\"config\":{\"default_num_special_tokens\":1000,\"default_vocab_size\":" << def_vocab
+          << ",\"version\":\"v15\"},\"special_tokens\":["
+          << "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+          << "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true}],"
+          << "\"vocab\":[";
+      for (int b = 0; b < 256; ++b) {
+        const uint8_t byte = static_cast<uint8_t>(b);
+        if (b > 0) out << ",";
+        out << "{\"rank\":" << b << ",\"token_bytes\":\"" << base64_encode(&byte, 1) << "\",\"token_str\":null}";
+      }
+      out << ",{\"rank\":256,\"token_bytes\":\"SGk=\",\"token_str\":\"Hi\"}]}";
+    };
+    const auto tk_clamp = clamp_dir / "tekken.json";
+    write_tk(tk_clamp, 1256);
+    vx::serve::Tokenizer ctok(vx::serve::load_vocab_tekken_json(tk_clamp, clamp_dir));
+    check(ctok.data().tokens.size() == 1256, "tekken default_vocab_size=1256 clamps inactive rank 256");
+    const auto cids = ctok.encode("Hi", false);
+    // 'H' = 72 -> 1072, 'i' = 105 -> 1105 (both < 1256, never inactive id 1256)
+    check(cids.size() == 2 && cids[0] == 1072 && cids[1] == 1105, "tekken clamped encode stays inside active vocab");
+
+    // P1-07 + P1-08 regression: FITQ companion integrity (chat_template.jinja, tokenizer_config.json, vocab.json)
+    // and active vocab <= config.json vocab_size check.
+    auto sf_entry = [](const std::string& name, const std::string& content) {
+      return "\"" + name + "\":{\"bytes\":" + std::to_string(content.size()) +
+             ",\"sha256\":\"" + vx::core::sha256_hex(content.data(), content.size()) + "\"}";
+    };
+    auto write_str = [](const std::filesystem::path& fp, const std::string& s) {
+      std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+      out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    auto read_str = [](const std::filesystem::path& fp) {
+      std::ifstream in(fp, std::ios::binary);
+      return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    // Case A: Tekken + chat_template.jinja + config.json verified & tampered refusal
+    const std::string tk_s = read_str(tk_clamp);
+    const std::string cfg_ok = "{\"model_type\":\"nemochonk\",\"vocab_size\":1256}";
+    const std::string ct_ok = "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}";
+    write_str(clamp_dir / "config.json", cfg_ok);
+    write_str(clamp_dir / "chat_template.jinja", ct_ok);
+    const std::string sf_a = "{" + sf_entry("chat_template.jinja", ct_ok) + "," +
+                             sf_entry("config.json", cfg_ok) + "," +
+                             sf_entry("tekken.json", tk_s) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_a);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      const auto vd = vx::serve::load_vocab_gguf(mf);
+      check(vd.tokens.size() == 1256 && vd.chat_template == ct_ok, "FITQ tekken + chat_template.jinja verified load");
+    }
+    write_str(clamp_dir / "chat_template.jinja", ct_ok + " TAMPERED");
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "tampered chat_template.jinja refused by FITQ source_files integrity check");
+    }
+
+    // Case B: Tekken + tokenizer_config.json tampered refusal (must not be swallowed by catch)
+    std::filesystem::remove(clamp_dir / "chat_template.jinja", ec);
+    const std::string tc_ok = "{\"chat_template\":\"{{ bos_token }}\"}";
+    write_str(clamp_dir / "tokenizer_config.json", tc_ok);
+    const std::string sf_b = "{" + sf_entry("config.json", cfg_ok) + "," +
+                             sf_entry("tekken.json", tk_s) + "," +
+                             sf_entry("tokenizer_config.json", tc_ok) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_b);
+    write_str(clamp_dir / "tokenizer_config.json", "{\"chat_template\":\"TAMPERED\"}");
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "tampered tokenizer_config.json refused by FITQ source_files integrity check");
+    }
+
+    // Case C: Tekken vocab_default exceeding model effective_vocab refused
+    std::filesystem::remove(clamp_dir / "tokenizer_config.json", ec);
+    write_tk(tk_clamp, 1257);
+    const std::string tk_big = read_str(tk_clamp);
+    const std::string sf_c = "{" + sf_entry("config.json", cfg_ok) + "," +
+                             sf_entry("tekken.json", tk_big) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_c);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "FITQ tekken vocab > model vocab_size refused");
+    }
+
+    // Case D: vocab.json fallback integrity check
+    std::filesystem::remove(tk_clamp, ec);
+    const std::string vj_ok = "{\"a\":0,\"b\":1}";
+    const std::string mg_ok = "#version: 0.2\n";
+    write_str(clamp_dir / "vocab.json", vj_ok);
+    write_str(clamp_dir / "merges.txt", mg_ok);
+    const std::string sf_d = "{" + sf_entry("config.json", cfg_ok) + "," +
+                             sf_entry("merges.txt", mg_ok) + "," +
+                             sf_entry("vocab.json", vj_ok) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_d);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      const auto vd = vx::serve::load_vocab_gguf(mf);
+      check(vd.tokens.size() == 2, "FITQ vocab.json fallback verified load");
+    }
+    write_str(clamp_dir / "vocab.json", "{\"a\":1,\"b\":0}");
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "tampered vocab.json fallback refused by FITQ source_files integrity check");
+    }
+    std::filesystem::remove_all(clamp_dir, ec);
+  }
 
   // Optional real tekken.json round-trip test when VX_FITQ1_TEKKEN_PATH is set
   if (const auto tk_opt = vx::platform::env_utf8("VX_FITQ1_TEKKEN_PATH"); tk_opt && !tk_opt->empty()) {

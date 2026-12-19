@@ -1857,6 +1857,9 @@ void launch_m5_fitq1_rot_a8(const float* x, const uint32_t* sign_in, int R, int 
                             int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                             float* f32_tmp, cudaStream_t s) {
   if (R <= 0 || K <= 0) return;
+  if (K > 4096 && !f32_tmp) {
+    fail("mistral5 fitq1: launch_m5_fitq1_rot_a8 K={} > 4096 requires non-null f32_tmp", K);
+  }
   const int b = (rot_in > 1) ? rot_in : 1;
   const size_t smem = static_cast<size_t>((K <= 4096) ? std::max(K, 256) : std::max(b, 256)) * sizeof(float);
   m5_fitq1_rot_row_kernel<false><<<static_cast<unsigned>(R), 256, smem, s>>>(
@@ -1867,6 +1870,9 @@ void launch_m5_fitq1_rot_f32(const float* x, const uint32_t* sign_in, int R, int
                              bool apply_relu2, float clamp_c,
                              float* x_rot_out, cudaStream_t s) {
   if (R <= 0 || K <= 0) return;
+  if (!x_rot_out) {
+    fail("mistral5 fitq1: launch_m5_fitq1_rot_f32 requires non-null x_rot_out");
+  }
   const int b = (rot_in > 1) ? rot_in : 1;
   const size_t smem = static_cast<size_t>(std::max(b, 256)) * sizeof(float);
   m5_fitq1_rot_row_kernel<true><<<static_cast<unsigned>(R), 256, smem, s>>>(
@@ -1879,6 +1885,9 @@ void launch_m5_fitq1_moe_rot_a8(const float* h_in, const Fitq1ExpertDesc* dn_des
                                 int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                                 float* f32_tmp, cudaStream_t s, const int32_t* d_counts) {
   if (cells_max <= 0 || ng_max <= 0 || K <= 0) return;
+  if (K > 4096 && !f32_tmp) {
+    fail("mistral5 fitq1: launch_m5_fitq1_moe_rot_a8 K={} > 4096 requires non-null f32_tmp", K);
+  }
   const int max_b = std::min(4096, K & (-K));
   const size_t smem = static_cast<size_t>((K <= 4096) ? std::max(K, 256) : std::max(max_b, 256)) * sizeof(float);
   m5_fitq1_moe_rot_cell_kernel<false><<<static_cast<unsigned>(cells_max), 256, smem, s>>>(
@@ -1891,6 +1900,9 @@ void launch_m5_fitq1_moe_rot_f32(const float* h_in, const Fitq1ExpertDesc* dn_de
                                  bool apply_relu2, float clamp_c,
                                  float* x_rot_out, cudaStream_t s, const int32_t* d_counts) {
   if (cells_max <= 0 || ng_max <= 0 || K <= 0) return;
+  if (!x_rot_out) {
+    fail("mistral5 fitq1: launch_m5_fitq1_moe_rot_f32 requires non-null x_rot_out");
+  }
   const int max_b = std::min(4096, K & (-K));
   const size_t smem = static_cast<size_t>(std::max(max_b, 256)) * sizeof(float);
   m5_fitq1_moe_rot_cell_kernel<true><<<static_cast<unsigned>(cells_max), 256, smem, s>>>(
