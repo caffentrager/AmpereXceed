@@ -498,7 +498,7 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
     if (!kv_low.empty() && kv_low != "auto") {
       cli_kv = parse_kv_mode(kv_low);
       if (!cli_kv.has_value()) {
-        fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, auto)", *kv);
+        fail("mistral5: unknown --kv mode '{}' (supported: f16, k32, f32, k16v8, i8, k8v4, q4, auto)", *kv);
       }
       validate_arch_kv_mode(model::ArchKind::Mistral5, *cli_kv, "mistral5");
       cli_kv_was_set = true;

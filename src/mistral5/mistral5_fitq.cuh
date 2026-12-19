@@ -550,7 +550,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
   using Tr = vx::quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kWStride = ((BB + 7) / 4) | 1;  // odd stride -> zero SMEM bank conflicts
-  constexpr int kGrpNcMax = 16;
+  constexpr int kGrpNcMax = 32;  // 4 N-tiles x 8 cells -> 2x fewer HBM weight reads & trellis decodes on prefill!
 
   __shared__ uint32_t sm_w[2][4][16][kWStride];
   __shared__ uint8_t sm_odd[2][4][16];
@@ -582,14 +582,16 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
   for (int ec = e0; ec < e1; ec += kGrpNcMax) {
     const int nc = min(kGrpNcMax, e1 - ec);
     const bool has_t1 = (nc > 8);
-    const int ar_g0 = (g_id < nc) ? (IsDown ? (ec + g_id) : cell_row[ec + g_id]) : (IsDown ? ec : cell_row[ec]);
-    const int ar_g1 = (has_t1 && (8 + g_id) < nc) ? (IsDown ? (ec + 8 + g_id) : cell_row[ec + 8 + g_id])
-                                                  : (IsDown ? ec : cell_row[ec]);
-    const FitqAct128* xq_col0 = xq + static_cast<int64_t>(ar_g0) * nb;
-    const FitqAct128* xq_col1 = xq + static_cast<int64_t>(ar_g1) * nb;
+    const bool has_t2 = (nc > 16);
+    const bool has_t3 = (nc > 24);
+    const int fallback_ar = IsDown ? ec : cell_row[ec];
+    const int ar_g0 = (g_id < nc) ? (IsDown ? (ec + g_id) : cell_row[ec + g_id]) : fallback_ar;
+    const int ar_g1 = (has_t1 && (8 + g_id) < nc) ? (IsDown ? (ec + 8 + g_id) : cell_row[ec + 8 + g_id]) : fallback_ar;
+    const int ar_g2 = (has_t2 && (16 + g_id) < nc) ? (IsDown ? (ec + 16 + g_id) : cell_row[ec + 16 + g_id]) : fallback_ar;
+    const int ar_g3 = (has_t3 && (24 + g_id) < nc) ? (IsDown ? (ec + 24 + g_id) : cell_row[ec + 24 + g_id]) : fallback_ar;
 
     auto stage_blk = [&](int blk, int stg) {
-#pragma unroll
+#pragma unroll 2
       for (int pr = 0; pr < 8; ++pr) {
         const int r_loc = pr * 2 + sub_r;
         const int row = row_base + r_loc;
@@ -604,6 +606,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
 
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int b = 0; b < nb; ++b) {
       const int cur = b & 1;
       if (b + 1 < nb) {
@@ -614,14 +618,14 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
       }
       __syncwarp();
 
-      const FitqAct128* ax_g0 = xq_col0 + b;
-      const FitqAct128* ax_g1 = xq_col1 + b;
       const uint32_t* w_dec = sm_w[cur][warp][dec_row];
       const bool odd_dec = sm_odd[cur][warp][dec_row] != 0;
 
       int32_t id0[4] = {0, 0, 0, 0};
       int32_t id1[4] = {0, 0, 0, 0};
-#pragma unroll
+      int32_t id2[4] = {0, 0, 0, 0};
+      int32_t id3[4] = {0, 0, 0, 0};
+#pragma unroll 1
       for (int s32 = 0; s32 < 4; ++s32) {
         uint32_t q[4];
         decode_4steps_smem<FTYPE>(w_dec, 0, odd_dec, 2 * s32 + dec_hi, q);
@@ -632,43 +636,50 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
         const uint32_t a1 = sm_q[warp][32 + lane];
         const uint32_t a2 = sm_q[warp][64 + lane];
         const uint32_t a3 = sm_q[warp][96 + lane];
-        const int32_t b0 = __ldg(&ax_g0->qs[8 * s32 + t_id]);
-        const int32_t b1 = __ldg(&ax_g0->qs[8 * s32 + 4 + t_id]);
+        const FitqAct128* ax0 = xq + (static_cast<int64_t>(ar_g0) * nb + b);
+        const int32_t b0 = __ldg(&ax0->qs[8 * s32 + t_id]);
+        const int32_t b1 = __ldg(&ax0->qs[8 * s32 + 4 + t_id]);
         vx::gpu::mma_m16n8k32_s32_u8_s8(id0[0], id0[1], id0[2], id0[3], a0, a1, a2, a3, b0, b1);
         if (has_t1) {
-          const int32_t b0_1 = __ldg(&ax_g1->qs[8 * s32 + t_id]);
-          const int32_t b1_1 = __ldg(&ax_g1->qs[8 * s32 + 4 + t_id]);
+          const FitqAct128* ax1 = xq + (static_cast<int64_t>(ar_g1) * nb + b);
+          const int32_t b0_1 = __ldg(&ax1->qs[8 * s32 + t_id]);
+          const int32_t b1_1 = __ldg(&ax1->qs[8 * s32 + 4 + t_id]);
           vx::gpu::mma_m16n8k32_s32_u8_s8(id1[0], id1[1], id1[2], id1[3], a0, a1, a2, a3, b0_1, b1_1);
+        }
+        if (has_t2) {
+          const FitqAct128* ax2 = xq + (static_cast<int64_t>(ar_g2) * nb + b);
+          const int32_t b0_2 = __ldg(&ax2->qs[8 * s32 + t_id]);
+          const int32_t b1_2 = __ldg(&ax2->qs[8 * s32 + 4 + t_id]);
+          vx::gpu::mma_m16n8k32_s32_u8_s8(id2[0], id2[1], id2[2], id2[3], a0, a1, a2, a3, b0_2, b1_2);
+        }
+        if (has_t3) {
+          const FitqAct128* ax3 = xq + (static_cast<int64_t>(ar_g3) * nb + b);
+          const int32_t b0_3 = __ldg(&ax3->qs[8 * s32 + t_id]);
+          const int32_t b1_3 = __ldg(&ax3->qs[8 * s32 + 4 + t_id]);
+          vx::gpu::mma_m16n8k32_s32_u8_s8(id3[0], id3[1], id3[2], id3[3], a0, a1, a2, a3, b0_3, b1_3);
         }
         __syncwarp();
       }
 
       const float sc_lo = fitq_smem_d(sm_w[cur][warp][g_id], 0, sm_odd[cur][warp][g_id] != 0);
       const float sc_hi = fitq_smem_d(sm_w[cur][warp][g_id + 8], 0, sm_odd[cur][warp][g_id + 8] != 0);
-      {
-        const float my_as = (t_id == 0) ? __ldg(&ax_g0->scale) : 0.0f;
-        const float my_am = (t_id == 0) ? __ldg(&ax_g0->sum_a) : 0.0f;
+      auto fold_tile = [&](int ar_g, const int32_t (&id)[4], float (&acc)[4]) {
+        const FitqAct128* ax = xq + (static_cast<int64_t>(ar_g) * nb + b);
+        const float my_as = (t_id == 0) ? __ldg(&ax->scale) : 0.0f;
+        const float my_am = (t_id == 0) ? __ldg(&ax->sum_a) : 0.0f;
         const float as0 = __shfl_sync(0xFFFFFFFFu, my_as, 8 * t_id);
         const float am0 = __shfl_sync(0xFFFFFFFFu, my_am, 8 * t_id);
         const float as1 = __shfl_sync(0xFFFFFFFFu, my_as, 8 * t_id + 4);
         const float am1 = __shfl_sync(0xFFFFFFFFu, my_am, 8 * t_id + 4);
-        acc0[0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id0[0])) * (sc_lo * as0);
-        acc0[1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id0[1])) * (sc_lo * as1);
-        acc0[2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id0[2])) * (sc_hi * as0);
-        acc0[3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id0[3])) * (sc_hi * as1);
-      }
-      if (has_t1) {
-        const float my_as = (t_id == 0) ? __ldg(&ax_g1->scale) : 0.0f;
-        const float my_am = (t_id == 0) ? __ldg(&ax_g1->sum_a) : 0.0f;
-        const float as0 = __shfl_sync(0xFFFFFFFFu, my_as, 8 * t_id);
-        const float am0 = __shfl_sync(0xFFFFFFFFu, my_am, 8 * t_id);
-        const float as1 = __shfl_sync(0xFFFFFFFFu, my_as, 8 * t_id + 4);
-        const float am1 = __shfl_sync(0xFFFFFFFFu, my_am, 8 * t_id + 4);
-        acc1[0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id1[0])) * (sc_lo * as0);
-        acc1[1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id1[1])) * (sc_lo * as1);
-        acc1[2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id1[2])) * (sc_hi * as0);
-        acc1[3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id1[3])) * (sc_hi * as1);
-      }
+        acc[0] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[0])) * (sc_lo * as0);
+        acc[1] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[1])) * (sc_lo * as1);
+        acc[2] += __fmaf_rn(-Tr::kCentre, am0, static_cast<float>(id[2])) * (sc_hi * as0);
+        acc[3] += __fmaf_rn(-Tr::kCentre, am1, static_cast<float>(id[3])) * (sc_hi * as1);
+      };
+      fold_tile(ar_g0, id0, acc0);
+      if (has_t1) fold_tile(ar_g1, id1, acc1);
+      if (has_t2) fold_tile(ar_g2, id2, acc2);
+      if (has_t3) fold_tile(ar_g3, id3, acc3);
       __syncwarp();
     }
 
@@ -700,6 +711,18 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
       emit(r_lo, 8 + c1, acc1[1]);
       emit(r_hi, 8 + c0, acc1[2]);
       emit(r_hi, 8 + c1, acc1[3]);
+    }
+    if (has_t2) {
+      emit(r_lo, 16 + c0, acc2[0]);
+      emit(r_lo, 16 + c1, acc2[1]);
+      emit(r_hi, 16 + c0, acc2[2]);
+      emit(r_hi, 16 + c1, acc2[3]);
+    }
+    if (has_t3) {
+      emit(r_lo, 24 + c0, acc3[0]);
+      emit(r_lo, 24 + c1, acc3[1]);
+      emit(r_hi, 24 + c0, acc3[2]);
+      emit(r_hi, 24 + c1, acc3[3]);
     }
   }
 #else

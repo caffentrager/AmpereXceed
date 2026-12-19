@@ -31,7 +31,7 @@ struct Mistral5Config {
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
   bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
-  KvMode kv_mode = KvMode::F16;     // F16 (default) or F32 (exact mode)
+  KvMode kv_mode = KvMode::F16;     // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32 (exact mode)
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
@@ -43,26 +43,54 @@ struct Mistral5Config {
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
 };
 
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+struct TopKRow {
+  std::vector<int32_t> ids;
+  std::vector<float> vals;
+};
+
+// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
+// used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
+struct LogitShapeRow {
+  std::vector<uint32_t> mask_words;  // empty = unmasked; otherwise (V + 31) / 32 bitset words (1 = allowed)
+  std::vector<int32_t> pen_ids;      // <= 64 unique token ids in penalty window
+  std::vector<int32_t> pen_cnts;     // occurrence counts matching pen_ids
+  float repeat_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  bool has_mask() const { return !mask_words.empty(); }
+  bool has_penalties() const {
+    return !pen_ids.empty() &&
+           (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
+  }
+};
+
 struct StepRowIn {
   int slot = -1;
   int32_t token = 0;
   bool want_logits = false;
+  int top_k = 0;            // 0 = argmax only; 1..128 = return exact global top-K in StepOut::topk
+  LogitShapeRow shape{};    // optional GPU grammar mask / <=64 penalty shaping (ignored if want_logits)
 };
 
 struct StepOut {
   std::vector<int32_t> argmax;
   std::vector<std::vector<float>> logits;  // populated for rows with want_logits == true
+  std::vector<TopKRow> topk;               // populated for rows with !want_logits && top_k > 0
 };
 
 struct ChainVerifyIn {
   int slot = -1;
-  std::vector<int32_t> tokens;      // [root, draft_1, ..., draft_d] (length >= 1)
-  bool want_logits = true;          // compute and return full vocab logits for every token in chain
+  std::vector<int32_t> tokens;        // [root, draft_1, ..., draft_d] (length >= 1)
+  bool want_logits = true;            // compute and return full vocab logits for every token in chain
+  int top_k = 0;                      // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
+  std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
 };
 
 struct ChainVerifyOut {
   std::vector<int32_t> argmax;             // [chain_len]
   std::vector<std::vector<float>> logits;  // [chain_len][V] if want_logits
+  std::vector<TopKRow> topk;               // [chain_len] if !want_logits && top_k > 0
 };
 
 struct ChainCommitIn {
@@ -137,6 +165,12 @@ class Mistral5Engine {
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,
                        std::vector<int32_t>& argmax_out);
+  // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
+  void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                              bool use_trunk_h, int top_k,
+                              const std::vector<LogitShapeRow>& shapes,
+                              std::vector<TopKRow>& topk_out,
+                              std::vector<int32_t>& argmax_out);
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
   void commit_chains(const std::vector<ChainCommitIn>& commits);
 

@@ -160,7 +160,8 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   const uint64_t kl = static_cast<uint64_t>(std::max(s.key_len, 0));
   const uint64_t vl = static_cast<uint64_t>(std::max(s.value_len, 0));
   uint64_t kv_per_head = 0;
-  const bool qjl_on = kv_qjl_env_enabled();
+  // Mistral 5 (ix_matches_kv_dtype) uses NVFP4 + 256-pt Hadamard for Q4 KV without TurboQuant QJL sidecar.
+  const bool qjl_on = !s.ix_matches_kv_dtype && kv_qjl_env_enabled();
   if (c.kv_mode.has_value()) {
     kv_per_head = kv_k_span_bytes(*c.kv_mode, kl) + kv_v_span_bytes(*c.kv_mode, vl) +
                   kv_k_scale_span_bytes(*c.kv_mode, kl) + kv_v_scale_span_bytes(*c.kv_mode, vl) +

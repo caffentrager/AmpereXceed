@@ -149,15 +149,14 @@ StateShape state_shape(const model::ModelBinding& mb);
 
 // Shared per-architecture KV precision capability check (planner, CLI, and GPU backends).
 inline bool arch_supports_kv_mode(model::ArchKind arch, KvMode m) {
-  if (arch == model::ArchKind::Mistral5) {
-    return m == KvMode::F16 || m == KvMode::F32;
-  }
+  (void)arch;
+  (void)m;
   return true;
 }
 
 inline void validate_arch_kv_mode(model::ArchKind arch, KvMode m, const char* where = "plan") {
   if (!arch_supports_kv_mode(arch, m)) {
-    fail("{}: --kv {} is not supported on mistral5 models (supported: f16, f32)", where, kv_mode_name(m));
+    fail("{}: --kv {} is not supported on this architecture", where, kv_mode_name(m));
   }
 }
 

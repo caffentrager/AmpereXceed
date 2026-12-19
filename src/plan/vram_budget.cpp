@@ -626,8 +626,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.verify_mode = sel.verify;
   vbi.auto_lossless_only = auto_vp_lossless;
   vbi.has_tier_ssd = opts.has_tier_ssd;
-  vbi.allow_kv_int8 = !is_m5 && !sel.has_disable("kv_int8") && !auto_vp_lossless;
-  vbi.allow_kv_q4 = !is_m5 && !sel.has_disable("kv_q4") && !auto_vp_lossless;
+  vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
+  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
   vbi.allow_dense_rq = allow_dense_rq;
   vbi.allow_head_rq = allow_head_rq;
   bool d2_use_q8 = true;
