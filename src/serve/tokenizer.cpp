@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/error.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "llama/unicode-data.h"
 
@@ -1093,7 +1094,212 @@ VocabData load_vocab_dir(const fs::path& dir) {
   return v;
 }
 
+namespace {
+
+std::string decode_base64(std::string_view in) {
+  static constexpr std::array<int8_t, 256> kDec = [] {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    for (int i = 0; i < 26; ++i) t[static_cast<size_t>('A' + i)] = static_cast<int8_t>(i);
+    for (int i = 0; i < 26; ++i) t[static_cast<size_t>('a' + i)] = static_cast<int8_t>(26 + i);
+    for (int i = 0; i < 10; ++i) t[static_cast<size_t>('0' + i)] = static_cast<int8_t>(52 + i);
+    t[static_cast<size_t>('+')] = 62;
+    t[static_cast<size_t>('/')] = 63;
+    return t;
+  }();
+  std::string out;
+  out.reserve((in.size() * 3) / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : in) {
+    if (c == '=') break;
+    if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+    const int8_t v = kDec[c];
+    if (v < 0) fail("tokenizer: invalid base64 byte 0x{:02X} in tekken.json", c);
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+VocabData load_vocab_tekken_json(const fs::path& tekken_path, const fs::path& folder_dir) {
+  using nlohmann::json;
+  const json root = json::parse(read_file(tekken_path));
+  if (!root.is_object() || !root.contains("vocab") || !root["vocab"].is_array()) {
+    fail("tokenizer: {} is not a valid tekken.json file", tekken_path.string());
+  }
+  const json& cfg = root.contains("config") && root["config"].is_object() ? root["config"] : json::object();
+  const size_t n_special = static_cast<size_t>(cfg.value("default_num_special_tokens", 1000));
+  const json& jvocab = root["vocab"];
+  const size_t vocab_default = static_cast<size_t>(
+      cfg.value("default_vocab_size", static_cast<int64_t>(n_special + jvocab.size())));
+  const size_t total = std::max(vocab_default, n_special + jvocab.size());
+
+  VocabData v;
+  v.model = "gpt2";
+  const std::string pat = cfg.value("pattern", std::string{});
+  v.pre = (pat.find("{1,3}") != std::string::npos) ? "tekken-num3" : "tekken";
+  v.add_bos = true;
+  v.ignore_merges = true;
+  v.tokens.resize(total);
+  v.types.assign(total, kTokNormal);
+
+  // Fill reserved special slots [0..n_special) first so gaps get unique unused labels.
+  for (size_t i = 0; i < n_special && i < total; ++i) {
+    v.tokens[i] = "<SPECIAL_" + std::to_string(i) + ">";
+    v.types[i] = kTokUnused;
+  }
+  if (root.contains("special_tokens") && root["special_tokens"].is_array()) {
+    for (const auto& sp : root["special_tokens"]) {
+      if (!sp.is_object() || !sp.contains("rank") || !sp.contains("token_str")) continue;
+      const int64_t rk = sp["rank"].get<int64_t>();
+      if (rk < 0 || static_cast<size_t>(rk) >= total) {
+        fail("tokenizer: tekken.json special token rank {} out of range [0..{})", rk, total);
+      }
+      const std::string s = sp["token_str"].get<std::string>();
+      const bool is_ctrl = sp.value("is_control", true);
+      const size_t id = static_cast<size_t>(rk);
+      v.tokens[id] = s;
+      // Reserved placeholder tokens (<SPECIAL_N>) stay kTokUnused so grammar tries skip them cleanly.
+      const bool is_placeholder = (s.rfind("<SPECIAL_", 0) == 0 && !s.empty() && s.back() == '>');
+      v.types[id] = is_placeholder ? kTokUnused : (is_ctrl ? kTokControl : kTokUserDefined);
+      if (s == "<s>") v.bos = static_cast<int32_t>(id);
+      else if (s == "</s>") v.eos = static_cast<int32_t>(id);
+      else if (s == "<pad>") v.pad = static_cast<int32_t>(id);
+    }
+  }
+
+  // Convert raw token_bytes (base64) into GPT-2 byte-level alphabet UTF-8 strings.
+  const auto alphabet = byte_alphabet();
+  std::array<std::string, 256> b2u;
+  for (uint32_t b = 0; b < 256; ++b) append_utf8(b2u[b], alphabet[b]);
+
+  for (const auto& ent : jvocab) {
+    if (!ent.is_object() || !ent.contains("rank") || !ent.contains("token_bytes")) continue;
+    const int64_t rk = ent["rank"].get<int64_t>();
+    const size_t id = n_special + static_cast<size_t>(rk);
+    if (rk < 0 || id >= total) {
+      fail("tokenizer: tekken.json vocab rank {} (id {}) out of range [0..{})", rk, id, total);
+    }
+    const std::string raw = decode_base64(ent["token_bytes"].get<std::string>());
+    std::string bpe_str;
+    bpe_str.reserve(raw.size() * 2);
+    for (unsigned char b : raw) bpe_str += b2u[b];
+    v.tokens[id] = std::move(bpe_str);
+    v.types[id] = kTokNormal;
+  }
+
+  const fs::path base_dir = folder_dir.empty() ? tekken_path.parent_path() : folder_dir;
+  if (fs::exists(base_dir / "chat_template.jinja")) {
+    v.chat_template = read_file(base_dir / "chat_template.jinja");
+  } else if (fs::exists(base_dir / "tokenizer_config.json")) {
+    try {
+      const json tc = json::parse(read_file(base_dir / "tokenizer_config.json"));
+      if (tc.contains("chat_template") && tc["chat_template"].is_string()) {
+        v.chat_template = tc["chat_template"].get<std::string>();
+      }
+    } catch (...) {
+    }
+  }
+  if (v.chat_template.empty()) {
+    auto has_tok = [&](std::string_view tok) -> bool {
+      for (size_t i = 0; i < n_special && i < v.tokens.size(); ++i) {
+        if (v.tokens[i] == tok) return true;
+      }
+      return false;
+    };
+    if (has_tok("[INST]") && has_tok("[/INST]")) {
+      const bool has_sys = has_tok("[SYSTEM_PROMPT]") && has_tok("[/SYSTEM_PROMPT]");
+      const bool has_ms = has_tok("[MODEL_SETTINGS]") && has_tok("[/MODEL_SETTINGS]");
+      const bool has_think = has_tok("[THINK]") && has_tok("[/THINK]");
+      const bool has_tools = has_tok("[AVAILABLE_TOOLS]") && has_tok("[/AVAILABLE_TOOLS]") && has_tok("[TOOL_CALLS]");
+      const bool has_call_id = has_tok("[CALL_ID]");
+      const bool has_args = has_tok("[ARGS]");
+      const bool has_tool_res = has_tok("[TOOL_RESULTS]") && has_tok("[/TOOL_RESULTS]");
+      const bool has_tool_content = has_tok("[TOOL_CONTENT]");
+      std::string tmpl = "{{- bos_token }}";
+      if (has_tools) {
+        tmpl += "{%- if tools is defined and tools %}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{%- endif %}";
+      }
+      if (has_ms) {
+        tmpl += "{%- if reasoning_effort is defined and reasoning_effort is not none %}"
+                "[MODEL_SETTINGS]{\"reasoning_effort\": {{ reasoning_effort | tojson }}}[/MODEL_SETTINGS]"
+                "{%- endif %}";
+      }
+      tmpl += "{%- for message in messages %}";
+      if (has_sys) {
+        tmpl += "{%- if message['role'] == 'system' %}[SYSTEM_PROMPT]"
+                "{%- if message['content'] is string %}{{ message['content'] }}{%- endif %}"
+                "[/SYSTEM_PROMPT]";
+      } else {
+        tmpl += "{%- if message['role'] == 'system' %}[INST]"
+                "{%- if message['content'] is string %}{{ message['content'] }}{%- endif %}"
+                "[/INST]";
+      }
+      tmpl += "{%- elif message['role'] == 'user' %}[INST]"
+              "{%- if message['content'] is string %}{{ message['content'] }}"
+              "{%- elif message['content'] is iterable %}"
+              "{%- for part in message['content'] %}{%- if part['type'] == 'text' %}{{ part['text'] }}{%- endif %}{%- endfor %}"
+              "{%- endif %}[/INST]"
+              "{%- elif message['role'] == 'assistant' %}";
+      if (has_think) {
+        tmpl += "{%- if message['reasoning_content'] is defined and message['reasoning_content'] %}"
+                "[THINK]{{ message['reasoning_content'] }}[/THINK]{%- endif %}";
+      }
+      tmpl += "{%- if message['content'] is defined and message['content'] is string %}{{ message['content'] }}{%- endif %}";
+      if (has_tools) {
+        tmpl += "{%- if message['tool_calls'] is defined and message['tool_calls'] %}"
+                "{%- for tc in message['tool_calls'] %}[TOOL_CALLS]{{ tc['function']['name'] }}";
+        if (has_call_id) {
+          tmpl += "{%- if tc['id'] is defined and tc['id'] %}[CALL_ID]{{ tc['id'] }}{%- endif %}";
+        }
+        if (has_args) {
+          tmpl += "[ARGS]{%- if tc['function']['arguments'] is string %}{{ tc['function']['arguments'] }}"
+                  "{%- else %}{{ tc['function']['arguments'] | tojson }}{%- endif %}";
+        }
+        tmpl += "{%- endfor %}{%- endif %}";
+      }
+      tmpl += "{{- eos_token }}";
+      if (has_tool_res) {
+        tmpl += "{%- elif message['role'] == 'tool' %}[TOOL_RESULTS]";
+        if (has_call_id) {
+          tmpl += "{%- if message['tool_call_id'] is defined and message['tool_call_id'] %}[CALL_ID]{{ message['tool_call_id'] }}{%- endif %}";
+        }
+        if (has_tool_content) tmpl += "[TOOL_CONTENT]";
+        tmpl += "{%- if message['content'] is string %}{{ message['content'] }}{%- else %}{{ message['content'] | tojson }}{%- endif %}"
+                "[/TOOL_RESULTS]";
+      }
+      tmpl += "{%- endif %}{%- endfor %}";
+      if (has_think) {
+        tmpl += "{%- if add_generation_prompt and enable_thinking is defined and not enable_thinking %}"
+                "[THINK][/THINK]{%- endif %}";
+      }
+      v.chat_template = std::move(tmpl);
+    }
+  }
+  return v;
+}
+
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
+  if (mf.is_fitq()) {
+    const auto* ff = mf.fitq();
+    const fs::path tk_p = ff->folder() / "tekken.json";
+    std::error_code ec;
+    if (fs::is_regular_file(tk_p, ec)) {
+      ff->verify_used_source_file("tekken.json");
+      return load_vocab_tekken_json(tk_p, ff->folder());
+    }
+    if (fs::is_regular_file(ff->folder() / "vocab.json", ec)) {
+      return load_vocab_dir(ff->folder());
+    }
+    fail("tokenizer: FITQ model folder '{}' has no tekken.json or vocab.json", ff->folder().string());
+  }
   using gguf::ValueType;
   VocabData v;
   auto str = [&](const char* key, std::string& dst) {

@@ -7,12 +7,17 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "platform/platform.h"
+
+namespace vx::fitq {
+class FitqFile;
+}
 
 namespace vx::gguf {
 
@@ -62,8 +67,12 @@ struct Shard {
 
 class ModelFiles {
  public:
-  // `path` is any shard of a split model ("…-00001-of-00003.gguf") or a single-file model.
+  // `path` is any shard of a split GGUF model ("…-00001-of-00003.gguf"), a single-file GGUF,
+  // a FITQ 1.0 container (".fitq"), or a model folder holding a single ".fitq" file.
   static ModelFiles open(const std::filesystem::path& path);
+
+  bool is_fitq() const { return fitq_ != nullptr; }
+  const fitq::FitqFile* fitq() const { return fitq_.get(); }
 
   const std::vector<Shard>& shards() const { return shards_; }
   const Value* kv(std::string_view key) const;      // first shard that has it
@@ -76,6 +85,7 @@ class ModelFiles {
   std::vector<std::string> validate() const;
 
  private:
+  std::shared_ptr<fitq::FitqFile> fitq_;
   std::vector<Shard> shards_;
   std::unordered_map<std::string, std::pair<int, size_t>> by_name_;  // name -> (shard, index)
 };
@@ -93,6 +103,14 @@ inline uint64_t hash_model_files_content(const ModelFiles& mf) {
     x ^= x >> 31;
     return x;
   };
+  if (mf.is_fitq()) {
+    if (const auto* sig = mf.kv("fitq.signature")) {
+      const std::string& s = sig->as_string();
+      uint64_t h0 = 0x5658464954513130ULL;
+      for (unsigned char c : s) h0 = av64(h0 ^ static_cast<uint64_t>(c));
+      return h0 ? h0 : 1ULL;
+    }
+  }
   uint64_t s0 = 0x56584D4643483031ULL;
   uint64_t s1 = 0x9E3779B97F4A7C15ULL;
   uint64_t s2 = 0xBF58476D1CE4E5B9ULL;

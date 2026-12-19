@@ -8,6 +8,9 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "fitq/fitq_file.h"
+
+#include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
 
@@ -276,6 +279,94 @@ Shard read_shard(const fs::path& p, int shard_index) {
 
 ModelFiles ModelFiles::open(const fs::path& path) {
   ModelFiles mf;
+  if (fitq::FitqFile::is_fitq_path(path)) {
+    auto ff = std::make_shared<fitq::FitqFile>(fitq::FitqFile::open(path));
+    Shard sh;
+    sh.path = ff->path();
+    sh.file_size = ff->file_size();
+    sh.version = 1;
+    sh.alignment = 64;
+    sh.data_start = ff->payload_offset();
+
+    auto put_str = [&](const char* k, std::string val) {
+      Value v;
+      v.type = ValueType::STRING;
+      v.s = std::move(val);
+      sh.kv.emplace_back(k, std::move(v));
+    };
+
+    std::string model_type = ff->model_type();
+    if (model_type.empty()) {
+      const fs::path cfg_p = ff->folder() / "config.json";
+      std::error_code ec;
+      if (fs::is_regular_file(cfg_p, ec)) {
+        ff->verify_used_source_file("config.json");
+        std::ifstream cf(cfg_p, std::ios::binary);
+        if (cf) {
+          try {
+            const auto j = nlohmann::json::parse(cf);
+            if (j.is_object() && j.contains("model_type") && j["model_type"].is_string()) {
+              model_type = j["model_type"].get<std::string>();
+            }
+          } catch (...) {}
+        }
+      }
+    }
+    if (model_type == "nemochonk" || model_type == "nemochonk_text") {
+      put_str("general.architecture", "mistral5");
+    } else if (!model_type.empty()) {
+      put_str("general.architecture", model_type);
+    }
+    put_str("fitq.signature", ff->signature());
+    put_str("fitq.weights_sha256", ff->weights_sha256());
+    put_str("fitq.snapshot", ff->snapshot());
+
+    sh.tensors.reserve(ff->records().size());
+    for (const auto& rec : ff->records()) {
+      TensorInfo ti;
+      ti.name = rec.name;
+      ti.shard = 0;
+      ti.nbytes = rec.total_part_bytes;
+      ti.n_elems = 1;
+      // GGUF stores shape innermost-first; reverse from FITQ row-major [N, K] -> [K, N].
+      for (auto it = rec.shape.rbegin(); it != rec.shape.rend(); ++it) {
+        ti.shape.push_back(static_cast<uint64_t>(*it));
+        ti.n_elems *= static_cast<uint64_t>(*it);
+      }
+      if (!rec.parts.empty()) {
+        ti.offset = rec.parts.begin()->second.offset;
+        ti.abs_offset = ff->payload_offset() + ti.offset;
+      }
+      if (rec.kind == fitq::StorageKind::Exact) {
+        switch (rec.dtype) {
+          case fitq::ExactDtype::F32: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+          case fitq::ExactDtype::F16: ti.type = static_cast<uint32_t>(GgmlType::F16); break;
+          case fitq::ExactDtype::BF16: ti.type = static_cast<uint32_t>(GgmlType::BF16); break;
+          default: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+        }
+      } else if (rec.kind == fitq::StorageKind::Packed) {
+        switch (rec.code) {
+          case fitq::CodeType::T2: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2); break;
+          case fitq::CodeType::T2P5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2P5); break;
+          case fitq::CodeType::T3: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3); break;
+          case fitq::CodeType::T3P5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3P5); break;
+          case fitq::CodeType::T4: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T4); break;
+          case fitq::CodeType::T5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T5); break;
+          default: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T5); break;
+        }
+      } else {
+        ti.type = static_cast<uint32_t>(GgmlType::Q8_0);
+      }
+      sh.tensors.push_back(std::move(ti));
+    }
+    mf.fitq_ = std::move(ff);
+    mf.shards_.push_back(std::move(sh));
+    for (size_t k = 0; k < mf.shards_[0].tensors.size(); ++k) {
+      mf.by_name_.emplace(mf.shards_[0].tensors[k].name, std::make_pair(0, k));
+    }
+    return mf;
+  }
+
   static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
   std::smatch m;
   const auto u8name = path.filename().u8string();
@@ -329,6 +420,9 @@ std::vector<const TensorInfo*> ModelFiles::tensors() const {
 const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const { return shards_[t.shard].map.data() + t.abs_offset; }
 
 std::vector<std::string> ModelFiles::validate() const {
+  if (fitq_) {
+    return fitq_->validate_all(false);
+  }
   std::vector<std::string> problems;
   for (const auto& sh : shards_) {
     std::vector<const TensorInfo*> ts;

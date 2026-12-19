@@ -43,6 +43,7 @@ struct VocabData {
 };
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf);
 VocabData load_vocab_dir(const std::filesystem::path& dir);
+VocabData load_vocab_tekken_json(const std::filesystem::path& tekken_path, const std::filesystem::path& folder_dir = {});
 
 class Tokenizer {
  public:

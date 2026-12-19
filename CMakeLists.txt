@@ -546,6 +546,8 @@ add_library(vxhost STATIC
   src/platform/platform_windows.cpp
   src/core/ggml_types.cpp
   src/core/json.cpp
+  src/core/sha256.cpp
+  src/fitq/fitq_file.cpp
   src/quant/dequant.cpp
   src/gguf/gguf.cpp
   src/model/qwen4exp.cpp
@@ -677,6 +679,11 @@ target_include_directories(vx-quant-30fmt-fixture PRIVATE src)
 target_link_libraries(vx-quant-30fmt-fixture PRIVATE vxhost)
 add_test(NAME vx-quant-30fmt-fixture COMMAND vx-quant-30fmt-fixture)
 
+add_executable(vx-fitq1-conformance-fixture tests/fitq1_conformance_fixture.cpp)
+target_include_directories(vx-fitq1-conformance-fixture PRIVATE src)
+target_link_libraries(vx-fitq1-conformance-fixture PRIVATE vxhost vxserve)
+add_test(NAME vx-fitq1-conformance-fixture COMMAND vx-fitq1-conformance-fixture)
+
 add_executable(vx-vision-fixture tests/vision_fixture.cpp)
 target_include_directories(vx-vision-fixture PRIVATE src)
 target_link_libraries(vx-vision-fixture PRIVATE vxhost vxserve)
@@ -728,6 +735,7 @@ set_tests_properties(
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
+  vx-fitq1-conformance-fixture
   vx-vision-fixture
   vx-serve-protocol-fixture
   vx-solo-fixture

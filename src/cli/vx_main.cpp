@@ -303,8 +303,9 @@ int cmd_inspect(const Args& a) {
     uint64_t sum = 0;
     for (const auto& t : sh.tensors) sum += t.nbytes;
     all += sum;
-    std::printf("  %s  %llu bytes, GGUF v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
-                sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
+    std::printf("  %s  %llu bytes, %s v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
+                sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size),
+                mf.is_fitq() ? "FITQ" : "GGUF", sh.version,
                 sh.tensors.size(), sh.kv.size(), static_cast<unsigned long long>(sh.data_start),
                 static_cast<unsigned long long>(sum));
   }
