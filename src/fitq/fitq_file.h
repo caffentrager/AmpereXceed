@@ -204,6 +204,8 @@ class FitqFile {
 
   // Validate one companion file listed in meta.source_files when actually used by the reader (§11.1).
   void verify_used_source_file(std::string_view filename) const;
+  // Resolve effective active vocabulary size from config.json / meta.model(.config) and embedding/head shapes.
+  int64_t effective_vocab() const;
   // Validate one record's value rules (§11.1: finite non-zero scales, zero unused sign bits, pad bits, BOOL).
   void check_record_values(const TensorRecord& rec) const;
   // Validate all non-skipped records' value rules and optionally payload SHA-256 + source_files SHA-256.

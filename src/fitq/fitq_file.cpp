@@ -1224,6 +1224,42 @@ void FitqFile::verify_used_source_file(std::string_view filename) const {
   }
 }
 
+int64_t FitqFile::effective_vocab() const {
+  int64_t eff_v = 0;
+  auto clamp_min_pos = [&](int64_t n) {
+    if (n > 0) eff_v = (eff_v > 0) ? std::min(eff_v, n) : n;
+  };
+  json root_cfg;
+  const fs::path cfg_p = folder_ / "config.json";
+  std::error_code ec;
+  if (fs::is_regular_file(cfg_p, ec)) {
+    verify_used_source_file("config.json");
+    std::ifstream in(cfg_p, std::ios::binary);
+    if (!in) fail("fitq: cannot open config.json in '{}'", platform::path_to_utf8(folder_));
+    root_cfg = json::parse(in);
+  } else if (!meta_model_json_.empty()) {
+    const json mm = json::parse(meta_model_json_);
+    if (mm.is_object() && mm.contains("config") && mm["config"].is_object()) {
+      root_cfg = mm["config"];
+    } else if (mm.is_object()) {
+      root_cfg = mm;
+    }
+  }
+  if (root_cfg.is_object()) {
+    const json& tc = (root_cfg.contains("text_config") && root_cfg["text_config"].is_object())
+                         ? root_cfg["text_config"]
+                         : root_cfg;
+    if (tc.contains("vocab_size") && tc["vocab_size"].is_number_integer()) {
+      clamp_min_pos(tc["vocab_size"].get<int64_t>());
+    } else if (&tc != &root_cfg && root_cfg.contains("vocab_size") && root_cfg["vocab_size"].is_number_integer()) {
+      clamp_min_pos(root_cfg["vocab_size"].get<int64_t>());
+    }
+  }
+  if (const auto* er = find(names_.embedding); er && er->shape.size() == 2) clamp_min_pos(er->shape[0]);
+  if (const auto* hr = find(names_.head); hr && hr->shape.size() == 2) clamp_min_pos(hr->shape[0]);
+  return eff_v;
+}
+
 void FitqFile::check_record_values(const TensorRecord& rec) const {
   if (rec.is_unknown()) return;
   auto check_f16_scales = [&](const PartSpan& sp, const char* pname) {

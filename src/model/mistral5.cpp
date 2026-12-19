@@ -262,15 +262,12 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
   // Vocab size from config + embedding/head tensor shape.
   hp.n_vocab = j_int(tc, {"vocab_size"}, 0);
   const auto* emb_rec = ff->find(ff->names().embedding);
-  const auto* head_rec = ff->find(ff->names().head);
   if (hp.n_vocab <= 0 && emb_rec && emb_rec->shape.size() == 2) {
     hp.n_vocab = static_cast<int>(emb_rec->shape[0]);
   }
   if (hp.n_vocab <= 0) fail("mistral5 fitq: unable to determine vocab_size");
-  int eff_v = hp.n_vocab;
-  if (emb_rec && emb_rec->shape.size() == 2) eff_v = std::min(eff_v, static_cast<int>(emb_rec->shape[0]));
-  if (head_rec && head_rec->shape.size() == 2) eff_v = std::min(eff_v, static_cast<int>(head_rec->shape[0]));
-  hp.active_vocab = eff_v;
+  const int64_t eff_v = ff->effective_vocab();
+  hp.active_vocab = (eff_v > 0) ? static_cast<int>(eff_v) : hp.n_vocab;
 
   // Parse hybrid_layer_pattern (e.g. "M-M-M*EMEMEM*...") into per-layer mixer & FFN kinds.
   mb.kinds.assign(static_cast<size_t>(hp.n_layer), LayerKind::GDN);

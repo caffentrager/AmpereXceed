@@ -218,7 +218,8 @@ void write_synthetic_fitq(const std::filesystem::path& path,
                           bool bad_align = false,
                           bool bad_gap = false,
                           bool add_unknown = false,
-                          const std::string& source_files_json = "{}") {
+                          const std::string& source_files_json = "{}",
+                          const std::string& meta_model_json = "{\"model_type\":\"test\"}") {
   // Sorted tensor order (§3.3):
   //   If add_unknown: "future.x" [0..16), "in.s" [64..68), "w.weight" [128..192)
   //   Else:           "in.s" [0..4),      "w.weight" [64..128)
@@ -262,7 +263,7 @@ void write_synthetic_fitq(const std::filesystem::path& path,
 
   const std::string zeros64(64, '0');
   auto build_hdr = [&](const std::string& sig_val) {
-    return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"a8\",\"model\":{\"model_type\":\"test\"},"
+    return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"a8\",\"model\":" + meta_model_json + ","
            "\"names\":{\"embedding\":\"tok_embeddings.weight\",\"experts\":\"experts\","
            "\"head\":\"output.weight\",\"layers\":\"layers.\"},"
            "\"signature\":\"" + sig_val + "\",\"snapshot\":\"1.0\",\"source_files\":" + source_files_json + ","
@@ -512,7 +513,7 @@ void test_tekken_tokenizer() {
       check(threw, "tampered tokenizer_config.json refused by FITQ source_files integrity check");
     }
 
-    // Case C: Tekken vocab_default exceeding model effective_vocab refused
+    // Case C: Tekken vocab_default exceeding model effective_vocab refused across all config paths
     std::filesystem::remove(clamp_dir / "tokenizer_config.json", ec);
     write_tk(tk_clamp, 1257);
     const std::string tk_big = read_str(tk_clamp);
@@ -523,8 +524,36 @@ void test_tekken_tokenizer() {
       const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
       bool threw = false;
       try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
-      check(threw, "FITQ tekken vocab > model vocab_size refused");
+      check(threw, "FITQ tekken vocab > model vocab_size refused (top-level config.json)");
     }
+
+    // Case C1: text_config present in config.json while vocab_size is only at top-level
+    const std::string cfg_tc_top = "{\"model_type\":\"nemochonk\",\"text_config\":{\"hidden_size\":3072},\"vocab_size\":1256}";
+    write_str(clamp_dir / "config.json", cfg_tc_top);
+    const std::string sf_c1 = "{" + sf_entry("config.json", cfg_tc_top) + "," +
+                              sf_entry("tekken.json", tk_big) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_c1);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      check(mf.fitq()->effective_vocab() == 1256, "effective_vocab reads top-level vocab_size when text_config lacks it");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "FITQ tekken vocab > top-level vocab_size refused with text_config present");
+    }
+
+    // Case C2: no external config.json; vocab_size comes from meta.model.config
+    std::filesystem::remove(clamp_dir / "config.json", ec);
+    const std::string sf_c2 = "{" + sf_entry("tekken.json", tk_big) + "}";
+    write_synthetic_fitq(clamp_dir / "model.fitq", false, false, false, false, false, sf_c2,
+                         "{\"config\":{\"vocab_size\":1256},\"model_type\":\"nemochonk\"}");
+    {
+      const auto mf = vx::gguf::ModelFiles::open(clamp_dir / "model.fitq");
+      check(mf.fitq()->effective_vocab() == 1256, "effective_vocab reads meta.model.config when config.json absent");
+      bool threw = false;
+      try { (void)vx::serve::load_vocab_gguf(mf); } catch (const std::exception&) { threw = true; }
+      check(threw, "FITQ tekken vocab > meta.model.config vocab_size refused");
+    }
+    write_str(clamp_dir / "config.json", cfg_ok);
 
     // Case D: vocab.json fallback integrity check
     std::filesystem::remove(tk_clamp, ec);

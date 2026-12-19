@@ -1346,31 +1346,9 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
     } else {
       fail("tokenizer: FITQ model folder '{}' has no tekken.json or vocab.json", ff->folder().string());
     }
-    // Validate tokenizer vocab fits within model effective_vocab() (config.json vocab_size & embedding/head rows).
-    size_t model_eff_vocab = 0;
-    auto clamp_min_pos = [&](int64_t n) {
-      if (n > 0) {
-        const size_t sn = static_cast<size_t>(n);
-        model_eff_vocab = (model_eff_vocab > 0) ? std::min(model_eff_vocab, sn) : sn;
-      }
-    };
-    const fs::path cfg_p = ff->folder() / "config.json";
-    if (fs::is_regular_file(cfg_p, ec)) {
-      ff->verify_used_source_file("config.json");
-      try {
-        const auto cj = nlohmann::json::parse(read_file(cfg_p));
-        if (cj.is_object()) {
-          const auto& tc = (cj.contains("text_config") && cj["text_config"].is_object()) ? cj["text_config"] : cj;
-          if (tc.contains("vocab_size") && tc["vocab_size"].is_number_integer()) {
-            clamp_min_pos(tc["vocab_size"].get<int64_t>());
-          }
-        }
-      } catch (...) {
-      }
-    }
-    if (const auto* er = ff->find(ff->names().embedding); er && er->shape.size() == 2) clamp_min_pos(er->shape[0]);
-    if (const auto* hr = ff->find(ff->names().head); hr && hr->shape.size() == 2) clamp_min_pos(hr->shape[0]);
-    if (model_eff_vocab > 0 && v.tokens.size() > model_eff_vocab) {
+    // Validate tokenizer vocab fits within single-source FitqFile::effective_vocab().
+    const int64_t model_eff_vocab = ff->effective_vocab();
+    if (model_eff_vocab > 0 && v.tokens.size() > static_cast<size_t>(model_eff_vocab)) {
       fail("tokenizer: active vocab size {} exceeds FITQ model effective_vocab {}", v.tokens.size(), model_eff_vocab);
     }
     return v;

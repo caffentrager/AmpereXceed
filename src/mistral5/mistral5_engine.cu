@@ -1093,13 +1093,53 @@ struct Mistral5Engine::Impl {
         return false;
       };
 
+      auto verify_fitq_single_path = [&](const std::filesystem::path& p) {
+        if (!mf->is_fitq() || !mf->fitq()) return;
+        std::error_code ec, sec;
+        const auto fitq_dir = std::filesystem::weakly_canonical(mf->fitq()->folder(), ec);
+        const auto base_dir = ec ? mf->fitq()->folder() : fitq_dir;
+        const auto p_canon = std::filesystem::weakly_canonical(p, sec);
+        const auto p_eff = sec ? p : p_canon;
+        const auto rel = p_eff.lexically_relative(base_dir);
+        if (!rel.empty() && !rel.is_absolute() && rel.begin()->string() != "..") {
+          std::string rel_u8 = platform::path_to_utf8(rel);
+          std::replace(rel_u8.begin(), rel_u8.end(), '\\', '/');
+          mf->fitq()->verify_used_source_file(rel_u8);
+        }
+      };
+      auto verify_fitq_companion_path = [&](const std::filesystem::path& p) {
+        verify_fitq_single_path(p);
+        // If p is a split GGUF shard ("<stem>-DDDDD-of-NNNNN.gguf"), also verify sibling shards before opening
+        // so a header-corrupted sibling shard registered in meta.source_files is never silently skipped.
+        const std::string fn = platform::path_to_utf8(p.filename());
+        if (fn.size() > 20 && fn.ends_with(".gguf")) {
+          const size_t n = fn.size();
+          const bool fmt_ok = (fn[n - 20] == '-') && (fn.compare(n - 14, 4, "-of-") == 0);
+          bool digits_ok = fmt_ok;
+          for (size_t i = n - 19; digits_ok && i < n - 14; ++i) digits_ok = std::isdigit(static_cast<unsigned char>(fn[i])) != 0;
+          for (size_t i = n - 10; digits_ok && i < n - 5; ++i) digits_ok = std::isdigit(static_cast<unsigned char>(fn[i])) != 0;
+          if (digits_ok) {
+            const int count = std::stoi(fn.substr(n - 10, 5));
+            const std::string stem = fn.substr(0, n - 20);
+            for (int k = 1; k <= count && k <= 256; ++k) {
+              char tail[32];
+              std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", k, count);
+              verify_fitq_single_path(p.parent_path() / platform::utf8_path(stem + tail));
+            }
+          }
+        }
+      };
+
       if (!cfg.drafter_path.empty()) {
-        (void)try_open_mtp(platform::utf8_path(cfg.drafter_path), true);
+        const auto cand = platform::utf8_path(cfg.drafter_path);
+        verify_fitq_companion_path(cand);
+        (void)try_open_mtp(cand, true);
       } else if (!hp.mtp_file.empty() && !mf->shards().empty()) {
         const auto dir = mf->shards()[0].path.parent_path();
         const auto cand = dir / platform::utf8_path(hp.mtp_file);
         std::error_code ec;
         if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+          verify_fitq_companion_path(cand);
           (void)try_open_mtp(cand, true);
         }
       } else if (mf->is_fitq() && mf->fitq()) {
@@ -1127,10 +1167,16 @@ struct Mistral5Engine::Impl {
           return fa < fb;
         });
         for (const auto& p : cands) {
-          if (try_open_mtp(p, false)) {
-            mf->fitq()->verify_used_source_file(platform::path_to_utf8(p.filename()));
-            break;
-          }
+          verify_fitq_companion_path(p);
+          if (try_open_mtp(p, false)) break;
+        }
+      }
+
+      // Verify ALL shards of the selected MTP GGUF (single or split shards, explicit or auto-discovered)
+      // that reside inside the FITQ model folder (propagating integrity errors outside any catch).
+      if (mtp_mf && mf->is_fitq() && mf->fitq()) {
+        for (const auto& sh : mtp_mf->shards()) {
+          verify_fitq_companion_path(sh.path);
         }
       }
     }
