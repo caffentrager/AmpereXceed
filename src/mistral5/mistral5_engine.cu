@@ -1094,12 +1094,10 @@ struct Mistral5Engine::Impl {
         return false;
       };
 
-      std::set<std::string> verified_mtp_paths;
+      std::set<std::string> verified_mtp_keys;
       auto verify_fitq_single_path = [&](const std::filesystem::path& p) {
         if (!mf->is_fitq() || !mf->fitq()) return;
-        const std::string key = platform::path_to_utf8(p.lexically_normal());
-        if (!verified_mtp_paths.insert(key).second) return;
-        (void)mf->fitq()->verify_used_source_path(p);
+        (void)mf->fitq()->verify_used_source_path(p, &verified_mtp_keys);
       };
       auto verify_fitq_companion_path = [&](const std::filesystem::path& p) {
         verify_fitq_single_path(p);

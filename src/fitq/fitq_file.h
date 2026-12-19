@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -205,8 +206,10 @@ class FitqFile {
   // Validate one companion file listed in meta.source_files when actually used by the reader (§11.1).
   void verify_used_source_file(std::string_view filename) const;
   // Validate a filesystem path if its logical (symlink-preserving) or canonical location lies inside folder_
-  // and is registered in meta.source_files. Returns true if at least one manifest entry was verified.
-  bool verify_used_source_path(const std::filesystem::path& p) const;
+  // and is registered in meta.source_files. Optional verified_keys deduplicates repeated manifest key hashes.
+  // Returns true if at least one manifest entry was verified (or already present in verified_keys).
+  bool verify_used_source_path(const std::filesystem::path& p,
+                               std::set<std::string>* verified_keys = nullptr) const;
   // Resolve effective active vocabulary size from config.json / meta.model(.config) and embedding/head shapes.
   int64_t effective_vocab() const;
   // Validate one record's value rules (§11.1: finite non-zero scales, zero unused sign bits, pad bits, BOOL).

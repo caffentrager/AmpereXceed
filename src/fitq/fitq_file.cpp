@@ -1224,7 +1224,8 @@ void FitqFile::verify_used_source_file(std::string_view filename) const {
   }
 }
 
-bool FitqFile::verify_used_source_path(const std::filesystem::path& p) const {
+bool FitqFile::verify_used_source_path(const std::filesystem::path& p,
+                                       std::set<std::string>* verified_keys) const {
   if (source_files_.empty() || p.empty()) return false;
   std::error_code ec;
   const fs::path fitq_dir_c = fs::weakly_canonical(folder_, ec);
@@ -1238,30 +1239,31 @@ bool FitqFile::verify_used_source_path(const std::filesystem::path& p) const {
     return u8;
   };
 
-  // Preserve the logical filename (canonicalize only parent directory) so symlinks registered
-  // in meta.source_files under their link name (e.g. mtp.gguf -> weights.gguf) are verified.
-  const fs::path pn = p.lexically_normal();
+  // Canonicalize the original parent directory BEFORE combining with p.filename() (never lexically_normal
+  // first, so POSIX symlink_dir/../file resolves through the symlink rather than collapsing lexically).
   std::string rel_logical;
-  if (!pn.filename().empty()) {
+  const fs::path fname = p.filename();
+  if (!fname.empty() && fname != "." && fname != "..") {
     std::error_code pec;
-    const fs::path parent_raw = pn.has_parent_path() ? pn.parent_path() : fs::path(".");
+    const fs::path parent_raw = p.has_parent_path() ? p.parent_path() : fs::path(".");
     const fs::path parent_c = fs::weakly_canonical(parent_raw, pec);
-    rel_logical = try_rel((pec ? parent_raw : parent_c) / pn.filename());
+    rel_logical = try_rel((pec ? parent_raw : parent_c) / fname);
   }
 
   std::error_code cec;
-  const fs::path target_c = fs::weakly_canonical(pn, cec);
+  const fs::path target_c = fs::weakly_canonical(p, cec);
   const std::string rel_target = cec ? std::string{} : try_rel(target_c);
 
-  bool verified_any = false;
-  if (!rel_logical.empty() && source_files_.count(rel_logical)) {
-    verify_used_source_file(rel_logical);
-    verified_any = true;
-  }
-  if (!rel_target.empty() && rel_target != rel_logical && source_files_.count(rel_target)) {
-    verify_used_source_file(rel_target);
-    verified_any = true;
-  }
+  auto verify_key = [&](const std::string& key) -> bool {
+    if (key.empty() || !source_files_.count(key)) return false;
+    if (verified_keys && verified_keys->count(key)) return true;
+    verify_used_source_file(key);
+    if (verified_keys) verified_keys->insert(key);
+    return true;
+  };
+
+  bool verified_any = verify_key(rel_logical);
+  if (rel_target != rel_logical && verify_key(rel_target)) verified_any = true;
   return verified_any;
 }
 
